@@ -210,15 +210,35 @@ namespace Slop
         CoronaSample[] corona;
         int coronaRadius;
         float coronaX, coronaY;
+        // The lit columns of each row. A sweep covers a large box but lights only
+        // a small part of it, so clearing and resolving skip everything else.
+        int[] first = new int[0], end = new int[0];
+        int[] columns = new int[32];
 
         internal void Reset(int w, int h)
         {
-            Width = w; Height = h;
             // A growing pointer sweep should not allocate a new large object for
             // every small increase in width or height.
             if (Light.Length < w * h) Light = new ulong[Math.Max(w * h, Light.Length + Light.Length / 2)];
-            else Array.Clear(Light, 0, w * h);
+            else
+                for (int y = 0; y < Height; y++)
+                    if (first[y] < end[y]) Array.Clear(Light, y * Width + first[y], end[y] - first[y]);
+            if (first.Length < h) { first = new int[h]; end = new int[h]; }
+            for (int y = 0; y < h; y++) { first[y] = int.MaxValue; end[y] = 0; }
+            Width = w; Height = h;
         }
+
+        void Mark(int y0, int y1, int x0, int x1)
+        {
+            for (int y = y0; y <= y1; y++)
+            {
+                if (x0 < first[y]) first[y] = x0;
+                if (x1 >= end[y]) end[y] = x1 + 1;
+            }
+        }
+
+        // False when nothing in this row is lit. The end is exclusive.
+        internal bool Lit(int row, out int from, out int to) { from = first[row]; to = end[row]; return from < to; }
 
         // One soft vertical ray standing on the point (x, foot).
         internal void Ray(float x, float foot, float w, float h, float alpha)
@@ -228,19 +248,29 @@ namespace Slop
             int y0 = Math.Max(0, (int)(foot - h)), y1 = Math.Min(Height - 1, (int)foot);
             if (x0 > x1 || y0 > y1) return;
             float scale = Math.Min(1f, alpha) * 256f, step = 256f / h;
+            int from = int.MaxValue, to = -1;
+            if (columns.Length < x1 - x0 + 1) columns = new int[x1 - x0 + 1];
+            int[] opacity = columns;
             for (int px = x0; px <= x1; px++)
             {
                 float u = (px + .5f - x) / w;
                 u = u > .5f ? 1f - u : u;
                 float m = u <= 0f ? 0f : u < .2f ? u * 1.5f : .3f + (u - .2f) * 2.3333f;
-                int opacity = (int)(scale * m);
-                if (opacity == 0) continue;
-                float v = (foot - y0 - .5f) * step;
-                for (int py = y0, i = y0 * Width + px; py <= y1; py++, i += Width, v -= step)
-                {
-                    if (v <= 0f || v >= 256f || Light[i] > Full) continue;
-                    Light[i] += Aurora.Scale(Aurora.Ray[(int)v], opacity);
-                }
+                if ((opacity[px - x0] = (int)(scale * m)) == 0) continue;
+                if (to < 0) from = px;
+                to = px;
+            }
+            if (to < 0) return;
+            Mark(y0, y1, from, to);
+            // Along the rows, since a whole ray is far wider in memory than any cache line.
+            ulong[] light = Light, ray = Aurora.Ray;
+            float v = (foot - y0 - .5f) * step;
+            for (int py = y0; py <= y1; py++, v -= step)
+            {
+                if (v <= 0f || v >= 256f) continue;
+                ulong level = ray[(int)v];
+                for (int i = py * Width + from, c = from - x0, stop = i + to - from; i <= stop; i++, c++)
+                    if (light[i] <= Full) light[i] += Aurora.Scale(level, opacity[c]);
             }
         }
 
@@ -251,6 +281,7 @@ namespace Slop
             int x0 = Math.Max(0, (int)(x - r)), x1 = Math.Min(Width - 1, (int)(x + r));
             int y0 = Math.Max(0, (int)(y - r)), y1 = Math.Min(Height - 1, (int)(y + r));
             float k = 512f / (r * r);
+            Mark(y0, y1, x0, x1);
             for (int py = y0; py <= y1; py++)
             for (int px = x0; px <= x1; px++)
             {
@@ -266,6 +297,7 @@ namespace Slop
             int x0 = Math.Max(0, (int)(x - r)), x1 = Math.Min(Width - 1, (int)(x + r));
             int y0 = Math.Max(0, (int)(y - r)), y1 = Math.Min(Height - 1, (int)(y + r));
             float inv = 1f / (r * r);
+            Mark(y0, y1, x0, x1);
             for (int py = y0; py <= y1; py++)
             for (int px = x0; px <= x1; px++)
             {
@@ -300,10 +332,10 @@ namespace Slop
         }
 
         // Click corona: 64 uneven rays opening from a thin mint ring. age is 0..1.
-        internal void Corona(float x, float y, float unit, float age, double seed)
+        internal void Corona(float x, float y, float unit, float age, double seed, float strength = 1f)
         {
             float m = age, open = 1f - (1f - m) * (1f - m) * (1f - m), r = (5f + 30f * open) * unit;
-            float grow = Aurora.Smooth(m * 5f) * (1f - m * .4f) * unit, fade = (float)Math.Pow(1f - m, 1.4), ring = (1f - m) * .9f;
+            float grow = Aurora.Smooth(m * 5f) * (1f - m * .4f) * unit, fade = (float)Math.Pow(1f - m, 1.4) * strength, ring = (1f - m) * .9f * strength;
             for (int j = 0; j < 64; j++) coronaV[j] = Aurora.Noise(j * .421875, 27, seed + m * 2, 71);
             coronaV[64] = coronaV[0];
             float reach = r + 31f * grow + 2f, half = .65f * unit;
@@ -312,6 +344,7 @@ namespace Slop
             int cx = (int)Math.Floor(x), cy = (int)Math.Floor(y);
             PrepareCorona((int)Math.Ceiling(66 * unit + 3), x - cx, y - cy);
             int stride = 2 * coronaRadius + 1;
+            Mark(y0, y1, x0, x1);
             for (int py = y0; py <= y1; py++)
             for (int px = x0, p = (py - cy + coronaRadius) * stride + x0 - cx + coronaRadius; px <= x1; px++, p++)
             {
@@ -331,7 +364,15 @@ namespace Slop
 
         internal void Resolve(int row, int[] pixels, int at)
         {
-            for (int x = 0, i = row * Width; x < Width; x++, i++)
+            int from, to;
+            Array.Clear(pixels, at, Width);
+            if (Lit(row, out from, out to)) Resolve(row, pixels, at, from, to);
+        }
+
+        // Only the given columns.
+        internal void Resolve(int row, int[] pixels, int at, int from, int to)
+        {
+            for (int x = from, i = row * Width + from; x < to; x++, i++)
             {
                 ulong v = Light[i];
                 if (v == 0) { pixels[at + x] = 0; continue; }

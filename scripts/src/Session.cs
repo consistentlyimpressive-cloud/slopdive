@@ -433,6 +433,57 @@ namespace Slop
             if (reason == null && !overlay.DisplaySettling) response["displayRecovered"] = true;
         }
 
+        const int MaxStrokePoints=64;
+
+        // One press through 2 to 64 points, in the coordinates of drag: image
+        // pixels with a frame, physical screen pixels without one.
+        static object Stroke(Map a,Action onDispatch)
+        {
+            if(a.ContainsKey("token")) throw new ArgumentException("Objective input cannot stroke.");
+            object raw;
+            a.TryGetValue("points",out raw);
+            var list=raw as IList;
+            if(list==null || list.Count<2 || list.Count>MaxStrokePoints)
+                throw new ArgumentException("Expected 2 to "+MaxStrokePoints+" points.");
+            string button=Opt.Str(a,"button","left");
+            int ms=Opt.Num(a,"ms",1,5000,Math.Min(250,Math.Max(20,list.Count*10)));
+            bool framed=a.ContainsKey("frame");
+            var points=new Point[list.Count];
+            for(int i=0;i<points.Length;i++)
+            {
+                var pair=list[i] as IList;
+                if(pair==null || pair.Count!=2 || !(pair[0] is int) || !(pair[1] is int))
+                    throw new ArgumentException("Expected an integer pair [x,y] at point "+(i+1)+".");
+                var p=new Map{{"x",pair[0]},{"y",pair[1]}};
+                if(framed)
+                {
+                    p["frame"]=a["frame"];
+                    if(a.ContainsKey("window")) p["window"]=a["window"];
+                    Capture.Translate(p);
+                    // A window frame also names the window, as for drag.
+                    if(p.ContainsKey("window")) a["window"]=p["window"];
+                }
+                points[i]=new Point(Opt.Num(p,"x"),Opt.Num(p,"y"));
+            }
+            if(!a.ContainsKey("window")) throw new ArgumentException("A stroke needs a window or a window frame.");
+            var target=new Desktop.WindowIdentity(a);
+            var spot=new Map();
+            // Cheap enough for every step of the way between two samples.
+            Action<Point> clear=delegate(Point p) {
+                Check();
+                spot["x"]=p.X; spot["y"]=p.Y;
+                Desktop.CheckPoint(spot,target.Handle);
+            };
+            Input.Stroke(points,button,ms,delegate(Point p) {
+                Check();
+                if(a.ContainsKey("taskPid")) Desktop.RequireTaskOwner(a);
+                if(framed || a.ContainsKey("sourceFrame")) Capture.RequireFrame(a);
+                Desktop.RequireActive(target);
+                clear(p);
+            },clear,overlay.IsStopPoint,delegate { Check(); CheckDisplay(); onDispatch(); });
+            return new {stroked=true,points=points.Length};
+        }
+
         static void Execute(object data)
         {
             int completed = 0;
@@ -490,7 +541,7 @@ namespace Slop
                     if(a.ContainsKey("sourceFrame")) Capture.RequireFrame(a);
                     if(i+1<actions.Length && Opt.Str(actions[i+1],"op")=="see")
                     {
-                        if(i+2!=actions.Length || (op!="click" && op!="key" && op!="text" && op!="pasteText" && op!="scroll" && op!="drag" && op!="use") ||
+                        if(i+2!=actions.Length || (op!="click" && op!="key" && op!="text" && op!="pasteText" && op!="scroll" && op!="drag" && op!="stroke" && op!="use") ||
                             Desktop.Window(a)!=Desktop.Window(actions[i+1]))
                             throw new Exception("Use see immediately after input on the same window.");
                         feedback=new Capture.Feedback(Desktop.Window(a));
@@ -658,6 +709,7 @@ namespace Slop
                                 }
                             }
                             break;
+                        case "stroke": results.Add(Stroke(a,onDispatch)); break;
                         case "pasteText":
                         case "key": case "text": case "click": case "move": case "moveRel": case "drag": case "scroll":
                             bool keyboard = op == "key" || op == "text" || op == "pasteText";
@@ -668,7 +720,7 @@ namespace Slop
                             {
                                 var prev=actions[i-1];
                                 string previous=Opt.Str(prev,"op");
-                                if((previous=="click" || previous=="drag") && prev.ContainsKey("window"))
+                                if((previous=="click" || previous=="drag" || previous=="stroke") && prev.ContainsKey("window"))
                                     Desktop.WaitPointerRelease(Desktop.Window(prev));
                             }
                             bool guarded = a.ContainsKey("control"), initial = true;

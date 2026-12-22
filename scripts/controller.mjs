@@ -93,19 +93,19 @@ const operations = {
   look:'window title pid max limit locate', ui: 'window title limit control exact scope includeText allowOffscreen fresh', controls:'window allowOffscreen', shot: 'window display frame x y w h max crop pad control png copyToClipboard grid marks quality',
   scrollIntoView:'window control background allowOffscreen', selectItem:'window control option exact allowOffscreen background',
   value:'window control', setValue:'window control text acceptedValues allowOffscreen background', settle:'window quietMs ms scope limit includeText fresh',
-  mark: 'window display x y w h frame control crop pad', ocr:'window display x y w h max frame control crop pad title language limit uncovered',
+  mark: 'window display x y w h frame control crop pad', ocr:'window display x y w h max frame control crop pad title language limit uncovered fresh',
   watch:'frame output ms settle crop pad language title limit max', wait: 'title ms window x y w h settle',
   picker: 'window keys title files ms settle multi', filePick: 'window pid path ms', menu: 'window frame x y title ms',
   peek:'window max',
   move: 'x y window frame control', click: 'x y window frame button count modifiers control editOnly popup hold allowOffscreen',
-  drag: 'x y toX toY window frame button modifiers ms', scroll: 'x y window frame modifiers dx dy',
+  drag: 'x y toX toY window frame button modifiers ms', stroke:'points window frame button ms', scroll: 'x y window frame modifiers dx dy',
   key: 'window keys control title hold', text: 'window text control', pasteText: 'window text control'
 }
 const numeric = 'window display limit x y w h max frame control count ms toX toY dx dy pad settle interval version after pid'.split(' ')
 numeric.push('hold','quality','tol','minArea','times')
 const targetName=/^[A-Za-z][A-Za-z0-9_.-]{0,31}$/
 const placeModes=['bounds','maximize','minimize','restore']
-const feedbackInputs=['click','key','text','pasteText','scroll','drag','use']
+const feedbackInputs=['click','key','text','pasteText','scroll','drag','stroke','use']
 const observerModes={start:'window interval x y w h',check:'window version',wait:'window after ms settle',status:'window',stop:''}
 const required = {
   reflex:'window', findVisual:'window', activate:'window control', pageText:'window', moveRel:'window dx dy',
@@ -114,7 +114,7 @@ const required = {
   scrollIntoView:'window control', selectItem:'window control option',
   launch: 'app', open:'app', see:'window', focus: 'window', place: 'window', ui: 'window', move: 'x y', click: 'x y',
   picker: 'window keys title files', filePick: 'window pid path', menu: 'window x y title', peek:'window',
-  drag: 'x y toX toY', scroll: 'x y', key: 'window keys', text: 'window text', pasteText: 'window text'
+  drag: 'x y toX toY', stroke:'points', scroll: 'x y', key: 'window keys', text: 'window text', pasteText: 'window text'
 }
 export const actionSchema = {
   type: 'object', additionalProperties: false, required: ['op'],
@@ -122,7 +122,7 @@ export const actionSchema = {
     op: {type:'string', enum:[...Object.keys(operations),'sequence']},
     scope:{type:'string',enum:['page','window'],description:'For ui and settle, use page to exclude browser toolbars or window for the entire window.'},
     includeText:{type:'boolean',description:'For ui/settle, also include offscreen readable Text nodes in document order for zero-screenshot page reading.'},
-    fresh:{type:'boolean',description:'For ui/settle, bypass cached rows and walk the live UI tree.'},
+    fresh:{type:'boolean',description:'For ui/settle, walk the live UI tree. For ocr, read live pixels.'},
     icon:{type:'string',description:'findVisual. A name saved by remember with frame, x and y in this session.'},
     labels:{type:'array',maxItems:20,items:{type:'string'},description:'findVisual. Locate several labels in one OCR pass and return the lines of the region. Use [] for the lines alone.'},
     quietMs:{type:'integer',minimum:0,maximum:60000,description:'For settle, how long the UI must remain unchanged in milliseconds. Defaults to 40.'},
@@ -159,6 +159,7 @@ export const actionSchema = {
     hold:{type:'integer',minimum:10,maximum:5000}, marks:{type:'boolean'}, quality:{type:'integer',minimum:40,maximum:95}, allowOffscreen:{type:'boolean'}, background:{type:'boolean'}, acceptedValues:{type:'array',items:{type:'string'}},
     color:{type:'string'},tol:{type:'integer',minimum:4,maximum:80},minArea:{type:'integer',minimum:16,maximum:1000000},
     region:{type:'array',minItems:4,maxItems:4,items:{type:'integer',minimum:0}},
+    points:{type:'array',minItems:2,maxItems:64,items:{type:'array',minItems:2,maxItems:2,items:{type:'integer'}},description:'stroke. One press along 2 to 64 [x,y] points, in ms.'},
     times:{type:'integer',minimum:1,maximum:50},unique:{type:'boolean'},untilText:{type:'string'},
     stableFrames:{type:'integer',minimum:1,maximum:5,description:'reflex. Matching frames required before each click.'},
     action:{type:'string',enum:['auto','invoke','toggle','select','expand','collapse']},find:{type:'string'},
@@ -214,6 +215,7 @@ export function validate(actions, starting=false) {
         throw Error('Invalid ' + k + ' for ' + op)
       const range = k==='ms' && ['settle','activate'].includes(op) ? [1,60000] :
         k==='ms' && op==='reflex' ? [100,20000] :
+        k==='ms' && op==='stroke' ? [1,5000] :
         k==='limit' && op==='pageText' ? [1,32000] :
         op==='moveRel' && (k==='dx'||k==='dy') ? [-2147483648,2147483647] :
         spec.type==='integer' && spec.minimum!=null ? [spec.minimum,spec.maximum??Infinity] :
@@ -259,6 +261,13 @@ export function validate(actions, starting=false) {
       if([a.text??[],a.labels??[]].flat().some(t=>typeof t!=='string' || !t.trim() || t.length>320 || /[\x00-\x1f\x7f-\x9f]|[\ud800-\udfff]/u.test(t)))
         throw Error('Use findVisual text of 1 to 320 characters on one line.')
       if(a.icon!==undefined && !targetName.test(a.icon)) throw Error('Use an icon name saved by remember.')
+    }
+    if(op==='stroke' && a.points) {
+      const {minItems,maxItems}=actionSchema.properties.points, least=a.frame ? 0 : -100000
+      if(a.points.length<minItems || a.points.length>maxItems || !Array.from(a.points).every(p=>Array.isArray(p) && p.length===2 && Array.from(p).every(Number.isSafeInteger)))
+        throw Error('Use 2 to 64 integer [x,y] points for stroke.')
+      if(a.points.flat().some(n=>n<least || n>100000)) throw Error('Coordinate out of range at action '+(i+1))
+      if(a.points.every(([x,y])=>x===a.points[0][0] && y===a.points[0][1])) throw Error('A stroke needs two different points.')
     }
     if(a.acceptedValues && (!a.acceptedValues.length || a.acceptedValues.some(v=>typeof v!=='string')))
       throw Error('Expected acceptedValues to contain display strings.')
@@ -361,10 +370,10 @@ function bindRunWindows(batch,shot) {
   for (const [i,a] of batch.entries()) {
     if (!a || typeof a!=='object') continue
     if (shot?.window && a.frame && a.frame===shot.frame &&
-        ['move','click','scroll','drag','menu','focus','remember'].includes(a.op)) {
+        ['move','click','scroll','drag','stroke','menu','focus','remember'].includes(a.op)) {
       if ('window' in a && a.window!==shot.window)
         throw Error('The frame belongs to another window. Inspect the intended window.')
-      if (!('window' in a) && !a.popup && ['move','click','scroll','drag'].includes(a.op))
+      if (!('window' in a) && !a.popup && ['move','click','scroll','drag','stroke'].includes(a.op))
         batch[i]={...a,window:shot.window}
     }
     const prev=batch[i-1]
@@ -733,7 +742,7 @@ export class Controller {
   async run(session,actions,plan,options={}) {
     // Native settle deadlines can exceed the default 25-second job timeout.
     if (options.timeoutMs===undefined && Array.isArray(actions)) {
-      const settleMs=actions.reduce((sum,a)=>sum+(['settle','activate','reflex'].includes(a?.op) && Number.isInteger(a.ms)?a.ms:0),0)
+      const settleMs=actions.reduce((sum,a)=>sum+(['settle','activate','reflex','stroke'].includes(a?.op) && Number.isInteger(a.ms)?a.ms:0),0)
       if (settleMs>0) options={...options,timeoutMs:25000+settleMs}
     }
     return this.#submit(session,'run',options,s=>{
@@ -1774,7 +1783,7 @@ export class Controller {
         // Read-only blocks and a no-op focus must not spend this guard.
         // A framed findVisual checks the same image itself, so it spends it too.
         const first=actions.findIndex(a=>a.window===frameGuard.window &&
-          (['key','text','pasteText','setValue','click','scroll','scrollIntoView','selectItem','drag','move','menu','picker','use','reflex','moveRel','activate'].includes(a.op) ||
+          (['key','text','pasteText','setValue','click','scroll','scrollIntoView','selectItem','drag','stroke','move','menu','picker','use','reflex','moveRel','activate'].includes(a.op) ||
             (a.op==='findVisual' && a.frame)))
         if(first>=0) {
           if(!actions[first].frame) actions[first]={...actions[first],sourceFrame:frameGuard.frame}

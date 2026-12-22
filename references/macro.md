@@ -1,10 +1,11 @@
-﻿# Macro reference (SlopDive v5.3.0)
+﻿# Macro reference (SlopDive v5.4.0)
 
 Call `desktop` with `command:"macro"`. Put `session`, `keepSession`, `finish`, `resume`, `replace`, `format` and `jit` at the envelope. A new macro session stays open across calls by default until `finish:true`, `command:"stop"`, or an explicit `keepSession:false` (with an automatic 90s idle release failsafe). A retained session owns desktop control.
 
 ## Observe and act
 
-- Set `window` or identify the window by `pid` or `titlePattern`. Use `scope:"page"` for browser content and `scope:"window"` for toolbars and native apps. Omit steps or use `steps:[]` to inspect.
+- Set `window` or identify the window by `pid` or `titlePattern`. Use `scope:"page"` for browser content and `scope:"window"` for toolbars and native apps. Omit steps or use `steps:[]` to inspect. One macro takes up to 64 steps.
+- `titlePattern` matches the app name of a window that has no title, such as the Project Manager of Resolve (`"titlePattern":"Resolve"`). A matching window with a title always wins over one without.
 - Use `open`, `launch` or `window` to switch apps. Use `navigate` for HTTP(S) URLs with optional `newTab:true`. Use macro-level `includeText:true` for readable offscreen rows. `pageText` reads document text with optional `find` and `limit` up to 32000. An inspection, or the scan that finds a click target, can reuse rows up to 2.5 seconds old. Waits, checks, conditions, forms, toggles and commits always read the live tree. If an inspection looks out of date, set macro-level `fresh:true`.
 - A plain `filter` is a case-insensitive literal. Use `"$"` for prices or `"/^assign$/i"` for an explicit regex. Empty-matching regexes are rejected. Caps apply to filtered results. Partial scans cannot prove absence.
 - Use `click`, `hover`, `fill`, `toggle` and `select` by target. An array of labels tries unique exact alternatives in order. Inexact bindings appear as `bound` in JSON or `~` rows. Offscreen control IDs are looked up with permission to scroll. Use fresh IDs after each scan.
@@ -15,6 +16,7 @@ Call `desktop` with `command:"macro"`. Put `session`, `keepSession`, `finish`, `
 - `wait` delays. `waitFor` polls a target or title and accepts `untilText` as an alias for `target`. Use `assert` inline or `verify` at the end with optional polling `ms`. Checks include `fieldEquals`, `textNear`, `anyTextIncludes`, `titleIncludes`, `controlExists` and `controlAbsent`. For `textNear`, supply a unique label in `name` and the expected adjacent value in `value`. `fieldEquals` takes a `name` or a `control` ID.
 - Add `visualFallback:true` to `waitFor` to also look for `untilText` on screen, with an optional `region`. It sends no input and returns the frame and point as `findVisual`. It cannot be used with `absent`.
 - `drag` moves from `target` (or `control`) to the label in `value`, or by `dx` and `dy` pixels. With `x` and `y` it starts at a point in `frame`, or in the latest frame of the same session. `button` and `ms` are optional. `visualFallback:true` finds both labels on screen if UI Automation does not list them. A drag never commits.
+- `stroke` presses once and moves along `points`, a list of 2 to 64 [x,y] pixels in `frame`, or in the latest frame of the same session. Use it to paint, draw, lasso or trace a curve. `button` is optional, and so is `ms` (1–5000) for the whole path. See [Pixels and patterns](#pixels-and-patterns).
 
 ```json
 {"command":"macro","finish":true,"macro":{"window":10,"scope":"window","steps":[{"op":"fillForm","fields":{"Title":"Design review","Owner":"Ari","Notify":false}},{"op":"assert","type":"fieldEquals","name":"Title","value":"Design review","ms":1200}]}}
@@ -27,7 +29,7 @@ Inspect the rows first. They are cheaper than a shot, and inputs work by `contro
 - An unnamed input with one clear text label to its left gets that text as `label` (`16 e "" label="Size" ="1.0"`). Use it as a target for `fill`, `fillForm` and `fieldEquals`. The match must be exact and appears as a `~` row with `source="label"`. If two inputs share a label, neither gets it. Labels never name a commit and are not used on web pages.
 - `type` and `paste` clear their own `unverified` mark if the same focused field then holds that text (plain decimal formatting such as `40` → `40.0` is accepted in fully scanned native apps, never for leading-zero codes, 13+ digit numbers, private fields, or any web page, which still need `fieldEquals`).
 - An open mark covers its own window. Elsewhere in the same process it only blocks commits, and Enter if the window lists one. If the field has no readable value and the window shows no commit or document, Enter works, and a frame click works if Slop can read that line and finds no commit on it. Browsers keep the full block everywhere.
-- A macro continues in a popup that its own input opened in the same process, and returns to the parent when Enter, a click or a selection closes it. Act on the popup before you send Enter. Enter is refused if the popup lists a commit, so click that by its exact name. Browser popups still stop the macro.
+- A macro continues in a popup that its own input opened in the same process, and returns to the parent when Enter, a click or a selection closes it. Act on the popup before you send Enter. Enter is refused if the popup lists a commit, so click that by its exact name. Browser popups still stop the macro. A click, drag or stroke in a frame of the parent never continues in a popup.
 
 ```json
 {"command":"macro","session":"SESSION","macro":{"window":10,"scope":"window","steps":[{"op":"key","keys":"shift+space"},{"op":"type","text":"Transform"},{"op":"key","keys":"enter"},{"op":"fillForm","fields":{"Size":"0.5"}}]}}
@@ -35,7 +37,7 @@ Inspect the rows first. They are cheaper than a shot, and inputs work by `contro
 
 ## Pixels and patterns
 
-Retain a shot, then use the returned session and frame in a separate call. Replace all sample IDs and coordinates with observed ones. A trailing shot counts toward the 40-step limit.
+Retain a shot, then use the returned session and frame in a separate call. Replace all sample IDs and coordinates with observed ones. A trailing shot counts toward the 64-step limit.
 
 ```json
 {"command":"macro","keepSession":true,"macro":{"window":10,"shot":{"grid":true,"max":1024}}}
@@ -43,6 +45,14 @@ Retain a shot, then use the returned session and frame in a separate call. Repla
 
 ```json
 {"command":"macro","session":"SESSION","finish":true,"macro":{"window":10,"steps":[{"op":"click","frame":7,"x":420,"y":260},{"op":"watch","frame":7,"output":"regions","ms":1000}]}}
+```
+
+### Strokes
+
+One `stroke` is one brush path. Send all strokes of a frame in one macro. Between them Slop neither scans the UI nor lists the windows again. The window must stay in front, and no point can leave it. A stroke never commits. If an input is still `unverified`, or in a popup, Slop first reads the lines at the first and last point and refuses a commit there. End with a shot to check the result.
+
+```json
+{"command":"macro","session":"SESSION","macro":{"window":10,"shot":true,"steps":[{"op":"stroke","frame":7,"points":[[100,200],[140,210],[190,250]],"ms":40},{"op":"stroke","frame":7,"points":[[190,250],[240,230]],"button":"left"}]}}
 ```
 
 ### Find a target without a control
@@ -93,7 +103,7 @@ Use `hold` in milliseconds (10–5000) on a key or click, `moveRel` with `dx,dy`
 
 Use a single exact named click for an authorized commit such as Pay, Place Order, Send or Delete. Verify prior fills and assert the expected amount or destination first. Never use a repeat, guessed ID, pixel, shortcut or background action to commit. Check the resulting receipt or status. Dispatch alone does not prove success.
 
-A safe partial failure in a retained session can return `resumeId` (dense `resume`). Supply that ID once with the same session. Omit `macro`. An optional `replace` step replaces only the failed step and keeps the remaining steps. Invalid replacements fail preflight. Never replay uncertain input. Halt on abnormal stop. Discard old IDs after a display reset.
+A safe partial failure in a retained session can return `resumeId` (dense `resume`). Supply that ID once with the same session. Omit `macro`. An optional `replace` step replaces only the failed step and keeps the remaining steps. A `local` step that fails after it started, or after earlier input, returns no ID, because the local model may have sent input. Inspect instead. Invalid replacements fail preflight. Never replay uncertain input. Halt on abnormal stop. Discard old IDs after a display reset.
 
 ```json
 {"command":"macro","session":"SESSION","resume":"RESUME_ID","replace":{"op":"click","target":"Next","exact":true},"finish":true}
@@ -116,7 +126,7 @@ Workflows last until the process exits. Set `SLOP_JIT_PATH` to a file path to ke
 
 ## Output
 
-Dense MCP rows start with an `@w` window header and JSON-quoted labels and values. Codes include e (edit), b (button), c (checkbox), r (radio), o (combo), l (link) and t (text). Flags show offscreen (^), disabled (-), read-only (!), focused (*) and truncated (~). `rows` gives the rows shown and the total found, also with `returnUi:false`. Use envelope `format:"json"` for structured rows. Programmatic `connect()` defaults to JSON. `returnUi:false` suppresses successful rows. Failures include available fresh UI. `SLOP_LEGACY=1` additionally lists `desktop_legacy`.
+Dense MCP rows start with an `@w` window header and JSON-quoted labels and values. Codes include e (edit), b (button), c (checkbox), r (radio), o (combo), l (link) and t (text). Flags show offscreen (^), disabled (-), read-only (!), focused (*) and truncated (~). `rows` gives the rows shown and the total found, also with `returnUi:false`. Use envelope `format:"json"` for structured rows. Programmatic `connect()` defaults to JSON. `returnUi:false` suppresses successful rows. Failures include available fresh UI, limited to 48 rows: the focused control, rows that match the failed step or check, then the nearest controls. `rows=48/190` shows that there are more. Inspect with `steps:[]`, and a `filter` if you need one, to read them all. `SLOP_LEGACY=1` additionally lists `desktop_legacy`.
 
 The response that releases a session ends with one timing row. `slop` is time spent in Slop and `between` is time spent waiting for the caller. `command:"status"` returns the same totals as `timing` until another session starts.
 

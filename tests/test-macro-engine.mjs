@@ -105,10 +105,10 @@ function fixture(rows=[button]) {
 function success(r) { assert.equal(r.ok,true,r.error); assert.equal(r.verified,true) }
 
 test('schema, preflight and operation limits prevent partial input',async()=>{
-  assert.equal(macroSchema.properties.steps.maxItems,40)
+  assert.equal(macroSchema.properties.steps.maxItems,64)
   assert.equal(macroSchema.properties.ms.maximum,300000)
   const f=fixture()
-  for(const steps of [Array(41).fill(click),[click,{op:'unknown'}],[click,{op:'key',keys:'bad key'}],
+  for(const steps of [Array(65).fill(click),[click,{op:'unknown'}],[click,{op:'key',keys:'bad key'}],
     [{op:'fill',name:'X'}],[{op:'toggle',target:'X'}],[{op:'filePick',files:['relative']}],
     [{op:'waitFor'}],[{op:'scroll',direction:'sideways'}],[{op:'assert',type:'fieldEquals',value:''}]])
     assert.equal((await f.exec(steps)).ok,false)
@@ -2181,7 +2181,7 @@ test('v5 preflight validates nested fields, holds, regions and color budgets bef
     {op:'key',key:'a',hold:9},{op:'click',frame:3,x:1,y:2,hold:5001}
   ]) assert.throws(()=>compileMacro({steps:[fill,bad]}),e=>e.index===1)
   assert.throws(()=>validate([{op:'setValue',window:1,control:2,text:'a',acceptedValues:[42]}]))
-  assert.throws(()=>compileMacro({steps:Array(40).fill(click),shot:true}))
+  assert.throws(()=>compileMacro({steps:Array(64).fill(click),shot:true}))
 })
 
 test('v5 exact commits resist partial targets, ID-only clicks, repeated clicks and unverified fills',async()=>{

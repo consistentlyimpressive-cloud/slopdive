@@ -15,7 +15,8 @@ namespace Slop
     // The engine lives only in the armed helper. Pixels go directly into WinRT memory.
     internal static class ReadText
     {
-        static OcrEngine engine,second;
+        static OcrEngine engine;
+        static OcrEngine[] team;
         static string language;
         static OcrEngine Engine(string tag)
         {
@@ -29,7 +30,7 @@ namespace Slop
             if (candidate == null)
                 throw new Exception("OCR language unavailable. Installed languages: " +
                     string.Join(", ", installed.Select(x => x.LanguageTag)));
-            second=null;
+            team=null;
             language = tag;
             return engine = candidate;
         }
@@ -41,13 +42,14 @@ namespace Slop
             public List<object> lines;
             public bool partial;
         }
-        public static Reading Read(Bitmap image, Rectangle bounds, Map a, bool exact=false,long deadline=long.MaxValue)
+        public static Reading Read(Bitmap image, Rectangle bounds, Map a, bool exact=false,long deadline=long.MaxValue,
+                                   bool bypassCache=false)
         {
             var reader = Engine(Opt.Str(a,"language","auto"));
             string match = Opt.Str(a,"title","");
             int limit = Opt.Num(a,"limit",1,200,60);
             int w,h;
-            var recognized = Recognize(image,reader,Opt.Num(a,"max",128,4096,4096),deadline,out w,out h);
+            var recognized = Recognize(image,reader,Opt.Num(a,"max",128,4096,4096),deadline,bypassCache,out w,out h);
             var lines = new List<object>();
             bool more = false;
             foreach (var line in recognized)
@@ -83,10 +85,11 @@ namespace Slop
         // Look up every text in one pass at full resolution, best matches first.
         // With rows, also collect the text itself, split where a line has a wide
         // gap, so a label and its value stay apart.
-        internal static List<Capture.Spot>[] Find(Bitmap image,Rectangle bounds,string[] texts,List<Capture.Spot> rows=null)
+        internal static List<Capture.Spot>[] Find(Bitmap image,Rectangle bounds,string[] texts,List<Capture.Spot> rows=null,
+                                                   bool bypassCache=false)
         {
             int w,h;
-            var recognized=Recognize(image,Engine("auto"),int.MaxValue,long.MaxValue,out w,out h);
+            var recognized=Recognize(image,Engine("auto"),int.MaxValue,long.MaxValue,bypassCache,out w,out h);
             var lines=recognized.Select(line=>
                 line.Words.Where(word=>word.BoundingRect.Width>0 && word.BoundingRect.Height>0).ToArray()).ToArray();
             var names=lines.Select(line=>line.Select(word=>word.Text).ToArray()).ToArray();
@@ -123,22 +126,6 @@ namespace Slop
                 bounds.Y+Math.Min(bounds.Height,(int)Math.Ceiling(words.Max(word=>word.BoundingRect.Bottom)*sy)));
         }
 
-        static byte[] Pixels(Bitmap image,Rectangle tile)
-        {
-            int w=tile.Width,h=tile.Height;
-            var pixels=new byte[checked(w*h*4)];
-            // GDI+ expands 24-bit pixels here. A same-size redraw is not needed.
-            var data=image.LockBits(tile,ImageLockMode.ReadOnly,PixelFormat.Format32bppRgb);
-            try
-            {
-                if(data.Stride==w*4) Marshal.Copy(data.Scan0,pixels,0,pixels.Length);
-                else for(int row=0;row<h;row++)
-                    Marshal.Copy(IntPtr.Add(data.Scan0,row*data.Stride),pixels,row*w*4,w*4);
-            }
-            finally { image.UnlockBits(data); }
-            return pixels;
-        }
-
         sealed class Word
         {
             internal string Text;
@@ -148,20 +135,32 @@ namespace Slop
         {
             internal string Text;
             internal List<Word> Words;
+            internal double Top { get { return Words.Min(w=>w.BoundingRect.Top); } }
+            internal double Bottom { get { return Words.Max(w=>w.BoundingRect.Bottom); } }
+            internal double Left { get { return Words.Min(w=>w.BoundingRect.Left); } }
+            internal double Right { get { return Words.Max(w=>w.BoundingRect.Right); } }
         }
-        static IEnumerable<Line> Lines(OcrResult result,int offset)
+        static List<Line> Lines(OcrResult result)
         {
+            var lines=new List<Line>();
             foreach(var line in result.Lines)
             {
                 var words=new List<Word>();
-                foreach(var word in line.Words)
-                {
-                    var box=word.BoundingRect;
-                    box.X+=offset;
-                    words.Add(new Word {Text=word.Text,BoundingRect=box});
-                }
-                if(words.Count!=0) yield return new Line {Text=line.Text,Words=words};
+                foreach(var word in line.Words) words.Add(new Word {Text=word.Text,BoundingRect=word.BoundingRect});
+                if(words.Count!=0) lines.Add(new Line {Text=line.Text,Words=words});
             }
+            return lines;
+        }
+        // Merging edits lines in place, so every caller gets its own copy.
+        static List<Line> At(List<Line> lines,Point origin)
+        {
+            return lines.Select(line=>new Line {Text=line.Text,Words=line.Words.Select(word=>
+            {
+                var box=word.BoundingRect;
+                box.X+=origin.X;
+                box.Y+=origin.Y;
+                return new Word {Text=word.Text,BoundingRect=box};
+            }).ToList()}).ToList();
         }
 
         // Identify duplicate ink geometrically. The clipped version of a word
@@ -174,29 +173,121 @@ namespace Slop
             return w>0 && h>0 && Math.Min(x.Right,y.Right)-Math.Max(x.Left,y.Left)>=w*.55 &&
                 Math.Min(x.Bottom,y.Bottom)-Math.Max(x.Top,y.Top)>=h*.6;
         }
+        static bool Share(Line a,Line b) { return a.Words.Any(x=>b.Words.Any(y=>Duplicate(x,y))); }
 
-        // A word wider than the overlap can be clipped at both cuts. Either
-        // engine may even omit its fragment. Check before trimming either side.
-        static bool NeedsUnsplit(List<Line> left,List<Line> right,int seam,int pad)
+        // Pieces of one broken word overlap or touch. Two words have a space.
+        static bool Apart(List<Word> parts)
+        {
+            var boxes=parts.Select(w=>w.BoundingRect).OrderBy(r=>r.Left).ToList();
+            for(int i=1;i<boxes.Count;i++)
+                if(boxes[i].Left-boxes[i-1].Right>Math.Min(boxes[i].Height,boxes[i-1].Height)*.2) return true;
+            return false;
+        }
+
+        // Add another reading of the same pixels. A line that covers all the
+        // words of the lines it meets replaces them. Otherwise add its new
+        // words, and any that it shows in full where they had pieces. Words
+        // that it runs together, as in "PlaceOrder", stay as they were.
+        static void Adopt(List<Line> lines,Line line,bool rtl)
+        {
+            var matches=lines.Where(other=>Share(other,line)).ToList();
+            if(matches.Count==0) { lines.Add(line); return; }
+            var words=matches.SelectMany(l=>l.Words).ToList();
+            var glued=line.Words.Where(b=>Apart(words.Where(a=>Duplicate(a,b)).ToList())).ToList();
+            words.RemoveAll(a=>line.Words.Any(b=>Duplicate(a,b) && b.BoundingRect.Width>a.BoundingRect.Width*1.1 && !glued.Contains(b)));
+            var added=line.Words.Where(b=>!glued.Contains(b) && !words.Any(a=>Duplicate(a,b))).ToList();
+            if(matches.Count==1 && added.Count==0) return;
+            lines.RemoveAll(matches.Contains);
+            if(glued.Count!=0 || !words.All(a=>line.Words.Any(b=>Duplicate(a,b)))) Order(line=matches[0],words.Concat(added),rtl);
+            lines.Add(line);
+        }
+        // Add only the words that no line has, each to the row it was read in.
+        // Nothing already there is replaced.
+        static void Fill(List<Line> lines,Line line,bool rtl)
+        {
+            var missing=line.Words.Where(b=>!lines.Any(other=>other.Words.Any(a=>Duplicate(a,b)))).ToList();
+            if(missing.Count==0) return;
+            if(missing.Count==line.Words.Count) { lines.Add(line); return; }
+            var row=lines.First(other=>Share(other,line));
+            Order(row,row.Words.Concat(missing),rtl);
+        }
+        static bool SameRow(Windows.Foundation.Rect a,Windows.Foundation.Rect b)
+        {
+            double h=Math.Min(a.Height,b.Height);
+            return h>0 && Math.Min(a.Bottom,b.Bottom)-Math.Max(a.Top,b.Top)>=h*.5;
+        }
+
+        // A word wider than the overlap is clipped at both cuts, and either
+        // engine may even omit its fragment. Return the lines that hold such
+        // pieces. Check before trimming either side.
+        static List<Line> Broken(List<Line> left,List<Line> right,int seam,int pad)
         {
             // WinRT can omit the last partial glyph from the bounding box.
             // Allow a glyph's width at the cut, especially for large type.
             int start=seam-pad,end=seam+pad;
-            var ends=left.SelectMany(l=>l.Words).Select(w=>w.BoundingRect)
-                .Where(r=>r.Right>=end-Math.Max(3,r.Height)).ToList();
-            if(ends.Any(a=>a.Left<=start+3)) return true;
-            foreach(var b in right.SelectMany(l=>l.Words).Select(w=>w.BoundingRect))
+            var before=left.SelectMany(l=>l.Words).Where(w=>w.BoundingRect.Right>=start).ToList();
+            var after=right.SelectMany(l=>l.Words).Where(w=>w.BoundingRect.Left<=end).ToList();
+            var ends=before.Where(w=>w.BoundingRect.Right>=end-Math.Max(3,w.BoundingRect.Height)).ToList();
+            var starts=after.Where(w=>w.BoundingRect.Left<=start+Math.Max(3,w.BoundingRect.Height)).ToList();
+            var broken=new List<Word>();
+            broken.AddRange(ends.Where(a=>a.BoundingRect.Left<=start+3));
+            broken.AddRange(starts.Where(b=>b.BoundingRect.Right>=end-3));
+            foreach(var a in ends) foreach(var b in starts)
             {
-                if(b.Left>start+Math.Max(3,b.Height)) continue;
-                if(b.Right>=end-3) return true;
-                foreach(var a in ends)
-                {
-                    double h=Math.Min(a.Height,b.Height);
-                    if(h>0 && a.Left<=b.Right+h && Math.Min(a.Bottom,b.Bottom)-Math.Max(a.Top,b.Top)>=h*.5)
-                        return true;
-                }
+                var x=a.BoundingRect;
+                var y=b.BoundingRect;
+                if(!SameRow(x,y) || x.Left>y.Right+Math.Min(x.Height,y.Height)) continue;
+                // Two neighbors, each complete in the other tile, are no break.
+                if(after.Any(w=>!starts.Contains(w) && Duplicate(w,a)) &&
+                    before.Any(w=>!ends.Contains(w) && Duplicate(w,b))) continue;
+                broken.Add(a);
+                broken.Add(b);
             }
-            return false;
+            if(broken.Count==0) return new List<Line>();
+            Func<Line,bool> hit=line=>line.Words.Any(w=>w.BoundingRect.Right>=start && w.BoundingRect.Left<=end &&
+                broken.Any(b=>SameRow(w.BoundingRect,b.BoundingRect)));
+            return left.Where(hit).Concat(right.Where(hit)).ToList();
+        }
+
+        // Read only the rows with a broken word again, over the full extent of
+        // their lines. Everything else keeps its first reading.
+        static List<Line> Mend(List<Line> left,List<Line> right,int seam,int pad,Rectangle area,
+                               Func<Rectangle[],List<Line>[]> read)
+        {
+            var mended=new List<Line>();
+            var broken=Broken(left,right,seam,pad);
+            if(broken.Count==0) return mended;
+            var groups=new List<List<Line>>();
+            double bottom=0;
+            foreach(var line in broken.OrderBy(l=>l.Top))
+            {
+                if(groups.Count==0 || line.Top>=bottom) { groups.Add(new List<Line>()); bottom=line.Bottom; }
+                groups[groups.Count-1].Add(line);
+                bottom=Math.Max(bottom,line.Bottom);
+            }
+            int limit=(int)OcrEngine.MaxImageDimension;
+            var boxes=new List<Rectangle>();
+            foreach(var group in groups.ToList())
+            {
+                int margin=(int)Math.Max(12,Math.Min(72,group.Max(l=>l.Words.Max(w=>w.BoundingRect.Height))*.75));
+                // An engine can miss its piece altogether. Then the end of the
+                // word is unknown, so read on to the edge of that side.
+                var box=Rectangle.Intersect(area,Rectangle.FromLTRB(
+                    group.Any(left.Contains) ? (int)group.Min(l=>l.Left)-margin : area.Left,(int)group.Min(l=>l.Top)-margin,
+                    group.Any(right.Contains) ? (int)Math.Ceiling(group.Max(l=>l.Right))+margin : area.Right,
+                    (int)Math.Ceiling(group.Max(l=>l.Bottom))+margin));
+                if(box.Width<16 || box.Height<16 || Math.Max(box.Width,box.Height)>limit) groups.Remove(group);
+                else boxes.Add(box);
+            }
+            var again=read(boxes.ToArray());
+            for(int k=0;k<groups.Count;k++)
+            {
+                var group=groups[k];
+                double top=group.Min(l=>l.Top),low=group.Max(l=>l.Bottom);
+                // The margin can also show parts of the rows above and below.
+                mended.AddRange(again[k].Where(l=>{ double y=(l.Top+l.Bottom)/2; return y>=top && y<=low; }));
+            }
+            return mended;
         }
 
         // If a word touches the cut edge well inside the other tile,
@@ -206,18 +297,23 @@ namespace Slop
             int removed=line.Words.RemoveAll(w=>left ? w.BoundingRect.Right>=cut-3 : w.BoundingRect.Left<=cut+3);
             if(removed!=0) line.Text=string.Join(" ",line.Words.Select(w=>w.Text));
         }
-        static bool Adjacent(Line left,Line right,int seam)
+        // Neighboring words of one row, each complete in only one of the tiles.
+        // The seam itself can lie in either word or in the space between them.
+        static bool Adjacent(Line left,Line right,int seam,int pad)
         {
             var a=left.Words.OrderByDescending(w=>w.BoundingRect.Right).First().BoundingRect;
             var b=right.Words.OrderBy(w=>w.BoundingRect.Left).First().BoundingRect;
             double h=Math.Min(a.Height,b.Height);
-            return h>0 && a.Right<=seam && b.Left>=seam && b.Left-a.Right<=h*.75 &&
+            double gap=b.Left-a.Right;
+            return h>0 && a.Right<=seam+pad && b.Left>=seam-pad && gap>=-h*.25 && gap<=h*.75 &&
                 Math.Min(a.Bottom,b.Bottom)-Math.Max(a.Top,b.Top)>=h*.6;
         }
 
-        static List<Line> Merge(List<Line> left,List<Line> right,int seam,int pad,bool rtl,Func<List<Line>> unsplit)
+        // Join two columns of tiles that share 2*pad pixels around the seam.
+        static List<Line> Merge(List<Line> left,List<Line> right,int seam,int pad,bool rtl,Rectangle area,
+                                Func<Rectangle[],List<Line>[]> read)
         {
-            if(NeedsUnsplit(left,right,seam,pad)) return unsplit();
+            var mended=Mend(left,right,seam,pad,area,read);
             var boundary=left.Where(l=>l.Words.Any(w=>w.BoundingRect.Right>=seam-pad)).ToList();
             foreach(var line in boundary) TrimEdge(line,seam+pad,true);
             boundary.RemoveAll(line=>line.Words.Count==0);
@@ -230,10 +326,10 @@ namespace Slop
                 if(line.Words.Count==0) continue;
                 // The engines can split a row differently. Consume all groups
                 // sharing actual ink, including a split of one merged label.
-                var matches=boundary.Where(other=>line.Words.Any(b=>other.Words.Any(a=>Duplicate(a,b)))).ToList();
+                var matches=boundary.Where(other=>Share(other,line)).ToList();
                 if(matches.Count==0)
                 {
-                    var near=boundary.FirstOrDefault(other=>Adjacent(other,line,seam));
+                    var near=boundary.FirstOrDefault(other=>Adjacent(other,line,seam,pad));
                     if(near==null) { left.Add(line); continue; }
                     matches.Add(near);
                 }
@@ -257,63 +353,401 @@ namespace Slop
                 }
                 if(words.SequenceEqual(joined.Words)) continue;
                 if(words.SequenceEqual(line.Words)) { joined.Words=words; joined.Text=line.Text; continue; }
-                joined.Words=words.OrderBy(w=>rtl ? -w.BoundingRect.Right : w.BoundingRect.Left).ToList();
-                joined.Text=string.Join(" ",joined.Words.Select(w=>w.Text));
+                Order(joined,words,rtl);
             }
-            return left.OrderBy(l=>l.Words.Min(w=>w.BoundingRect.Top))
-                .ThenBy(l=>rtl ? -l.Words.Max(w=>w.BoundingRect.Right) : l.Words.Min(w=>w.BoundingRect.Left)).ToList();
+            foreach(var line in mended) Adopt(left,line,rtl);
+            return left;
+        }
+        static void Order(Line line,IEnumerable<Word> words,bool rtl)
+        {
+            line.Words=words.OrderBy(w=>rtl ? -w.BoundingRect.Right : w.BoundingRect.Left).ToList();
+            line.Text=string.Join(" ",line.Words.Select(w=>w.Text));
         }
 
-        // Prepare each tile synchronously, so two locks never overlap on the
-        // GDI+ image. WinRT can recognize the first while we copy the second.
-        static async Task<OcrResult> Tile(Bitmap image,Rectangle box,OcrEngine reader,long deadline)
+        // Join two tiles of one column that share 2*lap rows around the cut.
+        // The cut normally runs between lines. Otherwise the lines on it come
+        // from the upper tile, unless its edge clips them.
+        static List<Line> Stack(List<Line> upper,List<Line> lower,int cut,int lap,bool rtl,Rectangle area,
+                                Func<Rectangle[],List<Line>[]> read)
         {
+            // Clipped type can report a box that ends short of the edge.
+            Func<Line,double> slack=l=>Math.Max(3,(l.Bottom-l.Top)*.2);
+            var clipped=new List<Line>();
+            var lines=new List<Line>();
+            // Whole lines past the cut. The other tile reads them too, but can miss a word.
+            var spare=new List<Line>();
+            foreach(var line in upper)
+            {
+                bool whole=line.Bottom<cut+lap-slack(line);
+                if(line.Top<cut) (whole ? lines : clipped).Add(line);
+                else if(whole) spare.Add(line);
+            }
+            foreach(var line in lower)
+            {
+                bool whole=line.Top>cut-lap+slack(line);
+                if(line.Bottom<=cut) { if(whole) spare.Add(line); }
+                else if(!whole) clipped.Add(line);
+                else if(line.Top>=cut+lap) lines.Add(line);
+                else Adopt(lines,line,rtl);
+            }
+            // Type taller than the overlap can be clipped in both tiles.
+            clipped.RemoveAll(line=>line.Words.All(b=>lines.Any(o=>o.Words.Any(a=>Duplicate(a,b)))));
+            if(clipped.Count!=0)
+            {
+                int top=(int)clipped.Min(l=>l.Top),low=(int)Math.Ceiling(clipped.Max(l=>l.Bottom));
+                int margin=Math.Max(24,(low-top)/2);
+                var box=Rectangle.Intersect(area,Rectangle.FromLTRB(area.Left,top-margin,area.Right,low+margin));
+                var again=read(new[]{box})[0].Where(l=>l.Top<cut && l.Bottom>cut).ToList();
+                foreach(var line in again.Count==0 ? clipped : again) Adopt(lines,line,rtl);
+                // A repair answers for its own words. Keep the piece of any other.
+                if(again.Count!=0) foreach(var line in clipped) Fill(lines,line,rtl);
+            }
+            foreach(var line in spare) Fill(lines,line,rtl);
+            return lines;
+        }
+
+        // What OCR needs from the locked pixels of one image.
+        sealed class View : Raster
+        {
+            internal View(Bitmap image) : base(image) { }
+
+            // One BGRA copy of a tile. WinRT ignores the fourth byte.
+            internal byte[] Copy(Rectangle box)
+            {
+                int w=box.Width,wide=w*4;
+                var pixels=new byte[checked(wide*box.Height)];
+                if(Bytes==4)
+                {
+                    for(int y=0;y<box.Height;y++) Marshal.Copy(Row(box.X,box.Y+y),pixels,y*wide,wide);
+                    return pixels;
+                }
+                // Four pixels are three words. Only whole groups are unpacked
+                // that way, so no read passes the end of the row.
+                int groups=w/4,rest=w-groups*4;
+                var packed=new int[groups*3+1];
+                var row=new int[groups*4];
+                var tail=new byte[9];
+                for(int y=0;y<box.Height;y++)
+                {
+                    Marshal.Copy(Row(box.X,box.Y+y),packed,0,groups*3);
+                    for(int i=0,j=0;j<row.Length;i+=3,j+=4)
+                    {
+                        uint a=(uint)packed[i],b=(uint)packed[i+1],c=(uint)packed[i+2];
+                        row[j]=(int)a; row[j+1]=(int)(a>>24|b<<8); row[j+2]=(int)(b>>16|c<<16); row[j+3]=(int)(c>>8);
+                    }
+                    Buffer.BlockCopy(row,0,pixels,y*wide,row.Length*4);
+                    if(rest==0) continue;
+                    Marshal.Copy(Row(box.X+groups*4,box.Y+y),tail,0,rest*3);
+                    for(int i=0;i<rest;i++) for(int c=0;c<3;c++) pixels[y*wide+(groups*4+i)*4+c]=tail[i*3+c];
+                }
+                return pixels;
+            }
+
+            // Two keyed 64-bit lanes over every byte of the tile, never a
+            // sample. Each step is a bijection, so a change within any eight
+            // bytes always changes both lanes.
+            internal void Print(Rectangle box,out ulong one,out ulong two)
+            {
+                int wide=box.Width*Bytes,whole=wide/8,rest=wide-whole*8;
+                var row=new long[whole+1];
+                var tail=new byte[8];
+                ulong a=Keys[0],b=Keys[1],p=Keys[2]|1,q=Keys[3]|1;
+                for(int y=box.Top;y<box.Bottom;y++)
+                {
+                    var from=Row(box.X,y);
+                    Marshal.Copy(from,row,0,whole);
+                    if(rest!=0)
+                    {
+                        Marshal.Copy(IntPtr.Add(from,whole*8),tail,0,rest);
+                        row[whole]=BitConverter.ToInt64(tail,0);
+                    }
+                    for(int i=0;i<row.Length;i++)
+                    {
+                        ulong v=(ulong)row[i];
+                        a=unchecked((a^v)*p); a^=a>>32;
+                        b=unchecked((b+v)*q); b^=b>>29;
+                    }
+                }
+                one=a;
+                two=b;
+            }
+
+            // For each x in the band, count the rows with an edge nearby.
+            internal int[] Columns(int left,int right,int height)
+            {
+                const int near=5,step=2;
+                int x0=Math.Max(0,left-near-1),n=Math.Min(Size.Width,right+near+1)-x0;
+                var cost=new int[right-left];
+                var row=new byte[n*Bytes];
+                for(int y=0;y<height;y+=step)
+                {
+                    Marshal.Copy(Row(x0,y),row,0,row.Length);
+                    int until=0;
+                    for(int x=1;x<n;x++)
+                    {
+                        if(!Edge(row,x*Bytes)) continue;
+                        int stop=Math.Min(cost.Length-1,x0+x+near-left);
+                        for(int i=Math.Max(until,x0+x-near-left);i<=stop;i++) cost[i]++;
+                        until=Math.Max(until,stop+1);
+                    }
+                }
+                return cost;
+            }
+            // For each y in the band, count the edges on it and beside it.
+            internal int[] Rows(int top,int bottom,int left,int right)
+            {
+                const int near=2;
+                int y0=Math.Max(0,top-near),n=Math.Min(Size.Height,bottom+near)-y0;
+                var edges=new int[n];
+                var row=new byte[(right-left)*Bytes];
+                for(int y=0;y<n;y++)
+                {
+                    Marshal.Copy(Row(left,y0+y),row,0,row.Length);
+                    for(int i=Bytes;i<row.Length;i+=Bytes) if(Edge(row,i)) edges[y]++;
+                }
+                var cost=new int[bottom-top];
+                for(int i=0;i<cost.Length;i++)
+                    for(int y=Math.Max(0,top+i-near-y0);y<=Math.Min(n-1,top+i+near-y0);y++) cost[i]+=edges[y];
+                return cost;
+            }
+            bool Edge(byte[] row,int i)
+            {
+                return Math.Abs(row[i]-row[i-Bytes])+Math.Abs(row[i+1]-row[i+1-Bytes])+Math.Abs(row[i+2]-row[i+2-Bytes])>=40;
+            }
+        }
+        // A new key in every process. No page can prepare two views that collide.
+        static readonly ulong[] Keys=NewKeys();
+        static ulong[] NewKeys()
+        {
+            var bytes=new byte[32];
+            using(var random=new System.Security.Cryptography.RNGCryptoServiceProvider()) random.GetBytes(bytes);
+            return Enumerable.Range(0,4).Select(i=>BitConverter.ToUInt64(bytes,i*8)).ToArray();
+        }
+
+        // Readings of recent frames and of their tiles, so a small change reads
+        // only its own tile again. The key covers every pixel, so an entry can
+        // only answer for identical pixels. Age just bounds what is kept.
+        sealed class Known
+        {
+            internal ulong One,Two;
+            internal int Width,Height,Bytes,Scaled;
+            internal string Language;
+            internal long Time;
+            internal List<Line> Lines;
+            internal bool Same(Known k)
+            {
+                return One==k.One && Two==k.Two && Width==k.Width && Height==k.Height && Bytes==k.Bytes &&
+                    Scaled==k.Scaled && Language==k.Language;
+            }
+        }
+        const int KeepMs=15000,Keep=48; // At least four full frames with their tiles.
+        static readonly List<Known> known=new List<Known>();
+        static List<Line> Recall(Known key)
+        {
+            lock(known)
+            {
+                known.RemoveAll(k=>key.Time-k.Time>KeepMs);
+                var hit=known.Find(k=>k.Same(key));
+                return hit==null ? null : hit.Lines;
+            }
+        }
+        static void Remember(Known key)
+        {
+            lock(known)
+            {
+                known.RemoveAll(k=>k.Same(key));
+                if(known.Count>=Keep) known.RemoveAt(0);
+                known.Add(key);
+            }
+        }
+
+        // The same key for a whole image, computed in bands side by side.
+        static Known Frame(Bitmap image,int scaled,string tag)
+        {
+            var key=new Known {Width=image.Width,Height=image.Height,Scaled=scaled,Language=tag,Time=Session.UiTime};
+            int bands=Math.Max(1,Math.Min(8,image.Height/120));
+            var one=new ulong[bands];
+            var two=new ulong[bands];
+            using(var view=new View(image))
+            {
+                key.Bytes=view.Bytes;
+                Raster.Each(bands,i=>
+                {
+                    int top=key.Height*i/bands;
+                    view.Print(new Rectangle(0,top,key.Width,key.Height*(i+1)/bands-top),out one[i],out two[i]);
+                });
+            }
+            for(int i=0;i<bands;i++)
+            {
+                key.One=unchecked((key.One^one[i])*(Keys[2]|1)); key.One^=key.One>>32;
+                key.Two=unchecked((key.Two+two[i])*(Keys[3]|1)); key.Two^=key.Two>>29;
+            }
+            return key;
+        }
+
+        // One engine refuses a second read while it is busy. Creating another
+        // takes well under a millisecond once the language is loaded.
+        static OcrEngine[] Team(OcrEngine reader,int count)
+        {
+            if(team==null || team[0]!=reader) team=new[]{reader};
+            while(team.Length<count)
+            {
+                var next=OcrEngine.TryCreateFromLanguage(reader.RecognizerLanguage);
+                if(next==null) break;
+                team=team.Concat(new[]{next}).ToArray();
+            }
+            return team;
+        }
+
+        // Read each box of the image. Unchanged tiles come from memory.
+        static List<Line>[] Tiles(Bitmap image,Rectangle[] boxes,OcrEngine reader,long deadline,bool bypass)
+        {
+            var result=new List<Line>[boxes.Length];
+            if(boxes.Length==0) return result;
             Session.Check();
             if(Session.UiTime>=deadline) throw new TimeoutException("OCR deadline reached.");
-            using(var input=SoftwareBitmap.CreateCopyFromBuffer(WinRt.Buffer(Pixels(image,box)),
-                BitmapPixelFormat.Bgra8,box.Width,box.Height,BitmapAlphaMode.Ignore))
+            var keys=new Known[boxes.Length];
+            var pixels=new byte[boxes.Length][];
+            string tag=reader.RecognizerLanguage.LanguageTag;
+            long time=Session.UiTime;
+            using(var view=new View(image)) Raster.Each(boxes.Length,i=>
+            {
+                var key=keys[i]=new Known {Width=boxes[i].Width,Height=boxes[i].Height,Bytes=view.Bytes,Language=tag,Time=time};
+                view.Print(boxes[i],out key.One,out key.Two);
+                if(!bypass) result[i]=Recall(key);
+                if(result[i]==null) pixels[i]=view.Copy(boxes[i]);
+            });
+            var missing=Enumerable.Range(0,boxes.Length).Where(i=>result[i]==null).ToArray();
+            if(missing.Length!=0)
+            {
+                var readers=Team(reader,Math.Min(missing.Length,MaxTiles));
+                WaitTiles(Task.WhenAll(readers.Take(missing.Length).Select((worker,first)=>Task.Run(()=>
+                    Work(worker,missing.Where((_,k)=>k%readers.Length==first).ToArray(),boxes,pixels,result,deadline)))),deadline);
+                foreach(int i in missing) { keys[i].Lines=result[i]; Remember(keys[i]); }
+            }
+            for(int i=0;i<boxes.Length;i++) result[i]=At(result[i],boxes[i].Location);
+            return result;
+        }
+        static async Task Work(OcrEngine reader,int[] mine,Rectangle[] boxes,byte[][] pixels,List<Line>[] result,long deadline)
+        {
+            foreach(int i in mine)
             {
                 if(Session.UiTime>=deadline) throw new TimeoutException("OCR deadline reached.");
-                return await reader.RecognizeAsync(input).TaskFor().ConfigureAwait(false);
+                using(var input=SoftwareBitmap.CreateCopyFromBuffer(WinRt.Buffer(pixels[i]),
+                    BitmapPixelFormat.Bgra8,boxes[i].Width,boxes[i].Height,BitmapAlphaMode.Ignore))
+                {
+                    pixels[i]=null;
+                    result[i]=Lines(await reader.RecognizeAsync(input).TaskFor().ConfigureAwait(false));
+                }
             }
         }
 
-        static List<Line> Recognize(Bitmap image,OcrEngine reader,int max,long deadline,out int w,out int h)
+        // Tiles run side by side, so a frame takes as long as its slowest tile.
+        // More than eight only adds seams. A strip of a few rows stays in one
+        // piece, so a check of the line around a point never meets a seam.
+        const int MaxTiles=8,Pad=96,Lap=40; // Keep long UI labels intact across a seam.
+        static Size Grid(int w,int h)
         {
-            max = Math.Min((int)OcrEngine.MaxImageDimension,max);
-            double ratio = Math.Min(1, max / (double)Math.Max(image.Width,image.Height));
-            w = Math.Max(1,(int)Math.Round(image.Width * ratio));
-            h = Math.Max(1,(int)Math.Round(image.Height * ratio));
+            int most=Math.Max(2,Math.Min(MaxTiles,Environment.ProcessorCount/2));
+            int columns=h<320 ? 1 : Math.Max(1,Math.Min(4,(int)Math.Round(w/860.0)));
+            int rows=w<160 ? 1 : Math.Max(1,Math.Min(4,(int)(h/(columns==1 ? 300.0 : 540.0))));
+            while(columns*rows>most) { if(rows>1 && (columns==1 || h/rows<w/columns)) rows--; else columns--; }
+            return new Size(columns,rows);
+        }
+        // Prefer the emptiest line, then the one nearest to an even split.
+        static int Quietest(int[] cost)
+        {
+            int best=cost.Length/2;
+            for(int d=1;d<=cost.Length/2;d++)
+            {
+                int low=cost.Length/2-d,high=cost.Length/2+d;
+                if(low>=0 && cost[low]<cost[best]) best=low;
+                if(high<cost.Length && cost[high]<cost[best]) best=high;
+            }
+            return best;
+        }
+
+        static List<Line> Recognize(Bitmap image,OcrEngine reader,int max,long deadline,bool bypass,out int w,out int h)
+        {
+            int limit=(int)OcrEngine.MaxImageDimension;
+            double longest=Math.Max(image.Width,image.Height),ratio=Math.Min(1,max/longest);
+            Size grid;
+            for(;;)
+            {
+                w=Math.Max(1,(int)Math.Round(image.Width*ratio));
+                h=Math.Max(1,(int)Math.Round(image.Height*ratio));
+                grid=Grid(w,h);
+                // Each tile has to fit the engine, not the whole frame.
+                int widest=grid.Width==1 ? w : w/grid.Width*4/3+2*Pad+2,tallest=grid.Height==1 ? h : h/grid.Height*7/5+2*Lap+2;
+                if(Math.Max(widest,tallest)<=limit || Math.Max(w,h)<=limit) break;
+                ratio=Math.Min(ratio,limit/longest);
+            }
             if (w < 16 || h < 16) throw new Exception("OCR region too small. Increase the crop padding.");
-            int seam=w/2;
-            const int pad=96; // Keep long UI labels intact across the seam.
-            bool split=w>=1600 && h>=900;
-            if(split && second==null) second=OcrEngine.TryCreateFromLanguage(reader.RecognizerLanguage);
-            split=split && second!=null;
-            var full=new Rectangle(0,0,w,h);
-            using(var rgb=w==image.Width && h==image.Height ? null : new Bitmap(w,h,PixelFormat.Format32bppRgb))
+            // One tile covers a small image by itself and is remembered as a tile.
+            bool split=grid.Width*grid.Height>1;
+            var frame=split || w!=image.Width ? Frame(image,w,reader.RecognizerLanguage.LanguageTag) : null;
+            var same=frame==null || bypass ? null : Recall(frame);
+            if(same!=null) return At(same,Point.Empty);
+            using(var small=w==image.Width && h==image.Height ? null : Capture.Shrink(image,w,h))
             {
-                if(rgb!=null) using(var g=Graphics.FromImage(rgb)) g.DrawImage(image,new Rectangle(0,0,w,h));
-                var source=rgb ?? image;
-                var first=Tile(source,new Rectangle(0,0,split ? seam+pad : w,h),reader,deadline);
-                var pending=split ? Task.WhenAll(first,Tile(source,new Rectangle(seam-pad,0,w-seam+pad,h),second,deadline))
-                                  : Task.WhenAll(first);
-                var recognized=WaitTiles(pending,deadline);
-                var lines=Lines(recognized[0],0).ToList();
-                if(split) lines=Merge(lines,Lines(recognized[1],seam-pad).ToList(),seam,pad,
-                    reader.RecognizerLanguage.LayoutDirection==LanguageLayoutDirection.Rtl,
-                    delegate {
-                        var single=WaitTiles(Task.WhenAll(Tile(source,full,reader,deadline)),deadline);
-                        return Lines(single[0],0).ToList();
+                var source=small ?? image;
+                bool rtl=reader.RecognizerLanguage.LayoutDirection==LanguageLayoutDirection.Rtl;
+                Func<Rectangle[],List<Line>[]> read=some=>Tiles(source,some,reader,deadline,bypass);
+                if(!split) return Finish(read(new[]{new Rectangle(0,0,w,h)})[0],frame);
+
+                // Cut between columns of the layout, then between the lines of
+                // each column, so almost no text crosses a cut.
+                int columns=grid.Width,rows=grid.Height,wide=w,high=h;
+                var xs=new int[columns+1];
+                var ys=new int[columns][];
+                xs[columns]=w;
+                using(var view=new View(source))
+                {
+                    if(columns>1) Raster.Each(columns-1,i=>
+                    {
+                        int at=wide*(i+1)/columns,reach=wide/columns/6;
+                        xs[i+1]=at-reach+Quietest(view.Columns(at-reach,at+reach+1,high));
                     });
+                    Raster.Each(columns,c=>
+                    {
+                        ys[c]=new int[rows+1];
+                        ys[c][rows]=high;
+                        for(int r=1;r<rows;r++)
+                        {
+                            int at=high*r/rows,reach=high/rows/5;
+                            ys[c][r]=at-reach+Quietest(view.Rows(at-reach,at+reach+1,xs[c],xs[c+1]));
+                        }
+                    });
+                }
+                var boxes=new Rectangle[columns*rows];
+                for(int c=0;c<columns;c++) for(int r=0;r<rows;r++)
+                    boxes[c*rows+r]=Rectangle.Intersect(new Rectangle(0,0,w,h),Rectangle.FromLTRB(
+                        c==0 ? 0 : xs[c]-Pad,r==0 ? 0 : ys[c][r]-Lap,
+                        c==columns-1 ? w : xs[c+1]+Pad,r==rows-1 ? h : ys[c][r+1]+Lap));
+                var tiles=read(boxes);
+                List<Line> all=null;
+                for(int c=0;c<columns;c++)
+                {
+                    int left=boxes[c*rows].Left,right=boxes[c*rows].Right;
+                    var column=tiles[c*rows];
+                    for(int r=1;r<rows;r++)
+                        column=Stack(column,tiles[c*rows+r],ys[c][r],Lap,rtl,new Rectangle(left,0,right-left,h),read);
+                    all=c==0 ? column : Merge(all,column,xs[c],Pad,rtl,new Rectangle(0,0,right,h),read);
+                }
                 if(Session.UiTime>=deadline) throw new TimeoutException("OCR deadline reached.");
-                return lines;
+                return Finish(all.OrderBy(l=>l.Top).ThenBy(l=>rtl ? -l.Right : l.Left).ToList(),frame);
             }
         }
-
-        static OcrResult[] WaitTiles(Task<OcrResult[]> pending,long deadline)
+        static List<Line> Finish(List<Line> lines,Known frame)
         {
-            OcrResult[] recognized;
+            if(frame==null) return lines;
+            frame.Lines=lines;
+            Remember(frame);
+            return At(lines,Point.Empty);
+        }
+
+        static void WaitTiles(Task pending,long deadline)
+        {
             try
             {
                 while(!pending.IsCompleted)
@@ -325,22 +759,22 @@ namespace Slop
                     try { pending.Wait((int)Math.Min(25L,left)); }
                     catch(AggregateException) { break; } // GetAwaiter unwraps the original failure.
                 }
-                recognized=pending.GetAwaiter().GetResult();
+                pending.GetAwaiter().GetResult();
             }
             finally
             {
                 if(!pending.IsCompleted)
                 {
-                    // Each Tile owns its input until WinRT finishes. A later
-                    // request must not reuse either busy engine after a stop.
-                    engine=second=null;
+                    // Each worker owns its input until WinRT finishes. A later
+                    // request must not reuse a busy engine after a stop.
+                    engine=null;
+                    team=null;
                     pending.ContinueWith(t=>{ if(t.IsFaulted) t.Exception.Handle(e=>true); },TaskScheduler.Default);
                 }
             }
             Session.Check();
             Session.CheckDisplay();
             if(Session.UiTime>=deadline) throw new TimeoutException("OCR deadline reached.");
-            return recognized;
         }
     }
 }

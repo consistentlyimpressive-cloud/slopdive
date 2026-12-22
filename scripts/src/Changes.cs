@@ -4,9 +4,44 @@ using Map = System.Collections.Generic.Dictionary<string,object>;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 
 namespace Slop
 {
+    // The rows of one locked bitmap, readable from several threads. 24-bit and
+    // 32-bit images are locked as they are, so GDI+ copies nothing.
+    internal class Raster : IDisposable
+    {
+        readonly Bitmap image;
+        readonly BitmapData data;
+        // GDI+ refuses even a size query while another thread makes one.
+        internal readonly Size Size;
+        internal readonly int Bytes;
+        internal Raster(Bitmap image)
+        {
+            this.image=image;
+            Size=image.Size;
+            var format=image.PixelFormat==PixelFormat.Format24bppRgb ? PixelFormat.Format24bppRgb : PixelFormat.Format32bppRgb;
+            Bytes=format==PixelFormat.Format24bppRgb ? 3 : 4;
+            data=image.LockBits(new Rectangle(Point.Empty,Size),ImageLockMode.ReadOnly,format);
+        }
+        internal IntPtr Row(int x,int y) { return IntPtr.Add(data.Scan0,y*data.Stride+x*Bytes); }
+        public void Dispose() { image.UnlockBits(data); }
+
+        // Session guards belong to the calling thread. Never check them in body.
+        internal static void Each(int count,Action<int> body)
+        {
+            if(count==1) { body(0); return; }
+            try { Parallel.For(0,count,body); }
+            catch(AggregateException e) { throw e.InnerException; }
+        }
+        // Split rows into even bands. A small image is not worth the threads.
+        internal static int Bands(Size size,int rows)
+        {
+            return size.Width*(long)size.Height<500000 ? 1 : Math.Max(1,Math.Min(rows,Math.Min(16,Environment.ProcessorCount)));
+        }
+    }
+
     // Sample the same grid on each poll. Only coarse tile signatures survive a capture.
     internal sealed class Changes
     {
@@ -25,23 +60,23 @@ namespace Slop
         }
         public Changes(Bitmap image,Point? origin=null) : this(image.Size)
         {
-            Read(image,new Scratch(size.Width),origin);
+            Read(image,Buffers(),origin);
         }
 
-        // Hold the four sampled rows of one tile band. Accumulate each
-        // tile in locals and overwrite both signatures even when masked.
+        // Hold the four sampled rows of one tile row, for each thread its own.
+        // Accumulate each tile in locals and overwrite both signatures even
+        // when masked.
         sealed class Scratch
         {
-            internal readonly byte[] pixels;
+            internal byte[] pixels;
             internal bool[] mask;
-            internal Scratch(int width) { pixels=new byte[width*3*(Tile/2)]; }
         }
 
         // A poll needs only the current grid and its predecessor. Keep
         // scratch storage local to this loop, never on a published baseline.
         internal sealed class Poll
         {
-            readonly Scratch scratch;
+            readonly Scratch[] scratch;
             readonly Point? origin;
             Changes first, second;
             internal Poll(Size size,Point? origin=null)
@@ -49,7 +84,7 @@ namespace Slop
                 this.origin=origin;
                 first=new Changes(size);
                 second=new Changes(size);
-                scratch=new Scratch(size.Width);
+                scratch=first.Buffers();
             }
             // A returned grid can be retained only through the next sample,
             // or indefinitely once the loop exits.
@@ -63,55 +98,62 @@ namespace Slop
                 return first;
             }
         }
-        void Read(Bitmap image,Scratch scratch,Point? origin)
+        Scratch[] Buffers()
         {
-            int width=size.Width,height=size.Height;
-            var pixels=scratch.pixels;
+            var buffers=new Scratch[Raster.Bands(size,(size.Height+Tile-1)/Tile)];
+            for(int i=0;i<buffers.Length;i++) buffers[i]=new Scratch();
+            return buffers;
+        }
+        void Read(Bitmap image,Scratch[] scratch,Point? origin)
+        {
+            Session.Check();
             var halo=origin.HasValue ? Session.HaloBounds : null;
+            int tiles=(size.Height+Tile-1)/Tile;
+            using(var raster=new Raster(image)) Raster.Each(scratch.Length,i=>
+                Read(raster,scratch[i],halo,origin,tiles*i/scratch.Length,tiles*(i+1)/scratch.Length));
+        }
+        void Read(Raster image,Scratch scratch,Rectangle[] halo,Point? origin,int first,int last)
+        {
+            int width=size.Width,height=size.Height,bytes=image.Bytes;
+            if(scratch.pixels==null || scratch.pixels.Length<width*bytes*(Tile/2)) scratch.pixels=new byte[width*bytes*(Tile/2)];
+            var pixels=scratch.pixels;
             if(halo!=null && scratch.mask==null) scratch.mask=new bool[width*(Tile/2)];
             var masked=halo==null ? null : scratch.mask;
-            var bits=image.LockBits(new Rectangle(Point.Empty,size),ImageLockMode.ReadOnly,PixelFormat.Format24bppRgb);
-            try
+            for(int top=first*Tile,k=first*columns;top<Math.Min(height,last*Tile);top+=Tile)
             {
-                int k=0;
-                for(int top=0;top<height;top+=Tile)
+                int rows=(Math.Min(Tile,height-top)+1)/2;
+                if(masked!=null) Array.Clear(masked,0,rows*width);
+                for(int j=0;j<rows;j++)
                 {
-                    if((top&127)==0) Session.Check();
-                    int rows=(Math.Min(Tile,height-top)+1)/2;
-                    if(masked!=null) Array.Clear(masked,0,rows*width);
-                    for(int j=0;j<rows;j++)
+                    int y=top+j*2;
+                    Marshal.Copy(image.Row(0,y),pixels,j*width*bytes,width*bytes);
+                    if(halo==null) continue;
+                    int sy=origin.Value.Y+y;
+                    foreach(var edge in halo)
                     {
-                        int y=top+j*2;
-                        Marshal.Copy(IntPtr.Add(bits.Scan0,y*bits.Stride),pixels,j*width*3,width*3);
-                        if(halo==null) continue;
-                        int sy=origin.Value.Y+y;
-                        foreach(var edge in halo)
-                        {
-                            if(sy<edge.Top || sy>=edge.Bottom) continue;
-                            int end=Math.Min(width,edge.Right-origin.Value.X);
-                            for(int x=Math.Max(0,edge.Left-origin.Value.X);x<end;x++) masked[j*width+x]=true;
-                        }
-                    }
-                    for(int left=0;left<width;left+=Tile,k++)
-                    {
-                        uint hash=0;
-                        int red=0,green=0,blue=0,n=0,right=Math.Min(left+Tile,width);
-                        for(int j=0;j<rows;j++)
-                        for(int x=left;x<right;x+=2)
-                        {
-                            int index=j*width+x;
-                            if(masked!=null && masked[index]) continue;
-                            int p=index*3;
-                            int b=pixels[p],g=pixels[p+1],r=pixels[p+2];
-                            hash=unchecked((hash^((uint)(r<<16|g<<8|b)&0xfcfcfcu))*16777619u);
-                            red+=r; green+=g; blue+=b; n++;
-                        }
-                        hashes[k]=hash;
-                        colors[k]=n==0 ? 0 : (red/n<<16)|(green/n<<8)|blue/n;
+                        if(sy<edge.Top || sy>=edge.Bottom) continue;
+                        int end=Math.Min(width,edge.Right-origin.Value.X);
+                        for(int x=Math.Max(0,edge.Left-origin.Value.X);x<end;x++) masked[j*width+x]=true;
                     }
                 }
+                for(int left=0;left<width;left+=Tile,k++)
+                {
+                    uint hash=0;
+                    int red=0,green=0,blue=0,n=0,right=Math.Min(left+Tile,width);
+                    for(int j=0;j<rows;j++)
+                    for(int x=left;x<right;x+=2)
+                    {
+                        int index=j*width+x;
+                        if(masked!=null && masked[index]) continue;
+                        int p=index*bytes;
+                        int b=pixels[p],g=pixels[p+1],r=pixels[p+2];
+                        hash=unchecked((hash^((uint)(r<<16|g<<8|b)&0xfcfcfcu))*16777619u);
+                        red+=r; green+=g; blue+=b; n++;
+                    }
+                    hashes[k]=hash;
+                    colors[k]=n==0 ? 0 : (red/n<<16)|(green/n<<8)|blue/n;
+                }
             }
-            finally { image.UnlockBits(bits); }
         }
 
         string ComponentColor(int[] queue,int count)

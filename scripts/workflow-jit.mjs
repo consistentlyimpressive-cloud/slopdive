@@ -5,6 +5,8 @@ import {dirname} from 'node:path'
 // Bounded promotion cache, process-local unless a caller names a store file.
 // Never retain the source macro or metadata.
 const cache=new Map(), capacity=128, maxStoreBytes=2*1024*1024
+// The most steps that one macro takes, so also the most that one workflow replays.
+export const maxSteps=64
 const fromDisk=new Set() // IDs loaded from a store and not verified again in this process.
 const digest=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex')
 const volatile=new Set(['verified','ok','params','values','timestamp','promoteAfter'])
@@ -73,7 +75,7 @@ const same=(hit,field,hash)=>!hash || fingerprint(hit,field)===hash
 // promoteAfter:1 promotes the first verified run. The default needs two identical runs.
 export function recordVerifiedMacro(meta,steps,bound=[],{promoteAfter=meta?.promoteAfter??2}={}) {
   if(meta?.verified!==true || meta.ok===false || meta.unverified || !Array.isArray(steps) || !steps.length ||
-    steps.length>40 || !Array.isArray(bound) || !Number.isSafeInteger(promoteAfter) || promoteAfter<1) return null
+    steps.length>maxSteps || !Array.isArray(bound) || !Number.isSafeInteger(promoteAfter) || promoteAfter<1) return null
   // Only caller-supplied static labels may enter the template in clear text.
   // Provider names, automation IDs and landmarks can echo form values.
   const values=new Set(), entered=new Set()
@@ -247,7 +249,7 @@ function validStep(row) {
     optional(x.selector,validSelector) && (form?staticLabel(x.field) && !isCommit(x.field):x.field===field && x.boolean===(s.op==='toggle')))
 }
 const validEntry=e=>only(e,'template','runs','promoted') && isBoolean(e.promoted) && Number.isSafeInteger(e.runs) && e.runs>0 &&
-  Array.isArray(e.template) && e.template.length>0 && e.template.length<=40 && e.template.every(validStep) && commitsGuarded(e.template.map(row=>row.step))
+  Array.isArray(e.template) && e.template.length>0 && e.template.length<=maxSteps && e.template.every(validStep) && commitsGuarded(e.template.map(row=>row.step))
 const storeFile=path=>{
   const info=lstatSync(path,{throwIfNoEntry:false})
   if(info && (!info.isFile() || info.nlink!==1)) throw Error('Invalid workflow store')

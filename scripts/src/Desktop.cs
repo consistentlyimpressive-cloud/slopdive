@@ -164,9 +164,73 @@ namespace Slop
             return EnumerateWindows(match,out unique,exact,pid,apps,null);
         }
 
+        [DllImport("user32.dll")] static extern bool GetLayeredWindowAttributes(IntPtr h,out uint key,out byte alpha,out uint flags);
+
+        // Surfaces Windows itself draws without a caption. A frame host counts
+        // only while it shows the content of an identified app.
+        static readonly HashSet<string> ShellProcesses=new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+            "explorer","SearchHost","SearchApp","SearchUI","ShellExperienceHost","ShellHost","StartMenuExperienceHost",
+            "TextInputHost","LockApp","LogonUI","Widgets","WidgetBoard","dwm","csrss"
+        };
+
+        // A caption is optional: frameless Qt, Electron and game windows draw
+        // their own title bar and leave the Win32 one empty. Everything else
+        // about the window must then prove that it is an application window.
+        static bool UntitledWindow(string process,string content,uint extended,bool owned,bool minimized,int width,int height)
+        {
+            const uint tool=0x80,clickThrough=0x20,noActivate=0x08000000,appWindow=0x40000;
+            if(string.IsNullOrEmpty(process) || owned || minimized || width<300 || height<200 ||
+               (extended&(tool|clickThrough))!=0 || (extended&(noActivate|appWindow))==noActivate) return false;
+            return process.Equals("ApplicationFrameHost",StringComparison.OrdinalIgnoreCase) ?
+                !string.IsNullOrEmpty(content) : !ShellProcesses.Contains(process);
+        }
+
+        // The process name of a visible window without a caption, or null when it
+        // is not a genuine application window. The caller has checked VisiblePid.
+        static string UntitledApp(IntPtr h,int owner,string content,Dictionary<int,string> names)
+        {
+            Rect r;
+            uint key,flags,extended=WindowStyle(h,-20);
+            byte alpha;
+            bool owned=GetWindow(h,4)!=IntPtr.Zero,minimized=IsIconic(h);
+            // Settle everything cheap before asking for the process.
+            if(!GetWindowRect(h,out r) || !UntitledWindow("?",content,extended,owned,minimized,r.right-r.left,r.bottom-r.top)) return null;
+            if((extended&0x80000)!=0 && GetLayeredWindowAttributes(h,out key,out alpha,out flags) && (flags&2)!=0 && alpha==0) return null;
+            var area=Rectangle.FromLTRB(r.left,r.top,r.right,r.bottom);
+            if(!Screen.AllScreens.Any(s=>s.Bounds.IntersectsWith(area))) return null;
+            string app=ProcessTitle(owner,names);
+            return UntitledWindow(app,content,extended,owned,minimized,area.Width,area.Height) ? app : null;
+        }
+
+        static string ProcessTitle(int pid,Dictionary<int,string> names)
+        {
+            string name;
+            if(!names.TryGetValue(pid,out name))
+            {
+                try { using(var p=Process.GetProcessById(pid)) name=p.ProcessName; }
+                catch { name=null; }
+                names[pid]=name;
+            }
+            return name;
+        }
+
+        // The window text just read, or "" when it shows nothing. Callers trim a
+        // caption as JavaScript does, which also drops a byte order mark.
+        static string Caption(int length,StringBuilder text)
+        {
+            string caption=length==0 ? "" : text.ToString();
+            return string.IsNullOrWhiteSpace(caption.Replace("\uFEFF","")) ? "" : caption;
+        }
+
+        static bool Matches(string text,string match,bool exact)
+        {
+            return exact ? string.Equals(text,match,StringComparison.OrdinalIgnoreCase)
+                         : text.IndexOf(match,StringComparison.OrdinalIgnoreCase)>=0;
+        }
+
         static List<object> EnumerateWindows(string match,out int unique,bool exact,int pid,HashSet<int> apps,AppSearch search)
         {
-            int candidate=0;
+            int candidate=0,untitled=0,captioned=0;
             var list=new List<object>();
             var procNames=new Dictionary<int,string>();
             var name=new StringBuilder(search!=null ? 32768 : exact ? Math.Max(256,match.Length+2) : 256);
@@ -177,50 +241,57 @@ namespace Slop
                 try
                 {
                     var entry=new Map{{"window",h.ToInt64()},{"pid",owner}};
-                    string cls=WClass(h);
+                    string cls=WClass(h),content=null;
                     if(cls.Length!=0) entry["className"]=cls;
                     if(cls=="ApplicationFrameWindow")
                     {
-                        string content;
                         int app=HostedPid(h,out content);
                         if(app>0)
                         {
                             entry["contentApp"]=content;
                             entry["contentPid"]=app;
                         }
+                        else content=null;
                     }
                     if(search!=null && !search.Accept(entry)) return true;
                     int length=GetWindowText(h,name,name.Capacity);
-                    if(length==0) return true;
+                    string title=Caption(length,name),appName=null;
+                    bool blank=title.Length==0;
+                    if(blank)
+                    {
+                        appName=UntitledApp(h,owner,content,procNames);
+                        if(appName==null) return true;
+                    }
                     if(search!=null)
                     {
                         search.Found=true;
                         if(length==name.Capacity-1) { search.Incomplete=true; return true; }
                     }
-                    string title=name.ToString();
-                    if(exact ? !string.Equals(title,match,StringComparison.OrdinalIgnoreCase)
-                             : title.IndexOf(match,StringComparison.OrdinalIgnoreCase)<0) return true;
+                    // Only the app name can identify a window without a caption.
+                    // An app search already knows the app, so there a requested
+                    // title means the caption alone.
+                    if(!Matches(title,match,exact) && (!blank || search!=null ||
+                       !(Matches(appName,match,exact) || (content!=null && Matches(content,match,exact))))) return true;
                     if(ProcessOf(h)!=owner) throw new Exception("Window changed during enumeration.");
-                    string appName;
-                    if(!procNames.TryGetValue(owner,out appName))
-                    {
-                        try { using(var p=Process.GetProcessById(owner)) appName=p.ProcessName; }
-                        catch { appName=null; }
-                        procNames[owner]=appName;
-                    }
+                    if(!blank) appName=ProcessTitle(owner,procNames);
                     entry["title"]=title;
                     entry["bounds"]=IsIconic(h) ? null : Box(Bounds(h));
                     if(!string.IsNullOrEmpty(appName)) entry["app"]=appName;
                     var popup=ActivePopup(h);
                     if(popup!=IntPtr.Zero) entry["popup"]=DialogInfo(popup);
                     list.Add(entry);
-                    candidate=h.ToInt32();
+                    if(blank) untitled=h.ToInt32();
+                    else { candidate=h.ToInt32(); captioned++; }
                 }
                 catch(Exception) { if(search!=null) search.Incomplete=true; }
                 return list.Count<60;
             },IntPtr.Zero);
             if(!complete && search!=null) search.Incomplete=true;
-            unique=complete && list.Count==1 && (search==null || !search.Incomplete) ? candidate : 0;
+            // A caption is the stronger identity. A window without one never makes
+            // a single captioned match ambiguous, nor stands in for an app's own.
+            if(search!=null && captioned!=0) list.RemoveAll(row=>((string)((Map)row)["title"]).Length==0);
+            unique=!complete || (search!=null && search.Incomplete) ? 0 :
+                captioned==1 ? candidate : captioned==0 && list.Count==1 ? untitled : 0;
             return list;
         }
         public static void CheckPoint(Map a, IntPtr target)
@@ -234,6 +305,30 @@ namespace Slop
                 ? "Inspect owned popup window " + hit.ToInt64() + " before acting."
                 : "Inspect before acting.";
             throw new Exception("Point is outside the requested window or covered. " + hint);
+        }
+        // A press that lasts belongs to one window until its release. A popup or
+        // menu can take the input and still leave the canvas enabled and in view,
+        // where CheckPoint finds nothing wrong.
+        internal static void RequireActive(WindowIdentity target)
+        {
+            var h=target.Handle;
+            if(ProcessOf(h)!=target.Pid) throw new Exception("Window changed. Inspect before acting.");
+            var popup=ActivePopup(h);
+            if(popup!=IntPtr.Zero) throw new Exception("Inspect owned popup window "+popup.ToInt64()+" before acting.");
+            // Read the focus again after the menu state, which belongs to whatever
+            // thread was in front at that moment.
+            if(Foreground()!=h || !IsWindowEnabled(h) || IsIconic(h) || MenuMode() || Foreground()!=h)
+                throw new Exception("Focus changed or a menu opened. Inspect before acting.");
+        }
+        // Whether the foreground thread shows a menu or a native drop-down list.
+        // Unknown counts as open.
+        static bool MenuMode()
+        {
+            var info=new ThreadInfo{size=ThreadInfoSize};
+            if(!GetGUIThreadInfo(0,ref info) || info.menuOwner!=IntPtr.Zero || (info.flags&(4|8|16))!=0) return true;
+            if(info.capture==IntPtr.Zero) return false;
+            string cls=WClass(info.capture);
+            return cls=="#32768" || cls=="ComboLBox";
         }
         public static void FocusAt(Map a,IntPtr host,Func<int,int,bool> stopPoint)
         {
@@ -311,18 +406,22 @@ namespace Slop
         static string InstalledPath(string app)
         {
             string path = Path.Combine(Environment.SystemDirectory,app);
-            if (!File.Exists(path))
-            {
-                path = null;
-                foreach (var hive in new[] {Microsoft.Win32.Registry.CurrentUser,Microsoft.Win32.Registry.LocalMachine})
-                using (var k = hive.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\App Paths\" + app))
-                {
-                    if (k == null) continue;
-                    string p = (k.GetValue("") as string ?? "").Trim('"');
-                    if (p.Length > 3 && p[1] == ':' && p[2]=='\\' && File.Exists(p)) { path = p; break; }
-                }
-            }
+            if (!File.Exists(path)) path = RegisteredPaths(app).FirstOrDefault();
             return path!=null && path.EndsWith(".exe",StringComparison.OrdinalIgnoreCase) ? Path.GetFullPath(path) : null;
+        }
+
+        // The App Paths entries of this user, then of the machine.
+        static List<string> RegisteredPaths(string app)
+        {
+            var found = new List<string>();
+            foreach (var hive in new[] {Microsoft.Win32.Registry.CurrentUser,Microsoft.Win32.Registry.LocalMachine})
+            using (var k = hive.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\App Paths\" + app))
+            {
+                if (k == null) continue;
+                string p = (k.GetValue("") as string ?? "").Trim('"');
+                if (p.Length > 3 && p[1] == ':' && p[2]=='\\' && File.Exists(p)) found.Add(p);
+            }
+            return found;
         }
 
         // Public launch takes a literal installed GUI application. Only the
@@ -341,7 +440,8 @@ namespace Slop
             }
             Session.CheckDesktop();
             Session.CheckDisplay();
-            return new { launched = app, pid = StartGuiProcess(path,arguments) };
+            // A Start menu name differs from the process that then owns the window.
+            return new { launched = app, app = Path.GetFileNameWithoutExtension(arguments.Length==0 ? path : app), pid = StartGuiProcess(path,arguments) };
         }
 
         // Keep references only for the last bounded inspection. Never reuse cached
@@ -1106,7 +1206,8 @@ namespace Slop
 
         // Read-only lookup for the one-shot snapshot. Prefer the foreground, then
         // the top restored window in Z order. Owned popups and tool windows only
-        // match while they hold the foreground.
+        // match while they hold the foreground. A window without a caption matches
+        // by its app name and ranks below a restored one that has a caption.
         static IntPtr SnapshotWindow(int pid,string title,out int matches)
         {
             var foreground=Foreground();
@@ -1115,14 +1216,18 @@ namespace Slop
             var best=IntPtr.Zero;
             int rank=0,count=0;
             var name=new StringBuilder(1024);
+            var names=new Dictionary<int,string>();
             EnumWindows(delegate(IntPtr h,IntPtr unused) {
                 int owner=VisiblePid(h);
                 if(owner==0 || (pid!=0 && owner!=pid)) return true;
                 if(h!=foreground && (GetWindow(h,4)!=IntPtr.Zero || (WindowStyle(h,-20)&0x80)!=0)) return true;
-                if(GetWindowText(h,name,name.Capacity)==0 ||
-                   (title!=null && name.ToString().IndexOf(title,StringComparison.OrdinalIgnoreCase)<0)) return true;
+                string text=Caption(GetWindowText(h,name,name.Capacity),name),content=null;
+                bool caption=text.Length!=0;
+                if(!caption && WClass(h)=="ApplicationFrameWindow" && HostedPid(h,out content)==0) content=null;
+                if(!caption) text=UntitledApp(h,owner,content,names);
+                if(text==null || (title!=null && !Matches(text,title,false))) return true;
                 count++;
-                int score=h==foreground ? 3 : IsIconic(h) ? 1 : 2;
+                int score=h==foreground ? 4 : IsIconic(h) ? 1 : caption ? 3 : 2;
                 if(score>rank) { best=h; rank=score; }
                 return true;
             },IntPtr.Zero);

@@ -303,9 +303,12 @@ namespace Slop
     {
         struct Trace { internal float X, Y; internal double Born; }
         struct Spark { internal float X, Y, VX, VY, R; internal double Age, Life; internal int Kind; }
-        struct Burst { internal float X, Y; internal double Born, Seed; }
-        const double TraceLife = .95, BurstLife = 1.0;
+        struct Burst { internal float X, Y; internal double Born, Seed, Ends; internal bool Leaving; }
+        const double TraceLife = .95, BurstLife = 1.0, BurstExit = .12;
         const int MaxW = 1920, MaxH = 1088, MaxArea = 1300000;
+        // Rapid strokes lay a very long path within one lifetime. Cutting its tail
+        // off would flicker, so past this many rays all of it dissolves sooner.
+        const int MaxTraces = 1600, MaxRays = 3600, MaxSparks = 240;
 
         readonly List<Trace> traces = new List<Trace>(400);
         readonly List<Spark> sparks = new List<Spark>(128);
@@ -314,6 +317,7 @@ namespace Slop
         readonly Random random = new Random();
         readonly float css, unit;
         float x, y, travelled, presence;
+        double life = TraceLife;
         bool has;
         internal Rectangle Box { get; private set; }
         internal LightCanvas Canvas { get { return canvas; } }
@@ -344,14 +348,26 @@ namespace Slop
                                            Life = Between(.9, 1.8), Kind = random.Next(4), R = Between(2, 3.6) * css });
             }
             x = px; y = py;
-            if (traces.Count > 400) traces.RemoveRange(0, traces.Count - 400);
+            if (traces.Count > MaxTraces) traces.RemoveRange(0, traces.Count - MaxTraces);
         }
 
         internal void Click(float px, float py, double t)
         {
-            if (bursts.Count >= 4) bursts.RemoveAt(0);
-            bursts.Add(new Burst { X = px, Y = py, Born = t, Seed = random.NextDouble() * 99 });
-            for (int i = 0; i < 14; i++)
+            // Four coronas at a time. During rapid strokes an older one leaves
+            // through a short fade, since cutting it off would flicker.
+            int staying = 0, oldest = -1;
+            for (int i = bursts.Count - 1; i >= 0; i--)
+                if (!bursts[i].Leaving) { staying++; oldest = i; }
+            if (staying >= 4)
+            {
+                Burst old = bursts[oldest];
+                old.Leaving = true;
+                old.Ends = Math.Min(old.Ends, t + BurstExit);
+                bursts[oldest] = old;
+            }
+            if (bursts.Count >= 12) bursts.RemoveAt(0);
+            bursts.Add(new Burst { X = px, Y = py, Born = t, Seed = random.NextDouble() * 99, Ends = t + BurstLife });
+            for (int i = 0; i < 14 && sparks.Count < MaxSparks; i++)
             {
                 double a = i / 14.0 * Math.PI * 2 + Between(-.2, .2);
                 float v = Between(18, 48) * css;
@@ -371,7 +387,7 @@ namespace Slop
             while (expired + 1 < traces.Count && t - traces[expired].Born > TraceLife) expired++;
             if (expired != 0) traces.RemoveRange(0, expired);
             for (int i = bursts.Count - 1; i >= 0; i--)
-                if (t - bursts[i].Born >= BurstLife) bursts.RemoveAt(i);
+                if (t >= bursts[i].Ends) bursts.RemoveAt(i);
             float slow = (float)Math.Exp(-dt * 1.8);
             for (int i = sparks.Count - 1; i >= 0; i--)
             {
@@ -381,6 +397,17 @@ namespace Slop
                 if (q.Age >= q.Life) sparks.RemoveAt(i);
             }
 
+            float path = 0;
+            for (int i = 1; i < traces.Count; i++)
+            {
+                float dx = traces[i].X - traces[i - 1].X, dy = traces[i].Y - traces[i - 1].Y;
+                path += (float)Math.Sqrt(dx * dx + dy * dy);
+            }
+            double aim = TraceLife * Aurora.Clamp(MaxRays * 1.4f * css / Math.Max(1, path), .3f, 1);
+            // Slow enough on the way back that no fading ray brightens again.
+            life += (aim - life) * (1 - Math.Exp(-dt * (aim < life ? 9 : 1.5)));
+            if (Math.Abs(aim - life) < .002) life = aim;
+
             float hx = x + 6.5f * unit, hy = y + 8 * unit, hr = 25 * unit;
             float left = hx - hr, top = hy - hr, right = hx + hr, bottom = hy + hr;
             foreach (Burst b in bursts) Grow(b.X, b.Y, 68 * css, 68 * css, ref left, ref top, ref right, ref bottom);
@@ -388,6 +415,8 @@ namespace Slop
             while (first > 0)
             {
                 Trace q = traces[first - 1];
+                // Nothing of a segment shows once both of its ends have dissolved.
+                if (life < TraceLife && t - q.Born >= life && (first == traces.Count || t - traces[first].Born >= life)) { first--; continue; }
                 float l = left, r = right, u = top, d = bottom;
                 Grow(q.X, q.Y, 10 * css, 0, ref l, ref u, ref r, ref d);
                 u = Math.Min(u, q.Y - 56 * css); d = Math.Max(d, q.Y + 14 * css);
@@ -413,7 +442,7 @@ namespace Slop
                 float share = (.40f + .60f * Math.Abs(dx) / Math.Max(.01f, l)) * 1.05f * Math.Min(1, l / (1.4f * css));
                 for (int j = 0; j < n; j++)
                 {
-                    float u = j / (float)n, a = (float)((t - p.Born - (q.Born - p.Born) * u) / TraceLife);
+                    float u = j / (float)n, a = (float)((t - p.Born - (q.Born - p.Born) * u) / life);
                     if (a >= 1) break;
                     if (a < 0) a = 0;
                     float sx = p.X + dx * u, sy = p.Y + dy * u, cx = sx / css, cy = sy / css;
@@ -431,7 +460,28 @@ namespace Slop
             foreach (Burst b in bursts)
             {
                 float m = (float)((t - b.Born) / BurstLife);
-                if (m >= 0) canvas.Corona(b.X - bx, b.Y - by, css, m, b.Seed);
+                if (m >= 0) canvas.Corona(b.X - bx, b.Y - by, css, m, b.Seed, b.Leaving ? (float)((b.Ends - t) / BurstExit) : 1f);
+            }
+        }
+
+        // The columns of each bitmap row that still hold light from an earlier frame.
+        readonly int[] heldFrom = new int[MaxH], heldTo = new int[MaxH];
+
+        // Brings the bitmap, MaxW wide and MaxH high, up to date with the canvas.
+        // Copies only what is lit now or was lit before.
+        internal void Paint(IntPtr bits, int[] row)
+        {
+            for (int j = 0; j < Box.Height; j++)
+            {
+                int from, to;
+                bool lit = canvas.Lit(j, out from, out to);
+                int left = lit ? from : MaxW, right = lit ? to : 0;
+                if (heldFrom[j] < heldTo[j]) { left = Math.Min(left, heldFrom[j]); right = Math.Max(right, heldTo[j]); }
+                heldFrom[j] = lit ? from : 0; heldTo[j] = lit ? to : 0;
+                if (left >= right) continue;
+                Array.Clear(row, left, right - left);
+                if (lit) canvas.Resolve(j, row, 0, from, to);
+                Marshal.Copy(row, left, IntPtr.Add(bits, (j * MaxW + left) * 4), right - left);
             }
         }
 
@@ -459,6 +509,7 @@ namespace Slop
         static AuroraTrail live;
         readonly ManualResetEvent quit = new ManualResetEvent(false);
         readonly ManualResetEvent opened = new ManualResetEvent(false);
+        readonly AutoResetEvent pressed = new AutoResetEvent(false);
         readonly List<PointF> clicks = new List<PointF>(8);
         long lastClick;
         Thread thread;
@@ -472,6 +523,8 @@ namespace Slop
             if (trail == null || !Pointer(out info)) return;
             lock (trail.clicks) if (trail.clicks.Count < 8) trail.clicks.Add(new PointF(info.x, info.y));
             Interlocked.Exchange(ref trail.lastClick, Environment.TickCount);
+            // Answer the press now, even from the slow idle poll.
+            trail.pressed.Set();
         }
 
         // Returns whether captures leave this window out.
@@ -508,10 +561,12 @@ namespace Slop
                 guard = new AuroraCursors.Guard();
                 bool dressed = false, held = false, presented = false;
                 var clock = Stopwatch.StartNew();
-                double before = 0, raised = -9, still = 0;
+                double before = 0, raised = -9, still = 0, due = 0, cost = 0;
+                var presses = new List<PointF>(8);
+                var signals = new WaitHandle[] { quit, pressed };
                 Volatile.Write(ref live, this);
                 int wait = 1;
-                while (!quit.WaitOne(wait))
+                while (WaitHandle.WaitAny(signals, wait) != 0)
                 {
                     double t = clock.Elapsed.TotalSeconds;
                     PumpMessage msg;
@@ -527,20 +582,28 @@ namespace Slop
                     CursorInfo at;
                     bool shown = Pointer(out at) && (at.flags & 1) != 0;
                     bool moved = shown && (!has || at.x != x || at.y != y);
+                    presses.Clear();
+                    lock (clicks)
+                    {
+                        presses.AddRange(clicks);
+                        clicks.Clear();
+                    }
                     if (!shown) Forget();
                     else
                     {
                         if (moved) still = t;
+                        // A quick stroke has already left its first point behind.
+                        foreach (PointF c in presses) Move(c.X, c.Y, t);
                         Move(at.x, at.y, t);
                     }
-                    lock (clicks)
-                    {
-                        foreach (PointF c in clicks) Click(c.X, c.Y, t);
-                        clicks.Clear();
-                    }
+                    foreach (PointF c in presses) Click(c.X, c.Y, t);
                     bool down = (GetAsyncKeyState(1) & 0x8000) != 0;
                     if (down && !held && shown && unchecked(Environment.TickCount - (int)Interlocked.Read(ref lastClick)) > 200) Click(at.x, at.y, t);
                     held = down;
+                    // Follow the pointer twice per frame, so short strokes keep
+                    // their corners, but draw at the display's pace.
+                    double left = due - t;
+                    if (left > .002) { wait = Math.Max(1, (int)(Math.Min(left, .008) * 1000)); continue; }
                     float dt = (float)Math.Min(.1, t - before);
                     before = t;
                     // Keep polling and checking the guard, but retain the last
@@ -552,18 +615,17 @@ namespace Slop
                         continue;
                     }
                     Render(t, dt, shown);
-                    for (int j = 0; j < Box.Height; j++)
-                    {
-                        canvas.Resolve(j, row, 0);
-                        Marshal.Copy(row, 0, IntPtr.Add(bits, j * MaxW * 4), Box.Width);
-                    }
+                    Paint(bits, row);
                     Point dest = Box.Location, origin = Point.Empty;
                     Size size = Box.Size;
                     uint blend = 0x01FF0000;
                     presented = UpdateLayeredWindow(glass.Handle, IntPtr.Zero, ref dest, ref size, dc, ref origin, 0, ref blend, 2);
                     // 60 fps while moving, 30 for visibility fades and idle polling.
-                    double period = Lively || t - still < .2 ? .0166 : .0333;
-                    wait = Math.Max(1, (int)((period - (clock.Elapsed.TotalSeconds - t)) * 1000));
+                    // On a machine that cannot keep up, never use over a third of a core.
+                    double period = Lively || t - still < .2 ? .0166 : .0333, spent = clock.Elapsed.TotalSeconds - t;
+                    cost += (spent - cost) * .2;
+                    due = t + Math.Max(period, cost * 3);
+                    wait = Math.Max(1, (int)(Math.Min(due - t - spent, .008) * 1000));
                 }
             }
             catch (Exception) { } // decoration: the Stop controls and Esc do not depend on it

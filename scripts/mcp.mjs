@@ -12,7 +12,7 @@ import { workflowSchema } from './workflow.mjs'
 import { routineFields } from './routines.mjs'
 
 const control = new Controller()
-const VERSION='5.3.0'
+const VERSION='5.4.0'
 const macroExample='{"command":"macro","keepSession":true,"macro":{"window":10,"scope":"window","steps":[]}}'
 const legacyTool = {
   name:'desktop_legacy',
@@ -85,16 +85,20 @@ const stepSchema={type:'object',required:['op'],properties:{
   stableFrames:fieldsOf('reflex').stableFrames,
   ...(fieldsOf('findVisual').icon && {icon:{type:'string',description:'findVisual takes text, color or icon.'}}),
   ...(fieldsOf('click').visualFallback && {visualFallback:{type:'boolean',description:'If UIA has no match, use on-screen text. Never commits.'}}),
-  frame:{type:'integer'},x:{type:'integer'},y:{type:'integer'},background:{type:'boolean'},
+  frame:{type:'integer'},points:{type:'array',items:{type:'array',items:{type:'integer'}},description:'stroke: one brush path of 2-64 [x,y] in frame.'},x:{type:'integer'},y:{type:'integer'},background:{type:'boolean'},
   color:{type:'string'},region:{type:'array',items:{type:'integer'},description:'[x,y,w,h]'},
   output:{type:'string',enum:['regions','shot','ocr','none']},when:{type:'object'},repeat:{type:'object'}
 }}
 const checkSchema=macroSchema.properties.verify.items
+// The engine checks the exact ranges, so these four only say what they are.
+const [shotFlag,{required:_,...shotSchema}]=macroSchema.properties.shot.anyOf
+const plainShot={...shotSchema,properties:{...shotSchema.properties,...Object.fromEntries(['x','y','w','h'].map(k=>[k,{type:'integer'}]))}}
 const frontierMacroSchema={type:'object',additionalProperties:false,properties:{...macroSchema.properties,
   verify:{type:'array',items:{...checkSchema,properties:{...checkSchema.properties,control:{type:'integer'}}}},
+  shot:{anyOf:[shotFlag,plainShot]},
   filter:{type:'string',description:'Substring or /pattern/i.'},
   ...(macroSchema.properties.fresh && {fresh:{type:'boolean',description:'Bypass cached UI rows.'}}),
-  steps:{type:'array',maxItems:40,items:stepSchema,description:'Omit to inspect. Commit by exact label after verified fills, never in repeat. Scroll direction or dx/dy, times 1-20.'}
+  steps:{type:'array',maxItems:macroSchema.properties.steps.maxItems,items:stepSchema,description:'Omit to inspect. Commit by exact label after verified fills, never in repeat. Scroll direction or dx/dy, times 1-20.'}
 }}
 const recovery={format:{type:'string',enum:['dense','json']},resume:{type:'string',description:'Single-use ID with retained session. Omit macro.'},
   replace:{type:'object',required:['op'],description:'Replace failed step on resume.'},

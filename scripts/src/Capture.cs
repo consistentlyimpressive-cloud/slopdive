@@ -458,21 +458,32 @@ namespace Slop
         // only answer an ordinary read made before the next dispatch.
         static bool NeedsLiveText(Map a,bool changed,bool guard)
         {
-            return changed || guard || Opt.Flag(a,"fresh") ||
+            return changed || guard ||
                 (a.ContainsKey("frame") && !Desktop.HasUntouchedFrame(frame));
         }
         public static object Text(Map a,bool changed)
         {
-            bool guard=Opt.Flag(a,"uncovered");
-            bool live=NeedsLiveText(a,changed,guard);
+            bool guard=Opt.Flag(a,"uncovered"),fresh=Opt.Flag(a,"fresh");
+            bool live=NeedsLiveText(a,changed,guard || fresh);
             var area=new Region(a,live);
-            bool retained=a.ContainsKey("frame") && area.Target!=IntPtr.Zero && !live;
+            bool ofWindow=a.ContainsKey("frame") && area.Target!=IntPtr.Zero,retained=ofWindow && !live;
+            // Retained pixels answer only for the foreground window. So do fresh
+            // ones, or another window's text could pass for that of the frame.
+            Action front=delegate {
+                if(fresh && ofWindow && Desktop.Foreground()!=area.Target)
+                    throw new Exception("The captured window is no longer in front. Take a new shot.");
+            };
+            front();
             using (var buffer=retained ? null : new FrameBuffer(area.Box.Size))
             using (var image=retained ? Desktop.CopyFrame(frame,area.Target,area.Box) : null)
             {
                 if(!retained) area.Copy(buffer,guard);
-                var result=ReadText.Read(image ?? buffer.Image,area.Box,a);
+                front();
+                // Remembered text always belongs to these very pixels. A guarded
+                // or fresh read still never relies on it.
+                var result=ReadText.Read(image ?? buffer.Image,area.Box,a,bypassCache:guard || fresh);
                 area.Check();
+                front();
                 if(guard) CheckUncovered(area);
                 return result;
             }
@@ -619,14 +630,7 @@ namespace Slop
                 var image=copy ?? buffer.Image;
                 if(ocr) matches=ReadText.Find(image,scan,texts,rows);
                 else if(icon) spots=Desktop.FindPatch(name,area,image,view,scan);
-                else
-                {
-                    spots=new List<Spot>();
-                    // Always sample finely enough to notice a comparable rival.
-                    var best=rule.Find(Raw(image),scan,-1,true);
-                    if(best.HasValue) spots.Add(ToSpot(best.Value));
-                    if(rule.Ambiguous) spots.Add(ToSpot(rule.Rival));
-                }
+                else spots=FindColor(image,scan,rule);
             }
             area.Check();
             if(panel) { response["findVisual"]=Panel(texts,matches,rows,limit); return; }
@@ -642,7 +646,115 @@ namespace Slop
             if(!found && several) result["candidates"]=spots.Take(6).Select(InFrame).ToList();
             response["findVisual"]=result;
         }
-        static Spot ToSpot(Blob b) { return new Spot {X=b.X,Y=b.Y,Box=b.Box,Area=b.Count}; }
+
+        // One row's stretch of matching pixels.
+        struct Run { internal int Row,From,To; }
+        struct Shape
+        {
+            internal int Count,First,Left,Top,Right,Bottom;
+            internal long SumX,SumY;
+        }
+
+        // The largest 4-connected area of a color, then its rival if that is at
+        // least half as large. The answers are those of ColorRule.Find with
+        // unique, but whole runs of pixels are joined instead of single ones.
+        static List<Spot> FindColor(Bitmap image,Rectangle r,ColorRule rule)
+        {
+            Session.Check();
+            int w=r.Width,h=r.Height,tol=rule.tol,count=0;
+            int blue=(rule.rgb&255)-tol,green=((rule.rgb>>8)&255)-tol,red=(rule.rgb>>16)-tol;
+            uint span=(uint)(2*tol);
+            var halo=Session.HaloBounds;
+            var bands=new List<Run>[Raster.Bands(r.Size,h)];
+            using(var raster=new Raster(image)) Raster.Each(bands.Length,i=>
+            {
+                int size=raster.Bytes,end=(int)((long)h*(i+1)/bands.Length);
+                var found=bands[i]=new List<Run>();
+                var row=new byte[w*size];
+                for(int y=(int)((long)h*i/bands.Length);y<end;y++)
+                {
+                    Marshal.Copy(raster.Row(0,y),row,0,row.Length);
+                    if(halo!=null) foreach(var edge in halo)
+                    {
+                        if(r.Y+y<edge.Top || r.Y+y>=edge.Bottom) continue;
+                        // Half a channel away never matches, as tol is at most 80.
+                        int stop=Math.Min(w,edge.Right-r.X)*size;
+                        for(int p=Math.Max(0,edge.Left-r.X)*size;p<stop;p+=size) row[p]=(byte)(rule.rgb^0x80);
+                    }
+                    int from=-1;
+                    for(int x=0,p=0;p<row.Length;x++,p+=size)
+                    {
+                        if((uint)(row[p]-blue)<=span && (uint)(row[p+1]-green)<=span && (uint)(row[p+2]-red)<=span)
+                        { if(from<0) from=x; }
+                        else if(from>=0) { found.Add(new Run {Row=y,From=from,To=x}); from=-1; }
+                    }
+                    if(from>=0) found.Add(new Run {Row=y,From=from,To=w});
+                }
+            });
+            foreach(var band in bands) count+=band.Count;
+            var runs=new Run[count];
+            count=0;
+            foreach(var band in bands) { band.CopyTo(runs,count); count+=band.Count; }
+
+            // Runs are in raster order. The root is always the earliest one.
+            var root=new int[count];
+            for(int i=0,above=0;i<count;i++)
+            {
+                if((i&65535)==0) Session.Check();
+                root[i]=i;
+                while(runs[above].Row<runs[i].Row-1 || (runs[above].Row==runs[i].Row-1 && runs[above].To<=runs[i].From)) above++;
+                for(int j=above;j<i && runs[j].Row==runs[i].Row-1 && runs[j].From<runs[i].To;j++)
+                {
+                    int a=Root(root,i),b=Root(root,j);
+                    if(a<b) root[b]=a; else root[a]=b;
+                }
+            }
+            var shapes=new Shape[count];
+            for(int i=0;i<count;i++)
+            {
+                int k=root[i]=Root(root,i),y=runs[i].Row,from=runs[i].From,to=runs[i].To,n=to-from;
+                if(k==i) shapes[k]=new Shape {First=y*w+from,Left=from,Top=y,Right=to,Bottom=y};
+                shapes[k].Count+=n;
+                shapes[k].SumX+=(from+to-1L)*n/2;
+                shapes[k].SumY+=(long)y*n;
+                if(from<shapes[k].Left) shapes[k].Left=from;
+                if(to>shapes[k].Right) shapes[k].Right=to;
+                shapes[k].Bottom=y;
+            }
+            int best=-1,rival=-1;
+            for(int i=0;i<count;i++)
+            {
+                if(shapes[i].Count<rule.min) continue;
+                if(best<0 || shapes[i].Count>shapes[best].Count) { rival=best; best=i; }
+                else if(rival<0 || shapes[i].Count>shapes[rival].Count) rival=i;
+            }
+            var spots=new List<Spot>();
+            if(best>=0) spots.Add(Center(runs,root,best,shapes[best],r));
+            if(rival>=0 && shapes[rival].Count*2L>=shapes[best].Count) spots.Add(Center(runs,root,rival,shapes[rival],r));
+            return spots;
+        }
+        static int Root(int[] root,int i)
+        {
+            while(root[i]!=i) i=root[i]=root[root[i]];
+            return i;
+        }
+        // Its centroid, or the nearest real pixel of a concave or hollow shape.
+        static Spot Center(Run[] runs,int[] root,int id,Shape s,Rectangle r)
+        {
+            int cx=(int)(s.SumX/s.Count),cy=(int)(s.SumY/s.Count);
+            var spot=new Spot {X=r.X+cx,Y=r.Y+cy,Area=s.Count,
+                Box=new Rectangle(r.X+s.Left,r.Y+s.Top,s.Right-s.Left,s.Bottom-s.Top+1)};
+            if(s.Count==(long)spot.Box.Width*spot.Box.Height) return spot;
+            int distance=int.MaxValue;
+            for(int i=id;i<runs.Length;i++)
+            {
+                if(root[i]!=id) continue;
+                int x=Math.Max(runs[i].From,Math.Min(cx,runs[i].To-1)),d=Math.Abs(x-cx)+Math.Abs(runs[i].Row-cy);
+                if(d>=distance) continue;
+                distance=d; spot.X=r.X+x; spot.Y=r.Y+runs[i].Row;
+            }
+            return spot;
+        }
 
         public static object Watch(Map a,List<object> results)
         {
@@ -844,10 +956,16 @@ namespace Slop
                     var dst=copy.LockBits(box,ImageLockMode.WriteOnly,copy.PixelFormat);
                     try
                     {
-                        if(src.Stride==dst.Stride && src.Stride>0)
-                            CopyMemory(dst.Scan0,src.Scan0,(UIntPtr)(src.Stride*box.Height));
-                        else for(int row=0;row<box.Height;row++)
-                            CopyMemory(IntPtr.Add(dst.Scan0,row*dst.Stride),IntPtr.Add(src.Scan0,row*src.Stride),(UIntPtr)(box.Width*3));
+                        // Most of the time goes to the first touch of new memory.
+                        int bands=Raster.Bands(box.Size,box.Height);
+                        Raster.Each(bands,i=>
+                        {
+                            int top=(int)((long)box.Height*i/bands),rows=(int)((long)box.Height*(i+1)/bands)-top;
+                            if(src.Stride==dst.Stride && src.Stride>0)
+                                CopyMemory(IntPtr.Add(dst.Scan0,top*dst.Stride),IntPtr.Add(src.Scan0,top*src.Stride),(UIntPtr)((long)src.Stride*(rows-1)+box.Width*3));
+                            else for(int row=top;row<top+rows;row++)
+                                CopyMemory(IntPtr.Add(dst.Scan0,row*dst.Stride),IntPtr.Add(src.Scan0,row*src.Stride),(UIntPtr)(box.Width*3));
+                        });
                     }
                     finally { copy.UnlockBits(dst); }
                 }
@@ -1115,52 +1233,115 @@ namespace Slop
         [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc,IntPtr item);
         [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr item);
         [DllImport("gdi32.dll")] static extern int SetStretchBltMode(IntPtr dc,int mode);
-        [DllImport("gdi32.dll")] static extern bool SetBrushOrgEx(IntPtr dc,int x,int y,IntPtr previous);
         [DllImport("gdi32.dll")] static extern bool StretchBlt(IntPtr to,int x,int y,int w,int h,IntPtr from,int fx,int fy,int fw,int fh,int rop);
 
-        // HALFTONE averages every source pixel, so small text survives, at a
-        // fraction of the time that GDI+ needs for bicubic filtering.
-        static bool Halftone(Bitmap full,Bitmap small,FrameBuffer buffer)
+        // Which source pixels one output pixel covers, and how much of each.
+        sealed class Cover
         {
-            IntPtr image=IntPtr.Zero,from=IntPtr.Zero,old=IntPtr.Zero;
-            using(var g=Graphics.FromImage(small))
+            internal readonly int[] First,Weights,Offset;
+            // Weights sum to total exactly, so a flat area keeps its color.
+            internal Cover(int from,int to,int total)
             {
-                IntPtr to=g.GetHdc();
-                try
+                First=new int[to];
+                Offset=new int[to+1];
+                var weights=new List<int>();
+                for(int i=0;i<to;i++)
                 {
-                    image=buffer==null ? full.GetHbitmap() : buffer.Handle;
-                    from=CreateCompatibleDC(to);
-                    if(image==IntPtr.Zero || from==IntPtr.Zero) return false;
-                    old=SelectObject(from,image);
-                    return old!=IntPtr.Zero && old!=(IntPtr)(-1) && SetStretchBltMode(to,4)!=0 && SetBrushOrgEx(to,0,0,IntPtr.Zero) &&
-                        StretchBlt(to,0,0,small.Width,small.Height,from,0,0,full.Width,full.Height,0x00CC0020);
+                    long low=(long)i*from,high=low+from;
+                    First[i]=(int)(low/to);
+                    int given=0;
+                    for(long s=First[i];s*to<high;s++)
+                    {
+                        int sum=(int)(((Math.Min(high,(s+1)*to)-low)*total+from/2)/from);
+                        weights.Add(sum-given);
+                        given=sum;
+                    }
+                    Offset[i+1]=weights.Count;
                 }
-                finally
-                {
-                    if(old!=IntPtr.Zero && old!=(IntPtr)(-1)) SelectObject(from,old);
-                    if(from!=IntPtr.Zero) DeleteDC(from);
-                    if(buffer==null && image!=IntPtr.Zero) DeleteObject(image);
-                    g.ReleaseHdc(to);
-                }
+                Weights=weights.ToArray();
             }
         }
-        static Bitmap Shrink(Bitmap full,int w,int h,FrameBuffer buffer=null)
+
+        // Average every source pixel by area and sharpen by an eighth, so small
+        // text survives. This matches GDI's HALFTONE, which uses only one core.
+        // The buffer is no longer needed.
+        internal static Bitmap Shrink(Bitmap full,int w,int h,FrameBuffer buffer=null)
         {
             var small=new Bitmap(w,h,PixelFormat.Format24bppRgb);
             try
             {
-                bool done=false;
-                try { done=Halftone(full,small,buffer); }
-                catch(ExternalException) { } // Out of GDI handles. The slower filter still works.
-                if(!done) using(var g=Graphics.FromImage(small))
+                var to=small.LockBits(new Rectangle(0,0,w,h),ImageLockMode.WriteOnly,small.PixelFormat);
+                try
                 {
-                    g.InterpolationMode=InterpolationMode.HighQualityBicubic;
-                    g.PixelOffsetMode=PixelOffsetMode.HighQuality;
-                    g.DrawImage(full,new Rectangle(0,0,w,h));
+                    using(var from=new Raster(full))
+                    {
+                        Cover across=new Cover(from.Size.Width,w,128),down=new Cover(from.Size.Height,h,64);
+                        int bands=Raster.Bands(from.Size,h);
+                        Raster.Each(bands,i=>Average(from,to,across,down,(int)((long)h*i/bands),(int)((long)h*(i+1)/bands)));
+                    }
                 }
+                finally { small.UnlockBits(to); }
                 return small;
             }
             catch { small.Dispose(); throw; }
+        }
+        static void Average(Raster from,BitmapData to,Cover across,Cover down,int top,int bottom)
+        {
+            int w=to.Width,held=-1,size=from.Bytes;
+            var source=new byte[from.Size.Width*size];
+            // One sum holds all three channels, 21 bits each: 8 bits of color,
+            // 7 of horizontal and 6 of vertical weight.
+            var line=new ulong[w];
+            var sum=new ulong[w];
+            var output=new byte[w*3];
+            byte[] above=null,here=null,spare=null;
+            // Each row is written once the one below it is known.
+            for(int y=Math.Max(0,top-1);y<=bottom;y++)
+            {
+                if(y==to.Height) { Sharpen(to,y-1,above ?? here,here,here,output); break; }
+                Array.Clear(sum,0,w);
+                for(int k=down.Offset[y];k<down.Offset[y+1];k++)
+                {
+                    int row=down.First[y]+k-down.Offset[y];
+                    ulong part=(ulong)down.Weights[k];
+                    if(part==0) continue;
+                    if(row!=held)
+                    {
+                        Marshal.Copy(from.Row(0,row),source,0,source.Length);
+                        for(int x=0;x<w;x++)
+                        {
+                            int b=0,g=0,r=0,p=across.First[x]*size;
+                            for(int j=across.Offset[x];j<across.Offset[x+1];j++,p+=size)
+                            {
+                                int weight=across.Weights[j];
+                                b+=source[p]*weight; g+=source[p+1]*weight; r+=source[p+2]*weight;
+                            }
+                            line[x]=(uint)b|(ulong)(uint)g<<21|(ulong)(uint)r<<42;
+                        }
+                        held=row;
+                    }
+                    for(int x=0;x<sum.Length;x++) sum[x]+=line[x]*part;
+                }
+                const ulong half=4096UL|4096UL<<21|4096UL<<42;
+                var next=spare ?? new byte[w*3];
+                for(int x=0,p=0;x<w;x++,p+=3)
+                {
+                    ulong v=sum[x]+half;
+                    next[p]=(byte)(v>>13); next[p+1]=(byte)(v>>34); next[p+2]=(byte)(v>>55);
+                }
+                if(y>top) Sharpen(to,y-1,above ?? here,here,next,output);
+                spare=above; above=here; here=next;
+            }
+        }
+        static void Sharpen(BitmapData to,int y,byte[] above,byte[] here,byte[] below,byte[] output)
+        {
+            for(int p=0;p<output.Length;p++)
+            {
+                int v=here[p],left=p<3 ? v : here[p-3],right=p+3<output.Length ? here[p+3] : v;
+                v=(12*v-left-right-above[p]-below[p]+4)>>3;
+                output[p]=(byte)(v<0 ? 0 : v>255 ? 255 : v);
+            }
+            Marshal.Copy(output,0,IntPtr.Add(to.Scan0,y*to.Stride),output.Length);
         }
 
         static object Encode(Map a,Region area,Bitmap full,bool refresh,Changes grid=null,bool showGrid=false,FrameBuffer buffer=null)

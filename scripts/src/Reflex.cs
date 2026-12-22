@@ -17,6 +17,9 @@ namespace Slop
             IntPtr screen,dc,dib,bits,old;
             readonly Rectangle rect;
             internal readonly int[] data;
+            readonly long refresh=RefreshTicks();
+            long flushed,shown; // the last flush, and the newest frame when the last sample ended
+            bool waits;         // a copy waits for a frame of its own here
 
             internal ScreenDib(Rectangle r)
             {
@@ -43,6 +46,40 @@ namespace Slop
             {
                 Blit(rect.X,rect.Y,rect.Width,rect.Height);
                 Marshal.Copy(bits,data,0,data.Length);
+            }
+            // When the newest frame was composed. Without that time, count whole
+            // refreshes from the last flush, which returns just after a frame.
+            long Newest()
+            {
+                long at=ComposeTime(),now=Stopwatch.GetTimestamp();
+                return at!=0 || refresh==0 ? at : flushed+(now-flushed+refresh/8)/refresh*refresh;
+            }
+            bool Flush()
+            {
+                bool shows=NextFrame();
+                flushed=Stopwatch.GetTimestamp();
+                return shows;
+            }
+            // A screen copy often waits for the next frame by itself, so a flush
+            // before every copy skips each second frame. A sample taken soon
+            // copies at once. Elapsed time never proves that it shows another
+            // frame than the last sample. That takes a flush, a frame composed
+            // before the copy began, or one composed during a copy that waits.
+            // Whether copies wait shows after each flush: that copy has most of a
+            // frame ahead of it. True only with such a proof.
+            internal bool Sample(bool soon,bool agree,Action guard)
+            {
+                bool flush=!soon || refresh==0 || (agree && !waits),next=flush && Flush();
+                guard();
+                long before=Newest(),began=Stopwatch.GetTimestamp();
+                Grab();
+                long after=Newest();
+                if(flush) waits=after>before && Stopwatch.GetTimestamp()-began>=refresh/2;
+                else next=before>shown || (waits && after>shown);
+                shown=after;
+                if(flush || next || !agree) return next;
+                waits=false;
+                return Sample(false,true,guard);
             }
             // A trail may briefly obscure the point. Start every attempt with
             // a new scan, including the rest of the region for possible rivals.
@@ -78,6 +115,45 @@ namespace Slop
         }
 
         [DllImport("user32.dll")] static extern bool GetCursorPos(out Point cursor);
+        [DllImport("dwmapi.dll")] static extern int DwmGetCompositionTimingInfo(IntPtr window,byte[] info);
+
+        // Block until the display shows another frame. False when only time passed.
+        static bool NextFrame()
+        {
+            try { if(DwmFlush()==0) return true; }
+            catch(DllNotFoundException) { }
+            catch(EntryPointNotFoundException) { }
+            Thread.Sleep(8);
+            return false;
+        }
+
+        // DWM_TIMING_INFO is packed: size, rateRefresh, then qpcRefreshPeriod at
+        // 12 and qpcCompose at 48. Never use its frame and refresh counters as a
+        // clock. Windows 11 advances them on every call, whether or not anything
+        // was presented. The compose time moves only with a new frame.
+        static byte[] CompositionTiming()
+        {
+            var info=new byte[292];
+            BitConverter.GetBytes(info.Length).CopyTo(info,0);
+            try { return Stopwatch.IsHighResolution && DwmGetCompositionTimingInfo(IntPtr.Zero,info)==0 ? info : null; }
+            catch(DllNotFoundException) { return null; }
+            catch(EntryPointNotFoundException) { return null; }
+        }
+        // In Stopwatch ticks. Zero when it is unknown.
+        static long ComposeTime()
+        {
+            var info=CompositionTiming();
+            return info==null ? 0 : BitConverter.ToInt64(info,48);
+        }
+
+        // One display refresh in Stopwatch ticks. Zero when it is unknown.
+        static long RefreshTicks()
+        {
+            var info=CompositionTiming();
+            long ticks=info==null ? 0 : BitConverter.ToInt64(info,12);
+            return ticks>Stopwatch.Frequency/1000 && ticks<Stopwatch.Frequency/10 ? ticks : 0;
+        }
+
         static bool TrailTint(int c)
         {
             int r=(c>>16)&255,g=(c>>8)&255,b=c&255;
@@ -360,16 +436,16 @@ namespace Slop
                 long lastHit=0,nextRead=0,gone=-1,deadline=Session.UiTime+ms-clock.ElapsedMilliseconds;
                 Blob? clicked=null;
                 Blob candidate=new Blob();
-                using(var dib=new ScreenDib(scan))
-                while(clock.ElapsedMilliseconds<ms)
-                {
-                    try { if(DwmFlush()!=0) Thread.Sleep(8); }
-                    catch(DllNotFoundException) { Thread.Sleep(8); }
-                    catch(EntryPointNotFoundException) { Thread.Sleep(8); }
+                Action guard=delegate {
                     Session.CheckDisplay();
                     VerifyLive(area);
                     if(guarded) RequireFrame(a);
-                    dib.Grab();
+                };
+                using(var dib=new ScreenDib(scan))
+                while(clock.ElapsedMilliseconds<ms)
+                {
+                    // Copy every frame only while the next target is due.
+                    bool next=dib.Sample(stable>0 || (hits.Count>0 && clock.ElapsedMilliseconds-lastHit<500),stable>0,guard);
                     Point cursor;
                     Point? hotspot=Overlay.Recordable && !unique && GetCursorPos(out cursor) ? cursor : (Point?)null;
                     var b=rule.Find(dib.data,scan,-1,unique,hotspot);
@@ -412,6 +488,7 @@ namespace Slop
                     // Count the first frame at a different location immediately.
                     // Anchor agreement to that frame so slowly drifting blobs reset.
                     if(!confirming) { candidate=b.Value; stable=0; }
+                    else if(!next) continue; // perhaps the same frame again
                     if(++stable<stableFrames) continue;
                     Press(a,area,guarded,b.Value,rule,dib,clock,ms,report,stop,onDispatch);
                     lastHit=clock.ElapsedMilliseconds;

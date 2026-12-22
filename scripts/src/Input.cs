@@ -52,6 +52,7 @@ namespace Slop
 
         private static readonly int EventSize = Marshal.SizeOf(typeof(Event));
         private const int MoveAbsolute = 0x8000 | 0x4000 | 0x0001; // ABSOLUTE | VIRTUALDESK | MOVE
+        private const int MoveSeparately = 0x2000; // MOVE_NOCOALESCE
         private const int KeyExtended = 1, KeyUp = 2, KeyUnicode = 4;
         internal static readonly UIntPtr Marker = (UIntPtr)0x534C4F50u;
 
@@ -443,50 +444,182 @@ namespace Slop
             }
         }
 
-        private static void WaitUntil(Stopwatch clock, int ms, Action check)
+        // Thread.Sleep follows the system timer: 15.6 ms when Windows ignores
+        // timeBeginPeriod, which it may do for a process without a visible window.
+        // This timer keeps about half a millisecond on its own.
+        private sealed class PreciseTimer : WaitHandle
+        {
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+            static extern Microsoft.Win32.SafeHandles.SafeWaitHandle CreateWaitableTimerEx(IntPtr security, string name, uint flags, uint access);
+            [DllImport("kernel32.dll")]
+            static extern bool SetWaitableTimer(Microsoft.Win32.SafeHandles.SafeWaitHandle timer, ref long due, int period, IntPtr done, IntPtr state, bool resume);
+            [ThreadStatic] static PreciseTimer current;
+
+            PreciseTimer() { SafeWaitHandle = CreateWaitableTimerEx(IntPtr.Zero, null, 2, 0x00100002); } // HIGH_RESOLUTION, SYNCHRONIZE | MODIFY_STATE
+
+            internal static void Sleep(double ms)
+            {
+                PreciseTimer timer = current ?? (current = new PreciseTimer());
+                long due = -(long)(ms * 10000);
+                if (due >= 0) return;
+                // Windows before 10.0.17134 has no such timer.
+                if (timer.SafeWaitHandle.IsInvalid || !SetWaitableTimer(timer.SafeWaitHandle, ref due, 0, IntPtr.Zero, IntPtr.Zero, false))
+                    Thread.Sleep(Math.Max(1, (int)ms));
+                else timer.WaitOne((int)ms + 50);
+            }
+        }
+
+        // Always runs the check after the last wait, right before the caller sends.
+        private static void WaitUntil(Stopwatch clock, double ms, Action check)
         {
             while (true)
             {
                 check();
-                int remaining = ms - (int)clock.ElapsedMilliseconds;
+                double remaining = ms - clock.Elapsed.TotalMilliseconds;
                 if (remaining <= 0) return;
-                Thread.Sleep(Math.Min(remaining, 8));
+                // Wake a little early and spin the rest, never more than about a millisecond.
+                if (remaining > 1.2) PreciseTimer.Sleep(Math.Min(remaining - .7, 8));
+                else while (clock.Elapsed.TotalMilliseconds < ms) Thread.SpinWait(40);
             }
         }
 
         private static void VerifyCursor(int x, int y, Action check)
         {
             // Hooks can delay the move. Do not press a button at a stale or displaced cursor.
-            for (int i = 0; i < 4; ++i)
+            Stopwatch late = null;
+            while (true)
             {
                 check();
                 Point current;
                 if (!GetCursorPos(out current)) break;
                 if (current.x == x && current.y == y) return;
-                if (i < 3) Thread.Sleep(1);
+                if (late == null) late = Stopwatch.StartNew();
+                if (late.ElapsedMilliseconds >= 8) break;
+                // Most late moves land within a few hundred microseconds.
+                if (late.ElapsedMilliseconds < 1) Thread.SpinWait(400); else PreciseTimer.Sleep(.5);
             }
             throw new InvalidOperationException("Pointer moved or was blocked. Inspect the target before retrying.");
         }
 
+        private static Event Press(string button)
+        {
+            bool swapped = GetSystemMetrics(23) != 0;
+            switch (button.ToLowerInvariant())
+            {
+                case "left": return Pointer(swapped ? 8 : 2);
+                case "right": return Pointer(swapped ? 2 : 8);
+                case "middle": return Pointer(32);
+                default: throw new ArgumentException("Expected left, right or middle button");
+            }
+        }
+
+        private struct Sample
+        {
+            internal System.Drawing.Point Spot;
+            internal double At;
+            internal bool Corner;
+        }
+
+        // A live drawing spaces its own points. Take one every 8 ms.
         internal static void Stroke(System.Drawing.Point[] path,Action check,Func<int,int,bool> isStopPoint)
         {
+            var samples=new Sample[path.Length];
+            for(int i=0;i<path.Length;i++) samples[i]=new Sample {Spot=path[i],At=i*8};
+            Trace(samples,"left",delegate { check(); },null,isStopPoint,null);
+        }
+
+        // One press along a polyline in ms. The guard receives the pixel that
+        // the pointer is about to enter, or has just entered. The lighter clear
+        // receives points on the way there.
+        internal static void Stroke(System.Drawing.Point[] points,string button,int ms,Action<System.Drawing.Point> guard,
+            Action<System.Drawing.Point> clear,Func<int,int,bool> isStopPoint,Action dispatching)
+        {
+            var path=Plan(points,ms);
+            foreach(var sample in path) guard(sample.Spot);
+            Trace(path,button,guard,clear,isStopPoint,dispatching);
+        }
+
+        // Samples are spaced in time, so a fast stroke can cross a whole window
+        // in one move. Test every pixel on the way for a Stop button, and look
+        // for another window each few pixels, whatever the duration. True when
+        // it looked for windows.
+        const int ClearStep=24;
+        private static bool Sweep(System.Drawing.Point from,System.Drawing.Point to,Action<System.Drawing.Point> clear,
+            Func<int,int,bool> isStopPoint)
+        {
+            double dx=(double)to.X-from.X,dy=(double)to.Y-from.Y;
+            int length=(int)Math.Max(Math.Abs(dx),Math.Abs(dy));
+            for(int i=1;i<length;i++)
+            {
+                var spot=new System.Drawing.Point(from.X+(int)Math.Round(dx*i/length),from.Y+(int)Math.Round(dy*i/length));
+                if(isStopPoint(spot.X,spot.Y)) throw new ArgumentException("Stroke crosses a Stop button");
+                if(clear!=null && i%ClearStep==0) clear(spot);
+            }
+            return clear!=null && length>ClearStep;
+        }
+
+        // Constant speed over the whole length. Every vertex is a sample of its
+        // own, so a fast stroke never cuts a corner. Others are 8 ms apart at most.
+        private static Sample[] Plan(System.Drawing.Point[] points,int ms)
+        {
+            int last=points.Length-1;
+            var length=new double[points.Length];
+            for(int i=1;i<=last;i++)
+            {
+                double dx=(double)points[i].X-points[i-1].X,dy=(double)points[i].Y-points[i-1].Y;
+                length[i]=length[i-1]+Math.Sqrt(dx*dx+dy*dy);
+            }
+            var samples=new List<Sample>{new Sample {Spot=points[0],Corner=true}};
+            for(int i=1;i<=last;i++)
+            {
+                // Equal points are a dab. Hold it for the whole time.
+                double from=length[last]==0 ? (double)ms*(i-1)/last : ms*length[i-1]/length[last];
+                double to=length[last]==0 ? (double)ms*i/last : ms*length[i]/length[last];
+                int steps=Math.Max(1,(int)Math.Ceiling((to-from)/8));
+                for(int j=1;j<=steps;j++)
+                {
+                    double u=(double)j/steps;
+                    samples.Add(new Sample {At=from+(to-from)*u,Corner=j==steps,Spot=new System.Drawing.Point(
+                        points[i-1].X+(int)Math.Round(((double)points[i].X-points[i-1].X)*u),
+                        points[i-1].Y+(int)Math.Round(((double)points[i].Y-points[i-1].Y)*u))});
+                }
+            }
+            return samples.ToArray();
+        }
+
+        private static void Trace(Sample[] path,string button,Action<System.Drawing.Point> guard,
+            Action<System.Drawing.Point> clear,Func<int,int,bool> isStopPoint,Action dispatching)
+        {
+            var down=new List<Event>{Press(button)};
+            int next=0;
+            Action check=delegate { guard(path[next].Spot); };
             check();
-            Slop.Desktop.CheckInputLevel(path[0]);
+            Slop.Desktop.CheckInputLevel(path[0].Spot);
+            // No sample may be offscreen or on a Stop button. Know that before pressing.
             var desktop=new Desktop(isStopPoint);
             var moves=new Event[path.Length];
-            for(int i=0;i<path.Length;i++) moves[i]=desktop.Move(path[i].X,path[i].Y);
+            for(int i=0;i<path.Length;i++)
+            {
+                moves[i]=desktop.Move(path[i].Spot.X,path[i].Spot.Y);
+                // Windows merges queued moves. A slow canvas still needs every vertex.
+                if(path[i].Corner && i>0) moves[i].payload.mouse.flags|=MoveSeparately;
+                if(i>0) Sweep(path[i-1].Spot,path[i].Spot,clear,isStopPoint);
+            }
+            check();
             EnsureFree();
             Send(moves[0]);
-            VerifyCursor(path[0].X,path[0].Y,check);
-            Gesture(new List<Event>{Pointer(GetSystemMetrics(23) == 0 ? 2 : 8)},check,delegate {
+            VerifyCursor(path[0].Spot.X,path[0].Spot.Y,check);
+            Gesture(down,check,delegate {
                 var clock=Stopwatch.StartNew();
-                for(int i=1;i<moves.Length;i++)
+                for(next=1;next<path.Length;next++)
                 {
-                    WaitUntil(clock,i*8,check);
-                    Send(moves[i]);
-                    VerifyCursor(path[i].X,path[i].Y,check);
+                    WaitUntil(clock,path[next].At,check);
+                    // A window can have appeared on the way since the press.
+                    if(Sweep(path[next-1].Spot,path[next].Spot,clear,isStopPoint)) check();
+                    Send(moves[next]);
+                    VerifyCursor(path[next].Spot.X,path[next].Spot.Y,check);
                 }
-            });
+            },dispatching);
         }
 
         internal static void Run(Dictionary<string, object> action, Action check, Func<int, int, bool> isStopPoint,
@@ -542,13 +675,7 @@ namespace Slop
             int dx = 0, dy = 0, tx = 0, ty = 0;
             if (op == "click" || op == "drag")
             {
-                switch (Opt.Str(action, "button", "left").ToLowerInvariant())
-                {
-                    case "left": down.Add(Pointer(GetSystemMetrics(23) == 0 ? 2 : 8)); break;
-                    case "right": down.Add(Pointer(GetSystemMetrics(23) == 0 ? 8 : 2)); break;
-                    case "middle": down.Add(Pointer(32)); break;
-                    default: throw new ArgumentException("Expected left, right or middle button");
-                }
+                down.Add(Press(Opt.Str(action, "button", "left")));
                 if (op == "click") count = Opt.Num(action, "count", 1, 3, 1);
                 else
                 {
@@ -602,7 +729,7 @@ namespace Slop
                     var clock = Stopwatch.StartNew();
                     for (int i = 0; i < path.Length; ++i)
                     {
-                        WaitUntil(clock, duration * (i + 1) / path.Length, check);
+                        WaitUntil(clock, (double)duration * (i + 1) / path.Length, check);
                         Send(path[i]);
                     }
                     VerifyCursor(tx,ty,check);

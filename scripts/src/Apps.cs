@@ -225,6 +225,194 @@ namespace Slop
             return true;
         }
 
+        [DllImport("kernel32.dll",ExactSpelling=true,CharSet=CharSet.Unicode,SetLastError=true)]
+        static extern uint GetFinalPathNameByHandleW(Microsoft.Win32.SafeHandles.SafeFileHandle file,
+            System.Text.StringBuilder path,uint size,uint flags);
+
+        // Where a file really is, also behind a substituted or mapped drive.
+        // Null unless that is a path on a drive.
+        static string FinalPath(string path)
+        {
+            using(var file=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
+            {
+                var text=new System.Text.StringBuilder(32768);
+                uint length=GetFinalPathNameByHandleW(file.SafeFileHandle,text,(uint)text.Capacity,0);
+                string final=text.ToString();
+                return length>7 && length<text.Capacity && final.StartsWith(@"\\?\",StringComparison.Ordinal) && final[5]==':' ?
+                    final.Substring(4) : null;
+            }
+        }
+
+        // ---- Start menu shortcuts ----
+        // Many installers register an app only here, in a nested folder. Read the
+        // shortcuts, never run them: a name selects one local executable, which
+        // then passes the same checks as any registered path and gets no arguments.
+        const int MenuDepth=4,MenuEntries=4096;
+
+        [ComImport,Guid("000214F9-0000-0000-C000-000000000046"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IShellLink
+        {
+            void GetPath([Out,MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder file,int size,IntPtr find,uint flags);
+            void GetIDList(out IntPtr list);
+            void SetIDList(IntPtr list);
+            void GetDescription([Out,MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder text,int size);
+            void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string text);
+            void GetWorkingDirectory([Out,MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder folder,int size);
+            void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string folder);
+            void GetArguments([Out,MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder arguments,int size);
+        }
+        [DllImport("msi.dll",ExactSpelling=true,CharSet=CharSet.Unicode)]
+        static extern uint MsiGetShortcutTargetW(string shortcut,System.Text.StringBuilder product,
+            System.Text.StringBuilder feature,System.Text.StringBuilder component);
+        [DllImport("msi.dll",ExactSpelling=true,CharSet=CharSet.Unicode)]
+        static extern int MsiGetComponentPathW(string product,string component,System.Text.StringBuilder path,ref int size);
+
+        static void MenuShortcuts(string folder,int depth,List<string> found)
+        {
+            string[] files,folders;
+            try
+            {
+                files=Directory.GetFiles(folder,"*.lnk");
+                folders=depth<MenuDepth ? Directory.GetDirectories(folder) : new string[0];
+            }
+            catch(IOException) { return; }
+            catch(UnauthorizedAccessException) { return; }
+            foreach(string file in files)
+            {
+                if(found.Count>=MenuEntries) return;
+                if(file.EndsWith(".lnk",StringComparison.OrdinalIgnoreCase)) found.Add(file);
+            }
+            foreach(string next in folders)
+            {
+                // A junction can loop or lead out of the Start menu.
+                try { if((File.GetAttributes(next)&FileAttributes.ReparsePoint)!=0) continue; }
+                catch(IOException) { continue; }
+                catch(UnauthorizedAccessException) { continue; }
+                MenuShortcuts(next,depth+1,found);
+            }
+        }
+
+        // The root of a Start menu, with no link in any part of its path.
+        static bool MenuRoot(string root)
+        {
+            if(string.IsNullOrEmpty(root) || !Path.IsPathRooted(root) || root.StartsWith(@"\\",StringComparison.Ordinal)) return false;
+            try { return RegularPath(Path.GetFullPath(root)); }
+            catch(ArgumentException) { return false; }
+            catch(NotSupportedException) { return false; }
+            catch(IOException) { return false; }
+            catch(UnauthorizedAccessException) { return false; }
+        }
+
+        // Where a shortcut points, or null when it needs arguments. Such an entry
+        // means something other than its executable, and Slop never passes any.
+        static string ShortcutTarget(string shortcut)
+        {
+            object link=null;
+            try
+            {
+                // The folders above it were checked on the way here.
+                if((File.GetAttributes(shortcut)&FileAttributes.ReparsePoint)!=0) return null;
+                var header=new byte[24];
+                using(var file=File.OpenRead(shortcut))
+                    if(file.Length>1048576 || file.Read(header,0,24)!=24 || BitConverter.ToInt32(header,0)!=0x4C) return null;
+                link=Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("00021401-0000-0000-C000-000000000046"),true));
+                ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Load(shortcut,0);
+                var text=new System.Text.StringBuilder(1024);
+                ((IShellLink)link).GetArguments(text,text.Capacity);
+                if(text.ToString().Trim().Length!=0) return null;
+                if((BitConverter.ToInt32(header,20)&0x1000)!=0)
+                {
+                    // Windows Installer shortcuts name a component. Their own
+                    // target is only an icon file. Look up, never install.
+                    var product=new System.Text.StringBuilder(39);
+                    var component=new System.Text.StringBuilder(39);
+                    if(MsiGetShortcutTargetW(shortcut,product,new System.Text.StringBuilder(39),component)!=0) return null;
+                    int size=text.Capacity;
+                    return MsiGetComponentPathW(product.ToString(),component.ToString(),text,ref size)==3 ? text.ToString() : null;
+                }
+                text.Length=0;
+                ((IShellLink)link).GetPath(text,text.Capacity,IntPtr.Zero,0);
+                return text.ToString();
+            }
+            catch(Exception) { return null; } // one damaged shortcut never hides the others
+            finally { if(link!=null) Marshal.ReleaseComObject(link); }
+        }
+
+        // Only an existing executable on a local drive. Never an uninstaller or
+        // the icon file of a Windows Installer shortcut.
+        static bool MenuExecutable(string path)
+        {
+            if(string.IsNullOrEmpty(path) || path.Length<8 || path[1]!=':' || path[2]!='\\' ||
+               path.IndexOfAny(Path.GetInvalidPathChars())>=0 || !path.EndsWith(".exe",StringComparison.OrdinalIgnoreCase) ||
+               Regex.IsMatch(Path.GetFileName(path),@"\Aunins|uninstall",RegexOptions.IgnoreCase)) return false;
+            string icons=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"Installer")+"\\";
+            try
+            {
+                return !Path.GetFullPath(path).StartsWith(icons,StringComparison.OrdinalIgnoreCase) &&
+                    new DriveInfo(path.Substring(0,1)).DriveType!=DriveType.Network && File.Exists(path);
+            }
+            catch(ArgumentException) { return false; }
+            catch(NotSupportedException) { return false; }
+            catch(IOException) { return false; }
+        }
+
+        // The path of a menu executable, or null. No part of it may be a link,
+        // and the file it really opens must pass the same checks.
+        static string MenuTarget(string path)
+        {
+            if(!MenuExecutable(path)) return null;
+            try
+            {
+                if(!RegularPath(Path.GetFullPath(path))) return null;
+                string final=FinalPath(path);
+                return MenuExecutable(final) && RegularPath(final) ? final : null;
+            }
+            catch(ArgumentException) { return null; }
+            catch(NotSupportedException) { return null; }
+            catch(IOException) { return null; }
+            catch(UnauthorizedAccessException) { return null; }
+        }
+
+        static string StartMenuPath(string name)
+        {
+            return StartMenuPath(name,Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms),
+                                 Environment.GetFolderPath(Environment.SpecialFolder.Programs));
+        }
+
+        // Match the literal shortcut name first, then the executable's own name.
+        // The machine-wide menu wins over the user's. Two different executables
+        // under one name are ambiguous, and then nothing matches.
+        static string StartMenuPath(string name,params string[] roots)
+        {
+            string label=Path.GetFileNameWithoutExtension(name);
+            if(Regex.IsMatch(label,@"\.(bat|cmd|com|ps1|psm1|vbs|vbe|js|jse|wsf|wsh|hta|msi|msc|lnk|url|scr|pif|cpl|reg)\z",RegexOptions.IgnoreCase))
+                return null;
+            var menus=new List<List<string>>();
+            foreach(string root in roots)
+            {
+                if(!MenuRoot(root)) continue;
+                var found=new List<string>();
+                MenuShortcuts(root,0,found);
+                menus.Add(found);
+            }
+            foreach(bool byLabel in new[] {true,false})
+            foreach(var menu in menus)
+            {
+                string match=null;
+                foreach(string shortcut in menu)
+                {
+                    if(byLabel && !SamePath(Path.GetFileNameWithoutExtension(shortcut),label)) continue;
+                    string target=ShortcutTarget(shortcut);
+                    if(target==null || (!byLabel && !target.EndsWith("\\"+name,StringComparison.OrdinalIgnoreCase)) ||
+                       (target=MenuTarget(target))==null) continue;
+                    if(match!=null && !SamePath(match,target)) return null;
+                    match=target;
+                }
+                if(match!=null) return match;
+            }
+            return null;
+        }
+
         static string ResolveApp(string name)
         {
             if(name=="Discord.exe")
@@ -246,7 +434,23 @@ namespace Slop
                 var inbox=Path.Combine(Environment.SystemDirectory,name);
                 return File.Exists(inbox) ? inbox : null;
             }
-            return InstalledPath(name);
+            return InstalledPath(name) ?? StartMenuPath(name);
+        }
+
+        // The lookup is the only public way to pass an argument, so it takes no
+        // Start menu name on trust. Chrome must be registered as chrome.exe, or
+        // be in its own folder for all users.
+        static string ChromePath()
+        {
+            var paths=RegisteredPaths("chrome.exe");
+            foreach(var folder in new[] {Environment.SpecialFolder.ProgramFiles,Environment.SpecialFolder.ProgramFilesX86})
+                paths.Add(AppDirectory(folder,@"Google\Chrome\Application\chrome.exe"));
+            foreach(string path in paths)
+            {
+                string chrome=MenuTarget(path);
+                if(chrome!=null && SamePath(Path.GetFileName(chrome),"chrome.exe")) return chrome;
+            }
+            return null;
         }
 
         static object LaunchResolved(string name,string path)
@@ -265,7 +469,18 @@ namespace Slop
                     return LaunchPath(name,path,updater ? "--processStart Discord.exe" : "");
                 }
             }
-            return LaunchPath(name,path);
+            if(path==null || SamePath(path,InstalledPath(name))) return LaunchPath(name,path);
+            return LaunchTarget(name,path);
+        }
+        // Check a path from the Start menu again while its file is open. Until it
+        // closes, neither the file nor a folder above it can be replaced.
+        static object LaunchTarget(string name,string path,string arguments="")
+        {
+            using(File.OpenRead(path))
+            {
+                if(!SamePath(MenuTarget(path),path)) throw new Exception("The app's executable changed. No launch attempted.");
+                return LaunchPath(name,path,arguments);
+            }
         }
         public static object Launch(string app)
         {
@@ -323,9 +538,16 @@ namespace Slop
                 return (client || SamePath(path,file)) && RegularPath(file) && PollPublisher(file,"Discord Inc.");
             }
             if(SamePath(path,file)) return true;
+            // A file name alone proves nothing. Without a resolved executable,
+            // only the identity that Windows gives an installed package counts.
+            if(path==null) return family!=null && SamePath(name,exe);
+            // A Start menu shortcut can target a small launcher that starts a
+            // versioned copy of the same executable from a folder below it.
+            if(InstalledPath(name)==null)
+                return SamePath(Path.GetFileName(path),exe) &&
+                    file.StartsWith(Path.GetDirectoryName(path)+"\\",StringComparison.OrdinalIgnoreCase);
             if(!SamePath(name,exe)) return false;
             // Retain same-name handoff for other registered System32 inbox apps.
-            if(path==null) return true;
             string store=AppDirectory(Environment.SpecialFolder.ProgramFiles,"WindowsApps")+"\\";
             return SamePath(Path.GetDirectoryName(path),Environment.SystemDirectory) && family!=null &&
                 file.StartsWith(store,StringComparison.OrdinalIgnoreCase);
@@ -366,7 +588,7 @@ namespace Slop
             if(!match.TryGetValue("contentPid",out content)) return SameApp(name,path,pid);
             string app;
             return content is int && HostedPid(h,out app)==(int)content &&
-                SamePath(app,(string)match["contentApp"]) && SameApp(name,null,(int)content);
+                SamePath(app,(string)match["contentApp"]) && SameApp(name,path,(int)content);
         }
 
         sealed class AppSearch
@@ -377,7 +599,7 @@ namespace Slop
             {
                 object content;
                 if(entry.TryGetValue("contentPid",out content))
-                    return content is int && SameApp(Name,null,(int)content);
+                    return content is int && SameApp(Name,Path,(int)content);
                 object cls;
                 if(Name=="explorer.exe" && (!entry.TryGetValue("className",out cls) || !Object.Equals(cls,"CabinetWClass")))
                     return false;
@@ -422,7 +644,8 @@ namespace Slop
 
         static object OpenCore(Map a,List<object> results,Map response,string name)
         {
-            var path=ResolveApp(name);
+            bool lookup=a.ContainsKey("lookupUrl");
+            var path=lookup && name=="chrome.exe" ? ChromePath() : ResolveApp(name);
             var clock=Stopwatch.StartNew();
             int unique;
             AppSearch search;
@@ -435,7 +658,7 @@ namespace Slop
             bool launch=!search.Found && !search.Incomplete && !pending;
             // Internal one-shot lookup only. Use Chrome's registered GUI
             // executable with one HTTPS URL, never a shell or the current tab.
-            if(a.ContainsKey("lookupUrl"))
+            if(lookup)
             {
                 string url=Opt.Str(a,"lookupUrl");
                 Uri parsed;
@@ -444,7 +667,7 @@ namespace Slop
                    !Uri.TryCreate(url,UriKind.Absolute,out parsed) || parsed.Scheme!="https" ||
                    parsed.UserInfo.Length!=0 || !parsed.IsDefaultPort)
                     throw new Exception("Cannot verify a single Chrome destination. No URL opened.");
-                results.Add(LaunchPath(name,path,"--new-tab \""+url+"\""));
+                results.Add(LaunchTarget(name,path,"--new-tab \""+url+"\""));
                 PendingOpen[name]=Session.UiTime+15000;
                 launch=false;
                 Session.Pause(150);
@@ -515,6 +738,10 @@ namespace Slop
                     bool splash=name=="Discord.exe" && (launch || pending) &&
                         clock.ElapsedMilliseconds<(pending ? 1000 : 4500) && !IsIconic(h) &&
                         string.Equals((string)match["title"],"Discord",StringComparison.OrdinalIgnoreCase);
+                    // A starting app often shows a splash without a caption. Take
+                    // such a window only when no captioned one arrives in time.
+                    bool captioned=((string)match["title"]).Length!=0;
+                    splash|=!captioned && (launch || pending) && clock.ElapsedMilliseconds<(pending ? 1000 : 9000);
                     bool same=SameWindow(match,name,path,h,pid);
                     if(!splash && same)
                     {
@@ -533,7 +760,7 @@ namespace Slop
                             return null;
                         }
                         if(!SameWindow(match,name,path,h,pid) || Foreground()!=h ||
-                           (a.ContainsKey("title") && !CaptionIs(h,(string)match["title"],true)))
+                           (a.ContainsKey("title") && captioned && !CaptionIs(h,(string)match["title"],true)))
                             throw new Exception("App window changed. Inspect the app.");
                         object image=null;
                         if(a.ContainsKey("stream") && (bool)a["stream"]) Live.Start(h,pid,a);

@@ -1,4 +1,4 @@
-# SlopDive v5.3.0
+# SlopDive v5.4.0
 
 SlopDive gives Claude Code, Codex, Antigravity, T3 Code, Cursor, and other MCP assistants fast, reliable control of your Windows desktop. Ask your AI to fill out a form, move between apps, or check what changed, and watch it work.
 
@@ -48,6 +48,21 @@ Both hit **30/30** with **100% accuracy**:
 ![Aim Trainer side-by-side: SlopDive v5.2.0 finishes 30/30 in 1.449s vs 88.974s for Codex Computer Use](assets/aim-trainer-head2head.png)
 
 In standalone runs on this same PC, SlopDive also cleared a 24-check multi-section Checkout (`24/24` in **25–36 s**).
+
+### Vision & Non-UIA Speedups (`v5.2.0` → `v5.4.0` · Live `3440×1440` Desktop)
+
+Measured live on the same maximized `3440×1440` studio window (`n = 15` runs each):
+
+| Operation (`3440×1440`) | v5.2.0 | **v5.4.0** | Speedup |
+| --- | ---: | ---: | ---: |
+| **Full-screen `shot` (`1400px` grid JPEG)** | `117.8 ms` | **`34.5 ms`** | **3.4× faster** |
+| **Full-screen `shot` (`1024px` clean JPEG)** | `113.5 ms` | **`31.1 ms`** | **3.7× faster** |
+| **Full-frame WinRT OCR (cold / unchanged pixels)** | `134.3 / 108.4 ms` | **`90.8 / 23.3 ms`** | **1.5× / 4.7× faster** |
+| **Panel OCR (`420×900`)** | `14.3 ms` | **`6.3 ms`** | **2.3× faster** |
+| **`findVisual` text (`1/l/I` & `0/O` folded)** | `114.5 ms` | **`30.6 ms`** | **3.7× faster** |
+| **`findVisual` color / template `icon`** | `57.6 / 64.0 ms` | **`35.2 / 44.4 ms`** | **1.6× / 1.4× faster** |
+
+`v5.4.0` also adds multi-point `stroke` canvas drawing (`2–64` vertices per stroke, up to `64` steps/macro), nested Start Menu app discovery, title-less frameless Qt window support, and faster Boreal Veil cursor trails.
 
 ## Models & subscriptions (BYOK)
 

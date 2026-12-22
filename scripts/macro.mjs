@@ -8,7 +8,7 @@ import {compileWorkflow} from './workflow.mjs'
 import {privateField,protectedValue as sensitiveField,redactCodes} from './web-surface.mjs'
 import {actionSchema,Controller,validate as validateActions} from './controller.mjs'
 
-import {isCommit as commit,isCommitText,commitsGuarded,jitHit} from './workflow-jit.mjs'
+import {isCommit as commit,isCommitText,commitsGuarded,jitHit,maxSteps} from './workflow-jit.mjs'
 
 const now = () => performance.now()
 function requireThat(condition,message) { if (!condition) throw Error(message) }
@@ -82,6 +82,8 @@ const coord={...id,minimum:-100000,maximum:100000}, size={...id,maximum:16384}
 const ticks={type:'integer',minimum:-1000,maximum:1000}
 const hold={...id,minimum:10,maximum:5000}
 const pixelSearch={region:{type:'array',items:{...id,minimum:0},minItems:4,maxItems:4},tol:{...id,minimum:4,maximum:80},minArea:{...id,minimum:16,maximum:1000000},unique:bool}
+// The points of a stroke lie in an image, so none is negative.
+const strokePoint={type:'array',minItems:2,maxItems:2,items:{type:'integer',minimum:0,maximum:100000}}
 const pastePayload={...str,minLength:1,maxLength:65536,description:'Replace the clipboard with literal text and paste once. Supports multiple lines and tabs.'}
 const operations={
   open:appFields,launch:appFields,window:{window:id,pid:id,titlePattern:label,scope},
@@ -101,6 +103,7 @@ const operations={
   waitFor:{...selector,title:label,untilText:label,absent:bool,ms,visualFallback:bool,region:pixelSearch.region},
   drag:{...selector,value:label,frame:id,x:coord,y:coord,dx:coord,dy:coord,visualFallback:bool,
     button:{...str,enum:['left','right','middle']},ms:{...id,maximum:20000}},
+  stroke:{frame:id,points:{type:'array',minItems:2,maxItems:64,items:strokePoint},button:{...str,enum:['left','right','middle']},ms:{...id,maximum:5000}},
   key:{hold,...selector,keys:label,key:label,value:label},
   scrollIntoView:selector,
   scroll:{direction:{...str,enum:['up','down','left','right']},amount:{...id,maximum:1000},dx:ticks,dy:ticks,times:{...id,maximum:20}},
@@ -116,7 +119,7 @@ const operations={
   pageText:{window:id,limit:id,find:str},
   assert:check
 }
-const required={fillForm:['fields'],extract:['target','into'],open:['app'],launch:['app'],window:['window'],navigate:['url'],wait:['ms'],type:['text'],assert:['type','value'],local:['goal']}
+const required={fillForm:['fields'],extract:['target','into'],open:['app'],launch:['app'],window:['window'],navigate:['url'],wait:['ms'],type:['text'],assert:['type','value'],local:['goal'],stroke:['points']}
 const targets=['name','target','control']
 const groups={click:[[...targets,'frame','intent','visual']],hover:[targets],fill:[targets,['value','text']],toggle:[targets,['desired','on','checked']],
   scrollIntoView:[targets],scroll:[['direction','dx','dy']],
@@ -129,7 +132,7 @@ const variants=Object.entries(operations).map(([op,fields])=>{
 })
 export const macroSchema=object({
   window:id,pid:id,titlePattern:label,scope,
-  steps:{type:'array',minItems:0,maxItems:40,items:{oneOf:variants}},
+  steps:{type:'array',minItems:0,maxItems:maxSteps,items:{oneOf:variants}},
   verify:{type:'array',items:object(check,['type','value'])},
   shot:{anyOf:[bool,object(operations.shot)]},dismiss:{type:'array',items:label,maxItems:10},filter:str,includeText:{...bool,default:false},
   allowLocalFara:{...bool,default:true},autoStart:bool,
@@ -227,7 +230,7 @@ function validate(v,schema,path) {
   }
   if(!valid()) {
     const hint=schema.enum?.join(' or ')??(schema.type==='integer'?schema.minimum+'..'+schema.maximum:
-      schema.maxLength?'up to '+schema.maxLength+' characters':schema.type)
+      schema.maxLength?'up to '+schema.maxLength+' characters':schema.maxItems?schema.minItems+'..'+schema.maxItems+' items':schema.type)
     invalid(path,'Invalid '+path+', expected '+hint,'INVALID_FIELD',hint)
   }
 }
@@ -245,7 +248,9 @@ const panel=s=>s.op==='ocr' && (s.region || s.target)
 // One OCR pass over a region. It returns a clickable frame, the lines and any requested labels.
 const panelRead=(s,window)=>({op:'findVisual',window,labels:[s.target??[]].flat(),
   ...Object.fromEntries(['frame','region','limit'].filter(k=>k in s).map(k=>[k,s[k]]))})
-const pixel=s=>s && (s.frame && s.op==='click' || s.op==='drag' && s.x!==undefined || heldKey(s) || ['watch','ocr','reflex','findVisual','activate','pageText','moveRel','shot'].includes(s.op))
+const pixel=s=>s && (s.frame && s.op==='click' || s.op==='drag' && s.x!==undefined || heldKey(s) || ['watch','ocr','reflex','findVisual','activate','pageText','moveRel','shot','stroke'].includes(s.op))
+// Input at the pixels of one frame, so it belongs to the one window in that image.
+const framed=s=>pixel(s) && ['click','drag','stroke'].includes(s.op)
 function validateFormat(value,format,path) {
   try { displays(value,format) }
   catch(e) { invalid(path,e.message,'INVALID_FORMAT') }
@@ -304,6 +309,11 @@ function compileStep(s,i) {
     const role=alias('role','type')
     try { validateActions([panelRead({target:[text??[],s.value??[]].flat()},1)]) } catch(e) { invalid(path+'.target',e.message,'INVALID_STEP') }
     return {...s,target:text,role}
+  }
+  if(s.op==='stroke') {
+    const {when,...action}=s
+    try { validateActions([{...action,window:1,frame:s.frame??1}]) } catch(e) { invalid(path+'.points',e.message,'INVALID_STEP') }
+    return s
   }
   if(pixel(s) && !['click','shot','key'].includes(s.op)) {
     if(panel(s)) {
@@ -422,7 +432,7 @@ function compileStep(s,i) {
 export function compileMacro(spec,options={}) {
   try {
     const errors=[],steps=[]
-    if(Array.isArray(spec?.steps) && spec.steps.length<=40) {
+    if(Array.isArray(spec?.steps) && spec.steps.length<=maxSteps) {
       spec.steps.forEach((raw,i)=>{
         try {
           const s=raw?.extract && !raw.op ? {op:'extract',...raw.extract} : raw
@@ -433,7 +443,7 @@ export function compileMacro(spec,options={}) {
       if(errors.length) throw Object.assign(errors[0],{errors:errors.map(({message,path,code,hint})=>({message,path,code,hint}))})
       validate({...spec,steps:[]},macroSchema,'macro')
     } else validate(spec,macroSchema,'macro')
-    if(spec.shot && steps.length===40) invalid('macro.shot','Trailing shot exceeds 40 steps')
+    if(spec.shot && steps.length===maxSteps) invalid('macro.shot','Trailing shot exceeds '+maxSteps+' steps')
     if(spec.shot) steps.push(compileStep({op:'shot',...spec.shot},steps.length))
     if(steps.some(s=>s.op==='filePick' && commit(s.trigger))) invalid('macro.steps','Commit forbidden in file picker trigger')
     if(spec.dismiss?.some(commit)) invalid('macro.dismiss','Commit forbidden in dismiss')
@@ -622,6 +632,11 @@ const launchNames=new Map([['calc','calc.exe'],['msedge','msedge.exe'],['chrome'
   ['explorer','explorer.exe'],['notepad','notepad.exe']])
 const canonical=name=>appAliases.get(appName(name))??appName(name)
 const processName=w=>canonical(appName(w.app)==='applicationframehost'?w.contentApp:w.app??w.contentApp)
+// A window without a title, such as the Project Manager of Resolve, goes by its app name.
+// A title of spaces alone is no title, here and in the native window list.
+const caption=t=>t?.trim()==='' ? '' : t
+const titled=w=>!!caption(w.title)
+const titleMatches=(pattern,w)=>(titled(w) ? [w.title] : ['',w.app,w.contentApp]).some(t=>t!=null && pattern.test(t))
 // Web content keeps the strict input rules. So does an app that was never identified.
 const browserApp=/^(?:chrome|msedge|msedgewebview2|firefox|brave|opera|vivaldi|chromium|arc|iexplore|librewolf|waterfox|zen|thorium|tor|palemoon|seamonkey|duckduckgo|comet|dia|atlas|electron)$/
 const webClass=/^(?:chrome_|cef|mozilla|ieframe|internet explorer|webview)/i
@@ -639,7 +654,9 @@ function sameNumber(win,view,c,expected,actual) {
     !protectedValue(c) && !sensitiveField(c) && !/\b(?:code|card|expiry|zip|postal|phone|account|serial)\b/i.test(titleOf(c))
 }
 const namesCommit=view=>view.controls.some(c=>commit(c.name))
-const inputOps=new Set(['click','key','text','pasteText','setValue','selectItem','drag','scroll','activate','reflex','moveRel'])
+const inputOps=new Set(['click','key','text','pasteText','setValue','selectItem','drag','stroke','scroll','activate','reflex','moveRel'])
+// A failure returns at most this many rows. An inspection returns up to 250.
+const failureLimit=48
 // The text went in unchanged: it is the whole value, or the old value with
 // exactly that text inserted. A reformatted value such as 40.0 proves nothing.
 function typedInto(before,after,text) {
@@ -708,6 +725,8 @@ export async function executeMacro(controller, session, spec, options = {}) {
   // The windows of this process right before the first input of a step. Only listed if a
   // later step could continue in a popup that this input opens.
   let baseline,listed=false,follows=false,justListed
+  // Only the latest image is known to show a window. Other input at a frame never follows a popup.
+  const framedIn=(s,window)=>lastFrame?.window===window && (s.frame??lastFrame.frame)===lastFrame.frame
   // The helper stops at 60 windows. A full list cannot show that a window is new.
   const windowIds=list=>Array.isArray(list) && list.length<60 ? new Set(list.map(w=>w.window)) : undefined
   const followable=s=>!!s && !switchesOwner(s) && s.op!=='filePick'
@@ -818,10 +837,11 @@ export async function executeMacro(controller, session, spec, options = {}) {
     win.pid??=st.pid
     win.app??=st.app
     win.className??=st.className
-    win.title??=st.title
+    win.title??=caption(st.title)
     if(win.pattern) {
-      const title=st.title??await refreshTitle(win)
-      requireThat(win.pattern.test(title),'Window title does not match titlePattern')
+      let title=st.title??await refreshTitle(win)
+      if(st.title!=null && !title.trim() && !win.app) title=await refreshTitle(win)
+      requireThat(titleMatches(win.pattern,{...win,title}),'Window title does not match titlePattern')
     }
     if(allowDialog) return
     if(st.popup) { out.popup=st.popup; throw Error('Owned popup opened (window '+st.popup.window+')') }
@@ -874,7 +894,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     win.app??=app
     win.className??=st.className
     win.cachedTitle=!(st.title || view.title)
-    if(!win.cachedTitle) win.title=st.title || view.title
+    if(!win.cachedTitle) win.title=caption(st.title || view.title)
     else if(win.title==null || win.pattern) await refreshTitle(win)
     if(!win.app && !win.checkedApp && view.controls.some(c=>c.type==='Document' && !c.writable)) {
       const {results:[list]}=await run({op:'windows',pid:win.pid})
@@ -882,7 +902,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       win.checkedApp=true
     }
     if(win.pattern) {
-      requireThat(win.pattern.test(win.title),'Window title does not match titlePattern')
+      requireThat(titleMatches(win.pattern,win),'Window title does not match titlePattern')
       delete win.pattern
     }
     const result={...view,pid:st.pid,title:win.title}
@@ -909,7 +929,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
   async function refreshTitle(win) {
     const {results:[list]}=await run({op:'windows',...(win.pid && {pid:win.pid})})
     const entry=list.find(w=>w.window===win.window && (!win.pid || w.pid===win.pid))
-    win.title=entry?.title??''
+    win.title=caption(entry?.title)??''
     win.app??=entry?.app
     win.checkedApp=true
     win.className??=entry?.className
@@ -1257,19 +1277,39 @@ export async function executeMacro(controller, session, spec, options = {}) {
   // A match covers only the words that carry the target, so "Order" can lie on
   // "Place Order". Read its whole line from the same image before any click.
   // Without a target, every line at that height must be free of commits.
-  async function confirmLine(target,{frame,y,h=0,width,height,text}) {
+  async function confirmLine(target,{frame,y,h=0,width,height,text,fresh}) {
     const refuse='Commit requires an exact UIA label. '+(target===undefined ? 'That point' : 'The visual match for '+target)+' is on a line with a commit'
     requireThat(!isCommitText(text),refuse)
     const margin=Math.max(16,2*h), top=Math.max(0,y-margin)
     const strip=width>0 && height>top?{x:0,y:top,w:width,h:Math.min(height,y+margin)-top}:{}
-    const {lines,partial}=(await run({op:'ocr',frame,...strip})).results?.[0]??{}
+    const {lines,partial}=(await run({op:'ocr',frame,...strip,...(fresh && {fresh})})).results?.[0]??{}
     // The reader always returns every line. Anything else cannot clear a click.
     const readable=Array.isArray(lines) && partial!==true && lines.every(line=>typeof line?.text==='string')
     const labels=readable?lines.filter(line=>target===undefined ? line.text.trim() : readsAs(line.text,target)):[]
     requireThat(labels.length,target===undefined ? 'Unverified prior fill. The line at that point is unreadable' : 'Unconfirmed visual match for '+target)
     requireThat(!labels.some(line=>isCommitText(line.text) || lines.some(other=>other!==line && wrapped(line,other))),refuse)
   }
-  const confirmPoint=(frame,y)=>confirmLine(undefined,{frame,y,...(lastFrame?.frame===frame && {width:lastFrame.width,height:lastFrame.height})})
+  // The app can redraw on its own since the frame was taken, so read what is on screen now.
+  const confirmPoint=(frame,y)=>confirmLine(undefined,{frame,y,fresh:true,...(lastFrame?.frame===frame && {width:lastFrame.width,height:lastFrame.height})})
+  // A popup that a step followed has a parent. A caller can also name a popup by its own ID.
+  // While it is in front, the row of its owner names it, so look once before the first pixel input.
+  async function inPopup() {
+    if(owner.parent) return true
+    // The real controller is always asked. An adapter is only asked about a window it has described.
+    if(owner.owned===undefined && (owner.pid || !legacy)) {
+      const {window}=owner
+      let r=await run({op:'windows'})
+      if(r.foreground!=null && r.foreground!==window) {
+        const focus=await run({op:'focus',window})
+        requireThat(focus.foreground===window,'Window focus failed')
+        r=await run({op:'windows'})
+      }
+      // The helper always sends a list, and stops at 60 windows. A full one can lack the owner.
+      const list=r.results?.[0]
+      owner.owned=Array.isArray(list) && (!windowIds(list) || list.some(w=>w.popup?.window===window || w.window===window && w.className==='#32770'))
+    }
+    return !!owner.owned
+  }
   // Opt-in. One unique on-screen match allows one click, bound to the image
   // that was searched. A miss or an ambiguous match sends no input.
   async function visualFallback(s) {
@@ -1293,6 +1333,23 @@ export async function executeMacro(controller, session, spec, options = {}) {
     closeRequested=(!s.button || s.button==='left') && closeLabel.test(norm(s.target))
   }
 
+  function frameOf(s,what) {
+    const frame=s.frame??(lastFrame?.window===owner.window ? lastFrame.frame : undefined)
+    requireThat(frame,what+' needs a frame. Take a shot or use findVisual first')
+    return frame
+  }
+  // The button goes down at the first point and up at the last, so those two lines decide what it can press.
+  async function clearEnds(frame,...rows) {
+    const guarded=await gate(true) || await inPopup()
+    requireThat(lastFrame?.frame!==frame || !lastFrame.window || lastFrame.window===owner.window,'The frame belongs to another window. Take a new shot of this one')
+    if(guarded) for(const y of new Set(rows)) await confirmPoint(frame,y)
+  }
+  async function stroke(s) {
+    const frame=frameOf(s,'A stroke')
+    await clearEnds(frame,s.points[0][1],s.points.at(-1)[1])
+    dirty=true
+    await run({op:'stroke',window:owner.window,frame,points:s.points,...(s.button && {button:s.button}),...(s.ms && {ms:s.ms})})
+  }
   // By label, both ends come from UIA rows or both from one OCR image. By x and y
   // they come from the latest frame. Nothing is sent until both ends are known.
   async function drag(s) {
@@ -1305,9 +1362,8 @@ export async function executeMacro(controller, session, spec, options = {}) {
         ...(s.button && s.button!=='left' && {button:s.button}),...(s.ms && {ms:s.ms})})
     }
     if(s.x!==undefined) {
-      const frame=s.frame??(lastFrame?.window===window ? lastFrame.frame : undefined), to=by(s)
-      requireThat(frame,'A drag by x and y needs a frame. Take a shot or use findVisual first')
-      if(await gate(true) || owner.parent) for(const y of new Set([s.y,to.toY])) await confirmPoint(frame,y)
+      const frame=frameOf(s,'A drag by x and y'), to=by(s)
+      await clearEnds(frame,s.y,to.toY)
       return move(s,to,frame)
     }
     const labels=[s.target,s.value].filter(t=>t!==undefined)
@@ -1657,7 +1713,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       const p=st.popup
       if(!legacy && (!p || p.className!=='#32770')) return
       if(!fg || fg===window || (p && (p.window!==fg || (p.className && p.className!=='#32770')))) return
-      const win={window:fg,pid:p?.pid??pid,title:p?.title,className:'#32770'}
+      const win={window:fg,pid:p?.pid??pid,title:caption(p?.title),className:'#32770'}
       let view
       try { view=await scan(win) }
       catch(e) { if(!transient(e)) throw e; return }
@@ -1789,6 +1845,8 @@ export async function executeMacro(controller, session, spec, options = {}) {
     if(i===steps.length) for(const v of spec.verify??[]) await bind(v,v.control)
   }
   function uniqueWindow(rows) {
+    // A title is the stronger identity. A window without one never makes it ambiguous.
+    if(rows.some(titled)) rows=rows.filter(titled)
     if(rows.length>1) {
       out.candidates=rows.slice(0,10).map(({window,pid,app,title})=>({window,pid,app,title}))
       throw Error('Ambiguous window. Specify a window ID or a more specific titlePattern.')
@@ -1807,17 +1865,19 @@ export async function executeMacro(controller, session, spec, options = {}) {
     let found
     if(s.op==='window') {
       found=windows.find(w=>w.window===s.window)
-      requireThat(found && (!s.pid || found.pid===s.pid) && (!s.pattern || s.pattern.test(found.title??'')),
+      requireThat(found && (!s.pid || found.pid===s.pid) && (!s.pattern || titleMatches(s.pattern,found)),
         'No matching window for window, pid and titlePattern')
       if(found.popup) { out.popup=found.popup; throw Error('Owned popup opened') }
     } else {
       const app=canonical(s.app)
+      let launchedApp
+      const named=w=>processName(w)===app || !!launchedApp && processName(w)===launchedApp
       function matches(list) {
         const legacyTitles=!list.some(w=>w.app || w.contentApp)
         const popups=new Set(list.map(w=>w.popup?.window).filter(Boolean))
         return list.filter(w=>!w.popup && !popups.has(w.window) &&
-          (legacyTitles ? (s.pattern || norm(w.title).includes(appName(s.app))) : processName(w)===app) &&
-          (!s.pattern || s.pattern.test(w.title??'')))
+          (legacyTitles ? (s.pattern || norm(w.title).includes(appName(s.app))) : named(w)) &&
+          (!s.pattern || titleMatches(s.pattern,w)))
       }
       if(s.op==='open') {
         found=uniqueWindow(matches(windows))
@@ -1833,19 +1893,38 @@ export async function executeMacro(controller, session, spec, options = {}) {
         out.launchAttempted=true
         const launched=await run({op:'launch',app:launchName})
         const pid=launched.results?.[0]?.pid
-        found=await poll(async()=>{
-          const {results:[list],foreground}=await snapshot()
-          const hits=matches(list)
-          const fresh=hits.filter(w=>!windows.some(old=>old.window===w.window && old.pid===w.pid))
-          if(fresh.length) return uniqueWindow(fresh)
-          if(hits.length===1 && hits[0].window===foreground && foreground!==before.foreground) return hits[0]
-          if(!list.some(w=>w.app || w.contentApp) && pid) return uniqueWindow(hits.filter(w=>w.pid===pid))
-        },s.ms??8000,'No matching window for '+s.app)
+        if(launched.results?.[0]?.app) launchedApp=canonical(launched.results[0].app)
+        // A process name is no identity. The launched process is, and so is the one that the app already
+        // ran in, if that comes to the front instead. Only a launch without a PID goes by name alone.
+        const pidOf=w=>w.contentPid??w.pid, running=new Set(windows.filter(named).map(pidOf))
+        const launchedBy=w=>!pid || w.pid===pid || w.contentPid===pid
+        let untitled // Since when only windows without a title are there. One can be a splash screen.
+        let strangers=[]
+        try {
+          found=await poll(async end=>{
+            const {results:[list],foreground}=await snapshot()
+            const switched=w=>w.window===foreground && foreground!==before.foreground && (launchedBy(w) || running.has(pidOf(w)))
+            const hits=matches(list)
+            const added=hits.filter(w=>!windows.some(old=>old.window===w.window && old.pid===w.pid))
+            const own=added.filter(launchedBy), fresh=own.length ? own : added.filter(switched)
+            strangers=added.filter(w=>!fresh.includes(w))
+            if(fresh.length && !fresh.some(titled) && now()<Math.min(end-100,(untitled??=now())+2000)) return
+            if(fresh.length) return uniqueWindow(fresh)
+            if(hits.length===1 && switched(hits[0])) return hits[0]
+            if(!list.some(w=>w.app || w.contentApp) && pid) return uniqueWindow(hits.filter(w=>w.pid===pid))
+          },s.ms??8000,'No matching window for '+s.app)
+        } catch(e) {
+          guard()
+          // A launcher can hand over to a new process, but nothing here proves it. Let the caller choose.
+          if(!strangers.length || !/^No matching window/.test(e.message)) throw e
+          out.candidates=strangers.slice(0,10).map(({window,pid,app,title})=>({window,pid,app,title}))
+          throw Error(e.message+' from the launched process '+pid+'. Another process opened one. Select it with a window step if it is the right one.')
+        }
       }
     }
     const focus=await run({op:'focus',window:found.window})
     requireThat(focus.foreground===found.window,'Window focus failed')
-    owner={...found,scope:s.scope,pattern:s.pattern,opened:s.op!=='window'}
+    owner={...found,title:caption(found.title),scope:s.scope,pattern:s.pattern,opened:s.op!=='window'}
     out.window=owner.window
     dirty=true
   }
@@ -2088,10 +2167,10 @@ export async function executeMacro(controller, session, spec, options = {}) {
           const {results:[list]}=await run({op:'windows',pid:owner.pid})
           popup=list.find(w=>w.window===st.foreground && known && !known.has(w.window))
         }
-        if(popup && popup.window!==owner.window && popup.pid===owner.pid && !webClass.test(popup.className??'') &&
+        if(popup && popup.window!==owner.window && popup.pid===owner.pid && !webClass.test(popup.className??'') && (!framed(next) || framedIn(next,popup.window)) &&
           (st.foreground==null || st.foreground===popup.window)) {
           for(let up=owner.parent;up;up=up.owner.parent) if(up.owner.window===popup.window) return false
-          owner={window:popup.window,pid:popup.pid,title:popup.title,className:popup.className,app:owner.app,contentApp:owner.contentApp,scope:'window',parent}
+          owner={window:popup.window,pid:popup.pid,title:caption(popup.title),className:popup.className,app:owner.app,contentApp:owner.contentApp,scope:'window',parent}
           break
         }
         if(popup || now()>=end) return false
@@ -2121,7 +2200,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
   // is gone and the parent is enabled, in front and has no other popup.
   async function leavePopup(e) {
     if(!owner?.parent || !owner.acted || resetPending || out.stopped ||
-      !(['key','click','select','toggle'].includes(lastInput?.op) || lastInput?.enter)) return false
+      !(['key','click','select','toggle','local'].includes(lastInput?.op) || lastInput?.enter)) return false
     const end=Math.min(deadline,now()+1500)
     try {
       for(;;) {
@@ -2155,6 +2234,31 @@ export async function executeMacro(controller, session, spec, options = {}) {
       guard()
       if(!owner.parent || !e.response || noDispatch(e.response) || !enterKey.test(action.keys) || !windowUnavailable.test(e.message)) throw e
     }
+  }
+  // After a failure the rows near the failed step matter, not all of a dense window. Take the
+  // focused control and the labels that the step or a check asked for, then rows that share a
+  // word with those, then what accepts input. Rows near a better match come first. Keep document order.
+  function failureRows(rows) {
+    if(rows.length<=failureLimit) return rows
+    const s=index===undefined ? undefined : compiled?.steps[index]
+    const bound=s?.control && bindings.get(s.control), own=bound && identify(ui,bound,fresh)
+    const asked=v=>v ? [v.name,...['fieldEquals','titleIncludes'].includes(v.type) ? [] : [v.value]] : []
+    const labels=[s?.target,s?.op==='drag' ? s.value : undefined,s?.option,s?.trigger,bound && titleOf(bound),Object.keys(s?.fields??{}),
+      ...[...s ? [s.op==='assert' ? s : undefined,...checksOf(s)] : [],...out.failedChecks??[]].map(asked)].flat().filter(t=>typeof t==='string').map(norm).filter(Boolean)
+    const words=t=>(t.match(/[\p{L}\p{N}]{3,}/gu)??[]), wanted=new Set(labels.flatMap(words))
+    const ranks=rows.map(c=>{
+      const name=norm(titleOf(c))
+      if(c===own || c.focused || name && labels.includes(name)) return 0
+      if(words(name).some(w=>wanted.has(w))) return 1
+      if(c.offscreen) return 4
+      return compactTypes.has(c.type) && !['Document','Window','Dialog'].includes(c.type) && c.enabled!==false && !c.disabled ? 2 : 3
+    })
+    const better=[0,1,2].map(rank=>ranks.flatMap((r,i)=>r<rank ? [i] : []))
+    const order=rows.map((c,i)=>{
+      const near=better[Math.min(ranks[i],2)]
+      return {c,i,rank:ranks[i],gap:near.length ? Math.min(...near.map(n=>Math.abs(n-i))) : i}
+    })
+    return order.sort((a,b)=>a.rank-b.rank || a.gap-b.gap || a.i-b.i).slice(0,failureLimit).sort((a,b)=>a.i-b.i).map(r=>r.c)
   }
   // Text is compared as written and with its spacing cleaned up. A label counts like a name.
   const matchesFilter=c=>!filterRe || [c.name,c.label,c.type,c.value].some(v=>v!=null && (filterRe.test(String(v)) || filterRe.test(tidy(v))))
@@ -2193,8 +2297,8 @@ export async function executeMacro(controller, session, spec, options = {}) {
       return
     }
     if(pixel(s)) {
-      if(s.op==='drag') {
-        const sent=await drag(s)
+      if(s.op==='drag' || s.op==='stroke') {
+        const sent=await (s.op==='drag' ? drag(s) : stroke(s))
         ui=undefined
         dirty=false
         return sent
@@ -2211,7 +2315,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       requireThat(!action.window || action.window===window,'Window mismatch')
       // Neither can be checked for a commit, so any lock on this process blocks both.
       if(['activate','reflex'].includes(s.op)) requireThat(!locks.some(l=>l.web || near(l)) && (!locks.length || nativeApp(owner)),'Unverified prior fill')
-      if(s.op==='click' && (await gate(true) || owner.parent)) await confirmPoint(s.frame,s.y)
+      if(s.op==='click' && (await gate(true) || await inPopup())) await confirmPoint(s.frame,s.y)
       const result=await send([action])
       if(s.op==='activate' && (result.needsForeground || result.results?.[0]?.activated===false)) {
         // Only the caller may choose to take the foreground. Never fall back here.
@@ -2277,6 +2381,9 @@ export async function executeMacro(controller, session, spec, options = {}) {
       requireThat(!commitBlocked(),'Unverified prior fill. Check it with assert fieldEquals before a local step.')
       dirty=true
       out.faraGroundCalls++
+      // The local model sends its own input. Assume that some went out until the next step begins,
+      // so a failure, here or while the window settles, never tries this step again or offers it as a resume.
+      dispatched=true
       const result=await options.runLocalSubgoal({session,window,goal:s.goal,maxTurns:s.maxTurns??6,
         vision:s.vision??false,files:s.files,signal,deadline})
       out.localSteps.push({index,ok:result?.ok===true,outcome:result?.outcome})
@@ -2394,12 +2501,12 @@ export async function executeMacro(controller, session, spec, options = {}) {
       const windows=r.results[0]
       // Native lists can also identify a blocking popup on its owner's row.
       const popups=new Set(windows.map(w=>w.popup?.window).filter(Boolean))
-      const rows=windows.filter(w=>(!spec.pid || w.pid===spec.pid && !w.popup && !popups.has(w.window)) && pattern.test(w.title??''))
+      const rows=windows.filter(w=>(!spec.pid || w.pid===spec.pid && !w.popup && !popups.has(w.window)) && titleMatches(pattern,w))
       const prior=sessionOwners.get(controller)
       const preferred=spec.pid && prior && prior.session===session && prior.pid===spec.pid && rows.find(w=>w.window===prior.window)
       const found=spec.pid || spec.titlePattern ? preferred || uniqueWindow(rows) : rows.find(w=>w.window===r.foreground)
       requireThat(found,'No matching window')
-      owner={...found,pattern:spec.titlePattern && pattern}
+      owner={...found,title:caption(found.title),pattern:spec.titlePattern && pattern}
       if(!steps[0]?.background) {
         const focus=await run({op:'focus',window:owner.window})
         requireThat(focus.foreground===owner.window,'Window focus failed')
@@ -2420,7 +2527,9 @@ export async function executeMacro(controller, session, spec, options = {}) {
       dispatched=false
       wrote=[]
       unlist()
-      follows=followable(steps[index+1])
+      // Pixels of a frame of this window never continue in a popup. So a burst of strokes needs
+      // no list. The last one takes a fresh list if a step comes next that could.
+      follows=followable(steps[index+1]) && (!framed(steps[index+1]) || !!lastFrame && lastFrame.window!==owner?.window)
       closeRequested=false
       if(s.when || s.repeat) {
         requireThat(owner,'A guarded step needs an existing window')
@@ -2511,7 +2620,8 @@ export async function executeMacro(controller, session, spec, options = {}) {
       for(const w of open.length ? open : [wrote.at(-1)??{}]) if(!w.lock) hold('unproven',w.c,w.shared)
     }
     if(index!=null && bindingIndex==null && out.stepsExecuted && !dispatched && !signal?.aborted && !resetPending && !out.stopped && !out.displayReset &&
-      !e.response?.uncertain && !compiled.steps[index].repeat && index<(spec.steps?.length??0)) {
+      !e.response?.uncertain && !compiled.steps[index].repeat && index<(spec.steps?.length??0) &&
+      !(compiled.steps[index].op==='local' && lastInput)) {
       out.resumeId=crypto.randomUUID()
       Object.defineProperty(out,'remainingSteps',{value:spec.steps.slice(index)})
       Object.defineProperty(out,'resumeOwner',{value:{window:owner.window,pid:owner.pid,scope:owner.scope??spec.scope??'page'}})
@@ -2582,7 +2692,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
           return c.type==='Text' && (c.name??'').length<=64 && ++textCount<=15
         })
         const keep=new Set(list.filter(c=>!reserved.has(c)).slice(0,250-reserved.size))
-        out.controls=list.filter(c=>reserved.has(c) || keep.has(c)).slice(0,250).map(c=>{
+        out.controls=(out.ok ? list.filter(c=>reserved.has(c) || keep.has(c)).slice(0,250) : failureRows(list)).map(c=>{
           const row={enabled:c.enabled??true}
           for(const k of ['control','type','name','label','toggle','selected','value','offscreen','focused','writable','readOnly','disabled','multiline','truncated','valueCut'])
             if(c[k]!==undefined) row[k]=c[k]
