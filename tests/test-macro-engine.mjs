@@ -1709,8 +1709,9 @@ test('type points to paste for multiline and oversized text',()=>{
 })
 test('type and paste use focused caret or explicit target, preserve selection and accept singular key',async()=>{
   const f=fixture([{...edit,focused:true}]); f.native=true
-  success(await f.exec([{op:'type',control:1,text:'new'},{op:'paste',target:'Email'},
-    {op:'type',text:' '},{op:'paste'},{op:'key',key:'enter',target:'Email'}]))
+  const steps=[{op:'type',control:1,text:'new'},{op:'paste',target:'Email'},{op:'type',text:' '},{op:'paste'}]
+  // Enter at a named field needs the same proof as Enter without one.
+  success(await f.exec([...steps,{op:'assert',...equals(' ')},{op:'key',key:'enter',target:'Email'}]))
   assert.deepEqual(f.actions('text').map(a=>a.text),['new',' '])
   assert.deepEqual(f.actions('key').map(a=>a.keys),['ctrl+v','ctrl+v','enter'])
   assert.ok([...f.actions('key'),...f.actions('text')].every(a=>a.control && a.window===10))
@@ -2989,7 +2990,7 @@ test('v5.2 JIT commits need an asserted value and never heal or fall back to pix
   assert.equal(instantiateCompiledMacro(learn('pixels',[visually]))[0].visualFallback,true)
 })
 test('v5.2 JIT never learns or loads labels that look like secrets',async()=>{
-  const labels=['424','123456','12/29','12 / 2029','sk-'+'X'.repeat(15),'ghp_'+'X'.repeat(18),'AKIA'+'X'.repeat(16),'eyJ'+'X'.repeat(17),'a1b2c3d4e5f6a7b8c9d0e1','Password: hunter2',
+  const labels=['424','123456','12/29','12 / 2029','sk-live-a8Zk29Qm10','ghp_16C7e42F292c6912E7','AKIAIOSFODNN7EXAMPLE','eyJhbGciOiJIUzI1NiJ9','a1b2c3d4e5f6a7b8c9d0e1','Password: hunter2',
     'API key = abc','maya@example.test','+1 212 555 0123']
   for(const target of labels) assert.equal(learn('secret',[{op:'click',target}]),null,target)
   for(const field of labels) assert.equal(learn('secret',[{op:'fillForm',fields:{[field]:'x'}}]),null,field)
@@ -3020,7 +3021,7 @@ test('v5.2 JIT store treats corrupt, missing and tampered files as a cold start'
     assert.equal(b.jitHit(b.lookupCompiledMacro(good)).tier,'memory')
 
     const row=(d,op)=>d.entries[0][1].template.find(x=>x.step.op===op)
-    for(const edit of [d=>d.entries[0][1].template.splice(3,1),d=>row(d,'click').step.target='sk-'+'X'.repeat(15),d=>row(d,'fill').slots[0].key='424',
+    for(const edit of [d=>d.entries[0][1].template.splice(3,1),d=>row(d,'click').step.target='sk-live-a8Zk29Qm10',d=>row(d,'fill').slots[0].key='424',
       d=>row(d,'fill').step.value='RIG50',d=>row(d,'assert').step.value='$1.00',d=>d.entries[0][1].value='x',d=>row(d,'waitFor').step.exact=false,
       d=>row(d,'fill').step.visualFallback=true,d=>d.entries[0][1].template.at(-1).step.visualFallback=true,d=>d.entries[0][1].template.at(-1).locked=false,
       d=>row(d,'waitFor').locked=true,d=>d.entries[0][1].template[2]=null,d=>d.entries[0][1].template={},d=>d.entries[0]=null,d=>d.entries[0].reverse(),

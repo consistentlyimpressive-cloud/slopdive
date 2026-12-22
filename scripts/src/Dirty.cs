@@ -105,8 +105,9 @@ namespace Slop
                 long lastTick;
                 bool seen;
                 Snapshot(hwnd,out seq,out lastTick,out seen);
-                attention=seen ? entries[hwnd].Attention : 0;
-                return seen && entries[hwnd].Inner;
+                Entry e;
+                attention=entries.TryGetValue(hwnd,out e) ? e.Attention : 0;
+                return seen && e!=null && e.Inner;
             }
         }
 

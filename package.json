@@ -1,6 +1,6 @@
 {
   "name": "slopdive",
-  "version": "5.2.0",
+  "version": "5.3.0",
   "description": "Windows desktop control for AI assistants over MCP",
   "license": "MIT",
   "type": "module",

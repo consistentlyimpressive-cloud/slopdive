@@ -85,7 +85,7 @@ export function onJsonLines(stream,onLine,onEnd) {
 
 const operations = {
   reflex:'window frame x y color tol minArea region times ms unique untilText stableFrames', activate:'window control action background ms allowOffscreen', pageText:'window limit find', moveRel:'window dx dy',
-  findVisual:'window frame text color icon region tol minArea unique',
+  findVisual:'window frame text labels color icon region tol minArea unique limit',
   windows: 'title exact pid', launch: 'app', open:'app', focus: 'window frame x y', place: 'window mode x y w h',
   see:'window ms max',
   state:'window title', until:'window title ms any', observe:'window mode interval x y w h version after ms settle',
@@ -124,6 +124,7 @@ export const actionSchema = {
     includeText:{type:'boolean',description:'For ui/settle, also include offscreen readable Text nodes in document order for zero-screenshot page reading.'},
     fresh:{type:'boolean',description:'For ui/settle, bypass cached rows and walk the live UI tree.'},
     icon:{type:'string',description:'findVisual. A name saved by remember with frame, x and y in this session.'},
+    labels:{type:'array',maxItems:20,items:{type:'string'},description:'findVisual. Locate several labels in one OCR pass and return the lines of the region. Use [] for the lines alone.'},
     quietMs:{type:'integer',minimum:0,maximum:60000,description:'For settle, how long the UI must remain unchanged in milliseconds. Defaults to 40.'},
     path: {type:'string',minLength:1,maxLength:1000,description:'Existing absolute local file path for native filePick.'},
     locate:{type:'string',minLength:1,maxLength:320,description:'Optional on look. Suggest an unverified point on this JPEG from an exact accessible label or local Fara. Verify it visually before any input.'},
@@ -251,8 +252,11 @@ export function validate(actions, starting=false) {
         throw Error('Expected region [x,y,w,h].')
     }
     if (op==='findVisual') {
-      if(![a.text,a.color,a.icon].some(v=>v!==undefined)) throw Error('Specify text, color or icon for findVisual.')
-      if(a.text!==undefined && (!a.text.trim() || a.text.length>320 || /[\x00-\x1f\x7f-\x9f]|[\ud800-\udfff]/u.test(a.text)))
+      if(![a.text,a.labels,a.color,a.icon].some(v=>v!==undefined)) throw Error('Specify text, color or icon for findVisual.')
+      if(a.labels && (a.labels.length>20 || a.text!==undefined || a.color!==undefined || a.icon!==undefined))
+        throw Error('Use up to 20 labels without text, color or icon.')
+      if(a.limit!==undefined && (!a.labels || a.limit>200)) throw Error('A findVisual limit needs labels and is at most 200.')
+      if([a.text??[],a.labels??[]].flat().some(t=>typeof t!=='string' || !t.trim() || t.length>320 || /[\x00-\x1f\x7f-\x9f]|[\ud800-\udfff]/u.test(t)))
         throw Error('Use findVisual text of 1 to 320 characters on one line.')
       if(a.icon!==undefined && !targetName.test(a.icon)) throw Error('Use an icon name saved by remember.')
     }
@@ -1044,8 +1048,16 @@ export class Controller {
       }
       result=await macroMod.executeMacro(this,session,spec,{...options,signal,runLocalSubgoal,
         runBatch:actions=>this.run(session,actions,undefined,{[macroBatch]:true}),
-        deferDense:true,unverified:s.macroUnverified || saved?.unverified || options.unverified})
-      if(result.ok || result.unverified) s.macroUnverified=Boolean(result.unverified)
+        deferDense:true,lastFrame:s.lastShot,unverified:s.macroUnverified || saved?.unverified || options.unverified})
+      // The locks say which window, process and field each unverified input belongs to.
+      const locks=result.unverified ? result.locks??[{web:true}] : []
+      const held=s.macroUnverified===true ? [{web:true}] : s.macroUnverified || []
+      // A macro can check a field and then fail at something else. That proof stands in a native
+      // window. After a failed check, a display reset or on a web page, no earlier lock opens,
+      // whether or not other fields are still in doubt.
+      const shut=!result.ok && (result.failedChecks || result.displayReset || result.stopped || held.some(l=>l.web && !l.cut))
+      const open=[...(shut ? held.filter(h=>!locks.some(l=>l.id===h.id)) : []),...locks]
+      s.macroUnverified=open.length>0 && open
       if(options.jit && !options.jitParams && !saved) result.jit=recordJit(spec,options.jit,result)
       if(result.resumeId && result.remainingSteps && !result.displayReset && !result.stopped && !signal.aborted) {
         const {window,pid,scope}=result.resumeOwner

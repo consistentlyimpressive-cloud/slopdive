@@ -8,9 +8,16 @@ Use it for named-control windows: forms, settings pages, dialogs, search boxes, 
 
 Use ordinary language. For example, “Mark ticket 7842 as resolved” or “Create a weekly subscription for Pia Hall”. Slop supplies evidence from the current screen. It associates repeated buttons with row IDs when the geometry is unambiguous and reports verified progress through short forms. Paging, scrolling and unnamed controls may still need a separate look or objective.
 
+The provisional default is Fara 1.5 9B with vision. Use [hybrid plans](hybrid.md) or verified objectives. Fara returns a review for unplanned tasks before input. The free-form instructions below apply to Slop9. To restore that profile for one launch, stop the idle server and start it with `-ModelName Slop9`. To restore it as the default, rename the launcher's adjacent `fara9.enabled` marker before restarting. Only Slop9 uses the previous rank-16 adapter and stable chat template.
+
 ## Start the model
 
-The standard macro tool needs no local model. For legacy task mode, run a compatible local model server on `127.0.0.1:8090`. For automatic Fara startup in supported workflows, put `llama-server.exe`, its libraries, `Fara1.5-9B-Q4_K_M.gguf` and `mmproj-Fara1.5-9B-f16.gguf` in `%USERPROFILE%\.slopdive\models` or set `SLOP_FARA_ROOT`. These optional files are separate from SlopDive.
+The model runs locally on the GPU. From the original Slop project root, start the model once with the commands below. The optional model launcher and weights live outside the skill archive. An existing compatible local server can also supply the model. It stays resident until you stop it.
+
+```powershell
+& ".\overnight\llm\task-model.ps1"        # start on 127.0.0.1:8090 (allow 7.2 GiB of free VRAM for Fara)
+& ".\overnight\llm\task-model.ps1" -Stop  # stop it and free the GPU
+```
 
 If the model is not running, `task` returns outcome `unavailable` and nothing is typed. `SLOP_TASK_MODEL` overrides the address, which must be loopback. On the default address, Slop uses llama.cpp's native `/completion` with Slop's serialized text format. It prefills the instructions and goal while it reads the window, and may start the next decision during a read it would do anyway. A guess is used only when the fresh scan produces exactly the same conversation. Any other address uses plain chat completions.
 

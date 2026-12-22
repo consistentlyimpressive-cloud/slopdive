@@ -307,9 +307,9 @@ namespace Slop
         const double TraceLife = .95, BurstLife = 1.0;
         const int MaxW = 1920, MaxH = 1088, MaxArea = 1300000;
 
-        readonly List<Trace> traces = new List<Trace>();
-        readonly List<Spark> sparks = new List<Spark>();
-        readonly List<Burst> bursts = new List<Burst>();
+        readonly List<Trace> traces = new List<Trace>(400);
+        readonly List<Spark> sparks = new List<Spark>(128);
+        readonly List<Burst> bursts = new List<Burst>(4);
         readonly LightCanvas canvas = new LightCanvas();
         readonly Random random = new Random();
         readonly float css, unit;
@@ -367,8 +367,11 @@ namespace Slop
         internal void Render(double t, float dt, bool shown)
         {
             presence = Aurora.Clamp(presence + (shown ? dt : -dt) * 4, 0, 1);
-            while (traces.Count > 1 && t - traces[0].Born > TraceLife) traces.RemoveAt(0);
-            bursts.RemoveAll(b => t - b.Born >= BurstLife);
+            int expired = 0;
+            while (expired + 1 < traces.Count && t - traces[expired].Born > TraceLife) expired++;
+            if (expired != 0) traces.RemoveRange(0, expired);
+            for (int i = bursts.Count - 1; i >= 0; i--)
+                if (t - bursts[i].Born >= BurstLife) bursts.RemoveAt(i);
             float slow = (float)Math.Exp(-dt * 1.8);
             for (int i = sparks.Count - 1; i >= 0; i--)
             {
@@ -456,7 +459,7 @@ namespace Slop
         static AuroraTrail live;
         readonly ManualResetEvent quit = new ManualResetEvent(false);
         readonly ManualResetEvent opened = new ManualResetEvent(false);
-        readonly List<PointF> clicks = new List<PointF>();
+        readonly List<PointF> clicks = new List<PointF>(8);
         long lastClick;
         Thread thread;
         internal bool Hidden { get; private set; } // from capture
@@ -503,7 +506,7 @@ namespace Slop
                 var row = new int[MaxW];
                 Dictionary<int, AuroraCursors.Art> arts = AuroraCursors.Create(unit);
                 guard = new AuroraCursors.Guard();
-                bool dressed = false, held = false;
+                bool dressed = false, held = false, presented = false;
                 var clock = Stopwatch.StartNew();
                 double before = 0, raised = -9, still = 0;
                 Volatile.Write(ref live, this);
@@ -523,10 +526,11 @@ namespace Slop
                     }
                     CursorInfo at;
                     bool shown = Pointer(out at) && (at.flags & 1) != 0;
+                    bool moved = shown && (!has || at.x != x || at.y != y);
                     if (!shown) Forget();
                     else
                     {
-                        if (Math.Abs(at.x - x) + Math.Abs(at.y - y) > 0) still = t;
+                        if (moved) still = t;
                         Move(at.x, at.y, t);
                     }
                     lock (clicks)
@@ -537,8 +541,17 @@ namespace Slop
                     bool down = (GetAsyncKeyState(1) & 0x8000) != 0;
                     if (down && !held && shown && unchecked(Environment.TickCount - (int)Interlocked.Read(ref lastClick)) > 200) Click(at.x, at.y, t);
                     held = down;
-                    Render(t, (float)Math.Min(.1, t - before), shown);
+                    float dt = (float)Math.Min(.1, t - before);
                     before = t;
+                    // Keep polling and checking the guard, but retain the last
+                    // stationary glow in the window. Render the final fade frame
+                    // (including a fully hidden pointer) before going idle.
+                    if (presented && !moved && !Lively && presence == (shown ? 1f : 0f))
+                    {
+                        wait = 33;
+                        continue;
+                    }
+                    Render(t, dt, shown);
                     for (int j = 0; j < Box.Height; j++)
                     {
                         canvas.Resolve(j, row, 0);
@@ -547,8 +560,8 @@ namespace Slop
                     Point dest = Box.Location, origin = Point.Empty;
                     Size size = Box.Size;
                     uint blend = 0x01FF0000;
-                    UpdateLayeredWindow(glass.Handle, IntPtr.Zero, ref dest, ref size, dc, ref origin, 0, ref blend, 2);
-                    // 60 fps while light is moving, 30 while the pointer only breathes.
+                    presented = UpdateLayeredWindow(glass.Handle, IntPtr.Zero, ref dest, ref size, dc, ref origin, 0, ref blend, 2);
+                    // 60 fps while moving, 30 for visibility fades and idle polling.
                     double period = Lively || t - still < .2 ? .0166 : .0333;
                     wait = Math.Max(1, (int)((period - (clock.Elapsed.TotalSeconds - t)) * 1000));
                 }

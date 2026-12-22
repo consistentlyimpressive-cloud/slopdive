@@ -18,6 +18,12 @@ function remember(id,entry) {
 }
 const commit=/\b(?:place[\s-]+(?:an?[\s-]+)?order|buy|purchase|pay|confirm[\s-]+order|send|delete|remove|purge|transfer|submit|checkout|check[\s-]+out|publish|withdraw|donate|charge|authorize|erase|destroy|uninstall|post|share)\b|\u{1f5d1}/iu
 export const isCommit=name=>commit.test(String(name??'').normalize('NFKC').replace(/\p{Cf}/gu,''))
+// OCR confuses 1, l, i and I, reads O as 0, and can lose or add a space. Compare
+// such text in one blurred spelling, so "De1ete" and "PlaceOrder" stay commits.
+const blur=name=>String(name??'').normalize('NFKC').replace(/\p{Cf}/gu,'').toLowerCase().replace(/[1i|]/g,'l').replace(/0/g,'o')
+const blurred=new RegExp(commit.source.replaceAll('i','l'),'iu')
+const joined=new RegExp('^(?:'+blurred.source.replaceAll('\\b','').replaceAll('[\\s-]+','')+')$|place(?:an?)?order|conflrmorder','iu')
+export const isCommitText=name=>isCommit(name) || blurred.test(blur(name)) || joined.test(blur(name).replace(/[\s-]+/g,''))
 // Reading a commit label is safe. Only a click can commit.
 const reads=new Set(['assert','waitFor'])
 // Every commit needs an assertion between itself and a neighbouring commit. Its

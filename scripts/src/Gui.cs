@@ -928,15 +928,14 @@ namespace Slop
 
         // Wait without walking. Return false as soon as the window reports
         // another change, so a settle never sleeps through the reaction.
-        static bool Unchanged(IntPtr h,long seq,long ms)
+        static bool Unchanged(IntPtr h,long seq,long ms,long? attention=null)
         {
             var clock=Stopwatch.StartNew();
             while(true)
             {
-                long current,lastTick;
-                bool seen;
-                Dirty.Snapshot(h,out current,out lastTick,out seen);
-                if(current!=seq) return false;
+                long current,currentAttention;
+                Dirty.Reports(h,out current,out currentAttention);
+                if(current!=seq || (attention.HasValue && currentAttention!=attention.Value)) return false;
                 long left=ms-clock.ElapsedMilliseconds;
                 if(left<=0) return true;
                 Session.Pause((int)Math.Min(8,left));
@@ -956,6 +955,9 @@ namespace Slop
             var clock=Stopwatch.StartNew();
             long stableSince=0,nextCheck=0,scanDeadline=ms,walkMs=0;
             long sinceTick=Session.LastDispatchTick,sinceSeq=Session.LastDispatchSequence;
+            // Only an explicit short settle following input needs the fast path.
+            // Longer navigation waits retain the delayed-reaction guard.
+            bool recent=sinceTick>=0 && Dirty.Now-sinceTick<120;
             if(sinceTick<0) { sinceTick=Dirty.Now; sinceSeq=Dirty.Sequence; }
             int settleWalks=0;
             Func<bool> expired=delegate {
@@ -994,6 +996,17 @@ namespace Slop
                         Dirty.Snapshot(target.Handle,out seq,out lastTick,out seen);
                     }
                 }
+                // A short transition (click/dialog) can settle in one walk on
+                // event-silent toolkits. Bracket the walk with two small samples.
+                // Typing and repeated inspections never start a pixel poll.
+                // Focus and selection can invalidate the walk without changing
+                // pixels or counting as a reaction. Bracket both samples.
+                long probeSeq,probeAttention=0;
+                bool fast=!reacted && quiet<=50;
+                var probe=fast && recent && settleWalks==0 && quiet>=30 &&
+                    clock.ElapsedMilliseconds+quiet<ms && !Dirty.Reports(target.Handle,out probeSeq,out probeAttention) &&
+                    probeSeq==seq
+                    ? Capture.Probe(target.Handle,target.Pid) : null;
                 settleWalks++;
                 long started=clock.ElapsedMilliseconds;
                 if(includeText) scanDeadline=Math.Min(ms,started+ScanMilliseconds);
@@ -1018,16 +1031,33 @@ namespace Slop
                     CheckActive(target);
                     now=clock.ElapsedMilliseconds;
                 }
-                // Without any event since the input, a slow fetch may not have
-                // reacted yet. Hold the floor and then take a fresh walk.
-                long reactionWait=reacted ? 0 : 120-(tick-sinceTick);
+                bool calm=false;
+                if(probe!=null && valid && !reacted && now<ms)
+                {
+                    // Pay only the unused part of quiet. Video can invalidate
+                    // this shortcut once, never extend it or restart a timer.
+                    long left=quiet-(now-started);
+                    if(left>0 && left<ms-now) valid=Unchanged(target.Handle,after,left,probeAttention);
+                    if(valid && clock.ElapsedMilliseconds-started>=quiet && clock.ElapsedMilliseconds<ms)
+                    {
+                        var end=Capture.Probe(target.Handle,target.Pid);
+                        CheckActive(target);
+                        Dirty.Snapshot(target.Handle,sinceTick,sinceSeq,out after,out lastTick,out seen,out reacted);
+                        valid=seq==after && Unchanged(target.Handle,after,0,probeAttention);
+                        calm=valid && !reacted && probe.Same(end);
+                    }
+                    now=clock.ElapsedMilliseconds;
+                }
+                long reactionWait=reacted || fast ? 0 : 120-(Dirty.Now-sinceTick);
                 bool same=valid && previous!=null && !(bool)previous["timedOut"] &&
                     Equals(previousState,state) && SameControls(previous,ui);
-                if(!same) stableSince=now;
-                settled=valid && now<ms && reactionWait<=0 && (seen ? quietLeft<=0 : same && now-stableSince>=quiet);
+                if(!same) stableSince=fast && valid ? started : now;
+                bool useEvents=seen && (!fast || reacted);
+                settled=valid && now<ms && reactionWait<=0 &&
+                    (useEvents ? quietLeft<=0 : calm || (same && now-stableSince>=quiet));
                 if(settled || now>=ms) break;
                 if(valid)
-                    Unchanged(target.Handle,after,Math.Min(ms-now,Math.Max(reactionWait,seen ? quietLeft : quiet-(now-stableSince))));
+                    Unchanged(target.Handle,after,Math.Min(ms-now,Math.Max(reactionWait,useEvents ? quietLeft : quiet-(now-stableSince))));
                 else Session.Pause((int)Math.Min(10,ms-now));
             } while(clock.ElapsedMilliseconds<ms);
             CheckActive(target);

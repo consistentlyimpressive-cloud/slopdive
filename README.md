@@ -1,4 +1,4 @@
-# SlopDive v5.2.0
+# SlopDive v5.3.0
 
 SlopDive gives Claude Code, Codex, Antigravity, T3 Code, Cursor, and other MCP assistants fast, reliable control of your Windows desktop. Ask your AI to fill out a form, move between apps, or check what changed, and watch it work.
 

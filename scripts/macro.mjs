@@ -5,10 +5,10 @@ import {createFaraClient,ensureLocalModel} from './model-host.mjs'
 import {profiles} from './fast-settle.mjs'
 import {chord,changesDocument,destructiveKey} from './plan.mjs'
 import {compileWorkflow} from './workflow.mjs'
-import {privateField,redactCodes} from './web-surface.mjs'
+import {privateField,protectedValue as sensitiveField,redactCodes} from './web-surface.mjs'
 import {actionSchema,Controller,validate as validateActions} from './controller.mjs'
 
-import {isCommit as commit,commitsGuarded,jitHit} from './workflow-jit.mjs'
+import {isCommit as commit,isCommitText,commitsGuarded,jitHit} from './workflow-jit.mjs'
 
 const now = () => performance.now()
 function requireThat(condition,message) { if (!condition) throw Error(message) }
@@ -71,11 +71,12 @@ const id={type:'integer',minimum:1,maximum:2147483647}
 const ms={...id,maximum:300000}
 const object=(properties,required=[])=>({type:'object',additionalProperties:false,properties,required})
 const format={...str,enum:['card16','expiry','phoneUS','dateDMY','dateMDY']}
-const check={ms,type:{...str,enum:['titleIncludes','controlExists','controlAbsent','fieldEquals','anyTextIncludes','textNear']},value:str,name:label,format}
+const check={ms,type:{...str,enum:['titleIncludes','controlExists','controlAbsent','fieldEquals','anyTextIncludes','textNear']},value:str,name:label,control:id,format}
 const selector={target:{anyOf:[label,{type:'array',items:label,minItems:1,maxItems:20}]},name:label,type:label,role:label,control:id,exact:bool,optional:bool}
 const scope={...str,enum:['page','window']}
 const appFields={app:label,titlePattern:label,ms,scope}
 const switchesOwner=s=>['open','launch','window'].includes(s?.op)
+const checksOf=s=>[s.when?.check??s.when,s.repeat?.until].filter(Boolean)
 const optionLabel={...label,maxLength:320}
 const coord={...id,minimum:-100000,maximum:100000}, size={...id,maximum:16384}
 const ticks={type:'integer',minimum:-1000,maximum:1000}
@@ -97,7 +98,9 @@ const operations={
   select:{...selector,option:optionLabel,value:optionLabel,ms},
   local:{goal:{...label,maxLength:3000},maxTurns:{...id,maximum:30},vision:bool,files:{type:'array',items:label,maxItems:16}},
   filePick:{files:{type:'array',items:label,minItems:1},path:label,trigger:label,ms},
-  waitFor:{...selector,title:label,untilText:label,absent:bool,ms},
+  waitFor:{...selector,title:label,untilText:label,absent:bool,ms,visualFallback:bool,region:pixelSearch.region},
+  drag:{...selector,value:label,frame:id,x:coord,y:coord,dx:coord,dy:coord,visualFallback:bool,
+    button:{...str,enum:['left','right','middle']},ms:{...id,maximum:20000}},
   key:{hold,...selector,keys:label,key:label,value:label},
   scrollIntoView:selector,
   scroll:{direction:{...str,enum:['up','down','left','right']},amount:{...id,maximum:1000},dx:ticks,dy:ticks,times:{...id,maximum:20}},
@@ -106,7 +109,8 @@ const operations={
   activate:{allowOffscreen:bool,action:label,ms,window:id,control:id,background:bool},
   moveRel:{window:id,dx:coord,dy:coord},
   watch:{frame:id,output:{...str,enum:['regions','ocr','none','shot']},ms,settle:{...id,minimum:0,maximum:750},crop:str,pad:coord,language:str,title:str,limit:id,max:id},
-  ocr:{window:id,display:coord,x:coord,y:coord,w:size,h:size,max:id,frame:id,control:id,crop:str,pad:coord,title:str,language:str,limit:id,uncovered:bool},
+  ocr:{window:id,display:coord,x:coord,y:coord,w:size,h:size,max:id,frame:id,control:id,crop:str,pad:coord,title:str,language:str,limit:id,uncovered:bool,
+    region:pixelSearch.region,target:selector.target},
   reflex:{window:id,frame:id,x:coord,y:coord,color:str,...pixelSearch,times:{...id,maximum:50},stableFrames:{...id,minimum:1,maximum:5},ms,untilText:str},
   findVisual:{window:id,frame:id,text:optionLabel,color:label,icon:label,...pixelSearch},
   pageText:{window:id,limit:id,find:str},
@@ -116,7 +120,7 @@ const required={fillForm:['fields'],extract:['target','into'],open:['app'],launc
 const targets=['name','target','control']
 const groups={click:[[...targets,'frame','intent','visual']],hover:[targets],fill:[targets,['value','text']],toggle:[targets,['desired','on','checked']],
   scrollIntoView:[targets],scroll:[['direction','dx','dy']],
-  key:[['keys','key','value']],select:[targets,['option','value']],filePick:[['files','path']],waitFor:[[...targets,'role','type','title','untilText']],findVisual:[['text','color','icon']]}
+  key:[['keys','key','value']],select:[targets,['option','value']],filePick:[['files','path']],waitFor:[[...targets,'role','type','title','untilText']],drag:[[...targets,'x'],['value','dx','dy']],findVisual:[['text','color','icon']]}
 const condition=object(check,['type','value'])
 const variants=Object.entries(operations).map(([op,fields])=>{
   const variant=object({op:{...str,enum:[op]},when:{anyOf:[condition,object({check:condition},['check'])]},repeat:object({max:{...id,maximum:40},until:condition},['max','until']),...fields},['op',...(required[op]??[])])
@@ -237,15 +241,20 @@ function distance(a,b) {
   return d.at(-1)
 }
 const heldKey=s=>s.op==='key' && s.hold && !s.target && !s.control && !s.name && s.keys && !destructiveKey(s.keys)
-const pixel=s=>s && (s.frame && s.op==='click' || heldKey(s) || ['watch','ocr','reflex','findVisual','activate','pageText','moveRel','shot'].includes(s.op))
+const panel=s=>s.op==='ocr' && (s.region || s.target)
+// One OCR pass over a region. It returns a clickable frame, the lines and any requested labels.
+const panelRead=(s,window)=>({op:'findVisual',window,labels:[s.target??[]].flat(),
+  ...Object.fromEntries(['frame','region','limit'].filter(k=>k in s).map(k=>[k,s[k]]))})
+const pixel=s=>s && (s.frame && s.op==='click' || s.op==='drag' && s.x!==undefined || heldKey(s) || ['watch','ocr','reflex','findVisual','activate','pageText','moveRel','shot'].includes(s.op))
 function validateFormat(value,format,path) {
   try { displays(value,format) }
   catch(e) { invalid(path,e.message,'INVALID_FORMAT') }
 }
 function validateCheck(s,path) {
   if(s.type==='textNear' && !s.name) invalid(path+'.name','Missing label')
+  if(s.control && s.type!=='fieldEquals') invalid(path+'.control','Only fieldEquals accepts control')
   if(s.type==='fieldEquals') {
-    if(!s.name) invalid(path+'.name','Missing assertion name or value')
+    if(!s.name && !s.control) invalid(path+'.name','Missing assertion name or value')
     if(s.format && !s.value.includes('$'+'{')) validateFormat(s.value,s.format,path+'.value')
   } else {
     if(s.format) invalid(path+'.format','Only fieldEquals accepts format')
@@ -272,7 +281,7 @@ function compileStep(s,i) {
   if(s.when) validateCheck(s.when.check??s.when,path+'.when')
   if(s.repeat) {
     validateCheck(s.repeat.until,path+'.repeat.until')
-    check(!switchesOwner(s) && !pixel(s) && !s.visual && !s.visualFallback && !['local','key','filePick','type','paste'].includes(s.op) && !s.enter &&
+    check(!switchesOwner(s) && !pixel(s) && !s.visual && !s.visualFallback && !['local','key','filePick','type','paste','drag'].includes(s.op) && !s.enter &&
       ![s.target,s.name,s.intent,s.option,...Object.keys(s.fields??{})].flat().some(commit),'repeat','Commit or opaque action forbidden in repeat')
   }
   if(s.op==='extract') check(/^[a-z_]\w*$/i.test(s.into),'into','Invalid variable')
@@ -285,7 +294,24 @@ function compileStep(s,i) {
     }
     return s
   }
+  if(s.op==='drag') {
+    const text=alias('target','name'), points=s.x!==undefined || s.y!==undefined || s.frame
+    if(points) check(s.x!==undefined && s.y!==undefined && !text && !s.control && s.value===undefined && !s.visualFallback,'x',
+      'Pixel drag takes x, y and dx or dy. Label drag takes target and value, dx or dy')
+    check(s.value===undefined?s.dx || s.dy:!('dx' in s || 'dy' in s),'dx','Drag to a value label or by a nonzero dx or dy')
+    check(![text,s.value].flat().some(commit),'target','A drag cannot commit')
+    if(s.visualFallback) check(typeof text==='string' && !s.control,'visualFallback','Visual fallback needs one target or name label')
+    const role=alias('role','type')
+    try { validateActions([panelRead({target:[text??[],s.value??[]].flat()},1)]) } catch(e) { invalid(path+'.target',e.message,'INVALID_STEP') }
+    return {...s,target:text,role}
+  }
   if(pixel(s) && !['click','shot','key'].includes(s.op)) {
+    if(panel(s)) {
+      const extra=Object.keys(s).find(k=>!['op','when','window','frame','region','target','limit'].includes(k))
+      check(!extra,extra,'Region OCR takes only frame, region, target and limit')
+      try { validateActions([panelRead(s,1)]) } catch(e) { invalid(path,e.message,'INVALID_STEP') }
+      return s
+    }
     const {when,repeat,...action}=s
     if(s.op==='findVisual') check(['text','color','icon'].filter(k=>k in s).length===1,'text','Expected exactly one of text, color or icon')
     if(s.op!=='watch' && !(s.op==='ocr' && (s.frame || s.display!==undefined || s.x!==undefined))) action.window??=1
@@ -340,11 +366,14 @@ function compileStep(s,i) {
     return s
   }
   const target=alias('target','name','untilText')??s.intent, role=alias('role','type')
+  if(s.op==='waitFor') check(!s.region || s.visualFallback,'region','A waitFor region needs visualFallback')
   if(s.visualFallback) {
-    const text=s.target??s.name
+    const reads=s.op==='waitFor', text=reads?target:s.target??s.name
     check(typeof text==='string' && !s.control && !s.visual,'visualFallback','Visual fallback needs one target or name label')
-    check(!commit(text) && !commit(s.intent),'visualFallback','Commit requires an exact UIA label, never a visual fallback')
-    try { validateActions([{op:'findVisual',window:1,text,unique:true}]) } catch(e) { invalid(path+'.target',e.message,'INVALID_STEP') }
+    // Reading a commit label is safe. OCR can miss text, so it never proves absence.
+    if(reads) check(!s.absent,'visualFallback','Visual fallback cannot prove absence')
+    else check(!commit(text) && !commit(s.intent),'visualFallback','Commit requires an exact UIA label, never a visual fallback')
+    try { validateActions([{op:'findVisual',window:1,text,unique:true,...(s.region && {region:s.region})}]) } catch(e) { invalid(path+'.target',e.message,'INVALID_STEP') }
   }
   const value=alias('value','text'), desired=alias('desired','on','checked')
   const keys=s.op==='paste' && value===undefined?'ctrl+v':s.op==='key'?alias('keys','key','value'):undefined
@@ -418,7 +447,7 @@ export function compileMacro(spec,options={}) {
     let filterRe
     if(spec.filter?.trim()) {
       const m=/^\/(.*)\/([a-z]*)$/s.exec(spec.filter)
-      try { filterRe=m ? new RegExp(m[1],m[2].replace(/[gy]/g,'')) : new RegExp(spec.filter.replace(/[.*+?^$(){}|[\]\\]/g,'\\$&'),'i') }
+      try { filterRe=m ? new RegExp(m[1],m[2].replace(/[gy]/g,'')) : new RegExp(tidy(spec.filter).replace(/[.*+?^$(){}|[\]\\]/g,'\\$&'),'i') }
       catch { invalid('macro.filter','Invalid regex') }
       if(filterRe.test('')) invalid('macro.filter','Filter matches empty string')
     }
@@ -430,11 +459,14 @@ export function compileMacro(spec,options={}) {
   }
 }
 
-const norm=s=>String(s??'').normalize('NFKC').trim().toLowerCase().replace(/\s+/g,' ')
+const tidy=s=>String(s??'').normalize('NFKC').trim().replace(/\s+/g,' ')
+const norm=s=>tidy(s).toLowerCase()
 const role=s=>({textbox:'edit',input:'edit',link:'hyperlink'})[norm(s)]??norm(s)
 const secret=c=>c.password || c.isPassword || c.hasPassword || /password/i.test(c.inputType)
+// An inferred label names an input that UIA left unnamed. It never replaces c.name.
+const titleOf=c=>c.name?.trim() ? c.name : c.label??c.name
 const protectedValue=c=>secret(c) || c.sensitive || c.isSensitive || c.protected || c.redacted || c.isRedacted ||
-  c.value==='[redacted]' || c.type==='Edit' && /\bpassword\b/i.test(c.name)
+  c.value==='[redacted]' || c.type==='Edit' && /\bpassword\b/i.test(titleOf(c))
 // Redact presentation only. Verification still sees the original field values,
 // and opaque identifiers must survive a round trip even when all digits.
 export function redactCard(key,value) {
@@ -444,7 +476,7 @@ export function redactCard(key,value) {
   if(typeof value!=='string' || ['session','job','ticket','resumeToken','resumeId'].includes(key))return value
   return redactCodes(value.replace(/(?<!\d)\d(?:[ \t\u00a0\u202f-]?\d){12,18}(?!\d)/g,'[redacted]'))
 }
-export const displayValue=c=>protectedValue(c)?'[redacted]':redactCard.call(c,'value',c.value)
+export const displayValue=c=>protectedValue(c)?'[redacted]':redactCard.call({name:titleOf(c)},'value',c.value)
 const interactiveTypes=new Set(['Edit','RadioButton','CheckBox','Button','Hyperlink','Link','TabItem','MenuItem','ListItem','ComboBox','SplitButton'])
 const passiveTypes=new Set(['Text','Image','Group'])
 const compactTypes=new Set(['Button','Edit','ComboBox','CheckBox','RadioButton','Hyperlink','TabItem','MenuItem',
@@ -480,9 +512,10 @@ function score(c,s,eligible,win) {
   if(s.op==='toggle' && typeof state(c)!=='boolean') return 0
   if(s.op==='select' && !['combobox','button','splitbutton','menuitem','listitem','menu'].includes(role(c.type))) return 0
   if(!s.target) return 1
-  const a=norm(c.name), b=norm(s.target)
+  const a=norm(titleOf(c)), b=norm(s.target), inferred=!norm(c.name)
+  if(inferred && commit(s.target)) return 0
   if(a===b && !c.truncated) return 1
-  if(s.exact || !a) return 0
+  if(s.exact || !a || inferred) return 0
   const words=t=>new Set(t.match(/[\p{L}\p{N}]+/gu))
   const x=words(a), y=words(b)
   const digits=t=>t.match(/[-+]?\p{N}+(?:[.,]\p{N}+)*/gu)
@@ -527,12 +560,32 @@ function synonym(actual,wanted) {
 const chosen=(c,option)=>typeof c?.value==='string' && !c.valueCut && !c.truncated && norm(c.value)===norm(option)
 function identify(ui,c,eligible=live) {
   requireThat(c,'Control binding expired. Inspect the window again.')
-  const rows=ui.controls.filter(d=>eligible(d) && !secret(d) && d.type===c.type && d.name===c.name)
-  const hits=rows.length===1 ? rows : rows.filter(d=>d.x===c.x && d.y===c.y)
+  const rows=ui.controls.filter(d=>eligible(d) && !secret(d) && d.type===c.type && d.name===c.name &&
+    (!c.label || !d.label || d.label===c.label))
+  let hits=rows.length===1 ? rows : rows.filter(d=>d.x===c.x && d.y===c.y)
+  if(!hits.length && c.label) hits=rows.filter(d=>d.label===c.label)
   return hits.length===1 ? hits[0] : undefined
 }
-function rebind(ui,c) {
-  const hit=identify(ui,c)
+// Both centers and, if both rows have a rectangle, every edge agree within 8 px.
+function sameBox(a,b) {
+  const near=(...pairs)=>pairs.every(([m,n])=>Number.isFinite(m) && Number.isFinite(n) && Math.abs(m-n)<=8)
+  const p=a.rect??a.bounds, q=b.rect??b.bounds
+  return near([a.x,b.x],[a.y,b.y]) && (!p || !q || near([p.x,q.x],[p.y,q.y],[p.x+p.w,q.x+q.w],[p.y+p.h,q.y+q.h]))
+}
+// Only after input in a native window. An unnamed field can lose its label or move by a
+// few pixels when it takes the focus or a value. The one unnamed field of its role that is
+// still in that place is the same field. Being the only row left is no proof if the view
+// was cut, or if the field had a label and this row does not.
+function relocate(ui,c,eligible=live) {
+  const hit=identify(ui,c,eligible)
+  if(!ui.native || norm(c.name) || !['edit','combobox'].includes(role(c.type))) return hit
+  if(hit && (sameBox(hit,c) || (c.label ? hit.label===c.label : !cut(ui)))) return hit
+  const hits=ui.controls.filter(d=>eligible(d) && !secret(d) && role(d.type)===role(c.type) && !norm(d.name) &&
+    (!c.label || !d.label || d.label===c.label) && sameBox(d,c))
+  return hits.length===1 ? hits[0] : undefined
+}
+function rebind(ui,c,find=identify) {
+  const hit=find(ui,c)
   requireThat(hit && enabled(hit),'Cannot re-identify '+c.type+' '+c.name)
   return hit
 }
@@ -560,6 +613,7 @@ const dispatchRisk=r=>r.attempted || r.uncertain || r.sent || r.openAttempted ||
 const noDispatch=r=>r.completed===0 && !r.stopped && !r.displayReset && (!r.skipped || r.needsForeground===true) && !dispatchRisk(r)
 const unsupported=/^(?:unsupported|not supported|unknown (?:action|op)(?: at index \d+)?)\.?$/i
 const windowUnavailable=/^Window unavailable\b/i
+const enterKey=/(?:^|\+)(?:enter|return|space)$/i
 const focusTransition=/^(?:Window identity or focus changed|(?:Window )?focus (?:or popup changed|changed|failed)|Windows did not switch focus|Popup (?:focus )?changed|Unstable UI|Owned popup opened)\b/i
 const appName=name=>norm(name).replace(/\.exe$/,'')
 const appAliases=new Map([['calculator','calc'],['calculatorapp','calc'],['edge','msedge'],
@@ -568,6 +622,43 @@ const launchNames=new Map([['calc','calc.exe'],['msedge','msedge.exe'],['chrome'
   ['explorer','explorer.exe'],['notepad','notepad.exe']])
 const canonical=name=>appAliases.get(appName(name))??appName(name)
 const processName=w=>canonical(appName(w.app)==='applicationframehost'?w.contentApp:w.app??w.contentApp)
+// Web content keeps the strict input rules. So does an app that was never identified.
+const browserApp=/^(?:chrome|msedge|msedgewebview2|firefox|brave|opera|vivaldi|chromium|arc|iexplore|librewolf|waterfox|zen|thorium|tor|palemoon|seamonkey|duckduckgo|comet|dia|atlas|electron)$/
+const webClass=/^(?:chrome_|cef|mozilla|ieframe|internet explorer|webview)/i
+const nativeApp=w=>!!processName(w) && !browserApp.test(processName(w)) && !webClass.test(w.className??'')
+// Only a scan that saw the whole window can show that something is not there.
+const cut=view=>!!(view.changed || view.timedOut || view.visibleCut || view.partial && view.visibleCut===undefined)
+const webDocument=(win,view)=>view.controls.some(c=>c.type==='Document' && !writableDocument(c,win))
+const nativeView=(win,view)=>!!view && nativeApp(win) && !cut(view) && !webDocument(win,view)
+// A spin box shows 40 as 40.0. That is the same number, but only a whole view of a native
+// window may say so, and never for a code, a card or a value with a leading zero. Any
+// number of 13 or more digits is an identifier, also one too long to be redacted as a card.
+function sameNumber(win,view,c,expected,actual) {
+  const plain=/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/, few=t=>t.replace(/\D/g,'').length<13, short=t=>t.replace(/(\.\d*?)0+$/,'$1').replace(/\.$/,'').replace(/^-0$/,'0')
+  return nativeView(win,view) && [expected,actual].every(t=>plain.test(t) && few(t) && redactCard('value',t)===t) && short(expected)===short(actual) &&
+    !protectedValue(c) && !sensitiveField(c) && !/\b(?:code|card|expiry|zip|postal|phone|account|serial)\b/i.test(titleOf(c))
+}
+const namesCommit=view=>view.controls.some(c=>commit(c.name))
+const inputOps=new Set(['click','key','text','pasteText','setValue','selectItem','drag','scroll','activate','reflex','moveRel'])
+// The text went in unchanged: it is the whole value, or the old value with
+// exactly that text inserted. A reformatted value such as 40.0 proves nothing.
+function typedInto(before,after,text) {
+  if(after===text) return true
+  if(typeof before!=='string' || after.length!==before.length+text.length) return false
+  for(let i=after.indexOf(text);i>=0;i=after.indexOf(text,i+1))
+    if(after.slice(0,i)+after.slice(i+text.length)===before) return true
+  return false
+}
+// OCR reads 1, l and I alike, and 0 and O. It also moves spaces. A lowercase i
+// is not part of that mix-up, so "Fail" never stands in for "Fall".
+const alike=(a,b)=>a.toLowerCase()===b.toLowerCase() || /^[1lI]{2}$/.test(a+b) || /^[0Oo]{2}$/.test(a+b)
+const glyphs=t=>[...String(t??'').normalize('NFKC')].filter(c=>/[\p{L}\p{N}]/u.test(c))
+function readsAs(line,label,whole=false) {
+  const a=glyphs(line), b=glyphs(label)
+  if(!b.length || a.length<b.length || whole && a.length!==b.length) return false
+  for(let i=0;i<=a.length-b.length;i++) if(b.every((c,j)=>alike(a[i+j],c))) return true
+  return false
+}
 
 // One active session per controller. A binding only breaks ties in a fresh window list.
 const sessionOwners=new WeakMap()
@@ -587,12 +678,22 @@ export async function executeMacro(controller, session, spec, options = {}) {
   }
   const replay=jitHit(spec?.steps)
   if(replay) out.jitHit={...replay}
-  let unverified=options.unverified===true,compiled,dismissals=0,dispatched=false
+  let compiled,dismissals=0,dispatched=false
+  // One lock per input that was not read back: {id,window,pid,control,field,state,web}.
+  // A web lock is strict everywhere. So is one from a caller that gives no scope.
+  let locks=(Array.isArray(options.unverified) ? options.unverified : options.unverified===true ? [{web:true}] : [])
+    .map(l=>({id:crypto.randomUUID(),...l}))
+  // proved holds the IDs of the locks whose own field a passing check has just read.
+  let typed,proved=new Set(),lastInput,lastFrame=options.lastFrame
+  // Fields that this step wrote to: {c,shared,ok}. ok means that the value was read back.
+  let wrote=[]
   const needsText=v=>['textNear','anyTextIncludes'].includes(v?.type)
   const includeText=spec?.includeText===true || (Array.isArray(spec?.verify) && spec.verify.some(needsText)) ||
     (Array.isArray(spec?.steps) && spec.steps.some(s=>needsText(s) || needsText(s?.when?.check??s?.when) || needsText(s?.repeat?.until)))
   function report(s,c) {
-    if(s.target && norm(s.target)!==norm(c.name)) (out.bound??=[]).push({step:index,requested:s.target,actual:c.name})
+    // A source marks a binding that is not a UIA name. JIT never learns one.
+    if(s.target && !s.reported && norm(s.target)!==norm(c.name))
+      (out.bound??=[]).push({step:index,requested:s.target,actual:titleOf(c),...(titleOf(c)!==c.name && {source:'label'})})
     return c
   }
   let reader=options.reader
@@ -604,6 +705,25 @@ export async function executeMacro(controller, session, spec, options = {}) {
   const supportsFresh=controller.supportsV43!==false && !!actionSchema.properties.fresh
   let bypassMirror=spec?.fresh===true && supportsFresh
   let owner,ui,client,host,signal,deadline,index,bindingIndex,dirty=false,resetPending=false,writeBarrier=0
+  // The windows of this process right before the first input of a step. Only listed if a
+  // later step could continue in a popup that this input opens.
+  let baseline,listed=false,follows=false,justListed
+  // The helper stops at 60 windows. A full list cannot show that a window is new.
+  const windowIds=list=>Array.isArray(list) && list.length<60 ? new Set(list.map(w=>w.window)) : undefined
+  const followable=s=>!!s && !switchesOwner(s) && s.op!=='filePick'
+  const unlist=()=>{ baseline=undefined; listed=false }
+  async function listWindows() {
+    if(listed || !follows || !owner.pid || !nativeApp(owner)) return
+    listed=true
+    // Opening a window has just listed them all.
+    baseline=justListed && now()-justListed.at<1000 ? justListed.ids : undefined
+    justListed=undefined
+    if(baseline) return
+    let r
+    try { r=await send([{op:'windows',pid:owner.pid}],true) } catch { guard(); return }
+    if(r.displayReset) throw resetError(r)
+    if(!r.error && !r.skipped) baseline=windowIds(r.results?.[0])
+  }
   function invalidate() {
     ui=undefined
     bindings.clear()
@@ -618,10 +738,21 @@ export async function executeMacro(controller, session, spec, options = {}) {
   async function send(actions,observation=false) {
     guard()
     const mutating=actions.some(a=>!['windows','state','ui','value','settle','wait','pageText','ocr','watch','findVisual'].includes(a.op))
+    const input=!!owner && actions.some(a=>inputOps.has(a.op))
+    if(input) {
+      await listWindows()
+      justListed=undefined
+    }
     const previous=dispatched
     if(mutating) dispatched=true
     const r=await (options.runBatch?options.runBatch(actions):controller.run(session,actions))
     if(mutating && noDispatch(r)) dispatched=previous
+    else if(input) {
+      owner.acted=true
+      owner.opening={baseline}
+    }
+    const image=r.shot?.frame ? r.shot : [r.findVisual,...Array.isArray(r.results)?r.results:[]].findLast(x=>x?.frame && x.width)
+    if(image) lastFrame={frame:image.frame,width:image.width,height:image.height,window:image.window??actions[0].window}
     const recovering=resetPending
     if(r.stopped) out.stopped=r.stopped
     if(dispatchRisk(r)) writeBarrier++
@@ -717,7 +848,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     if(recovering) { resetPending=false; out.displayRecovered=true }
     return result
   }
-  async function acceptView(win,foreground,st,view,retry=true) {
+  async function acceptView(win,foreground,st,view,retry=true,settling=false) {
     const {window,pid}=win
     if(st.window===window && (!pid || st.pid===pid) && st.popup) {
       out.popup=st.popup
@@ -755,6 +886,21 @@ export async function executeMacro(controller, session, spec, options = {}) {
       delete win.pattern
     }
     const result={...view,pid:st.pid,title:win.title}
+    result.native=nativeApp(win) && !webDocument(win,result)
+    // A cut view can miss a rival, so it names nothing. A rival that it does show still counts.
+    const found=result.native && claimLabels(result.controls)
+    if(nativeView(win,result)) {
+      const named=inferLabels(result.controls,found)
+      const kept=keepLabels(win.named??[],result.controls,found)
+      win.named=[...named,...kept.filter(old=>!named.some(n=>n.d.type===old.d.type && sameBox(n.d,old.d)))]
+      // A cut view could not show that this window was native. This one does.
+      for(const l of locks) if(l.cut && l.window===window && l.pid===win.pid) { l.web=false; delete l.cut }
+    } else if(result.native) {
+      win.named=keepLabels(win.named??[],result.controls,found)
+      // A big window can outlast a settle. Unlike a full scan, such a view then lacks
+      // rows and labels, so it never proves that something is missing.
+      if(settling && cut(result) && (result.timedOut || !result.visibleCut)) result.brief=true
+    }
     if(win===owner) { ui=result; dirty=bypassMirror=false }
     return result
   }
@@ -797,7 +943,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     if(r) {
       if(r.displayReset) return scan(win,false,true)
       const result=r.results?.[0]
-      if(result?.state && result.ui) return acceptView(win,r.foreground,result.state,result.ui)
+      if(result?.state && result.ui) return acceptView(win,r.foreground,result.state,result.ui,true,true)
       return scan(win)
     }
     const end=Math.min(until,now()+timeoutMs)
@@ -828,6 +974,108 @@ export async function executeMacro(controller, session, spec, options = {}) {
       if(typeof value==='string') { c.value=value; c.valueCut=false; return value }
     } catch { guard() }
     throw Error('UIA value unavailable')
+  }
+  const namesakes=c=>(ui?.controls??[]).filter(d=>fresh(d) && d.type===c.type && norm(d.name)===norm(c.name)).length
+  function note(item) {
+    item.shared=namesakes(item.c)>1
+    wrote.push(item)
+    return item
+  }
+  function hold(state,c,shared=!!c && namesakes(c)>1) {
+    const field=c && {type:c.type,name:c.name,label:c.label,x:c.x,y:c.y,bounds:c.rect??c.bounds}
+    const web=!owner?.pid || !nativeView(owner,ui)
+    const lock={id:crypto.randomUUID(),window:owner?.window,pid:owner?.pid,control:c?.control,field,state,web,...(shared && {shared}),
+      ...(web && owner?.pid && ui && nativeApp(owner) && !webDocument(owner,ui) && {cut:true})}
+    locks.push(lock)
+    return lock
+  }
+  // A label that Slop inferred, or a value that a fill read back, vouches for that one
+  // field: the same label or, without one, the same place. It never opens a web lock.
+  const vouches=(c,l)=>!l.web && near(l) && l.window===owner.window && l.field?.type===c.type && norm(l.field.name)===norm(c.name) &&
+    (l.field.label && c.label ? norm(l.field.label)===norm(c.label) : sameBox(l.field,c))
+  const release=c=>{ locks=locks.filter(l=>!vouches(c,l)) }
+  // Is this row the very field that the lock is about? The helper never gives an old ID to
+  // another control. Without that ID, a name counts if a whole view shows it once and it was
+  // not shared when the input went in. Then a label or, in a native window, the same place.
+  function sameField(c,l) {
+    if(l.field.type!==c.type || norm(l.field.name)!==norm(c.name)) return false
+    if(l.control!=null && ui.controls.some(d=>d.control===l.control)) return c.control===l.control
+    if(norm(c.name) && !l.shared && !cut(ui) && namesakes(c)===1) return true
+    if(!norm(c.name) && l.field.label && c.label) return norm(l.field.label)===norm(c.label)
+    return !l.web && sameBox(l.field,c)
+  }
+  const covers=(c,l)=>l.window===owner.window && near(l) && !!l.field && sameField(c,l)
+  // A passing fieldEquals opens the locks of the field that it read, web locks too, and no
+  // other. Only a lock that names no field is open to any explicit check in its window.
+  // An inferred label is too weak for both.
+  function prove(c,inferred) {
+    const rows=[c,...ui.controls.filter(d=>fresh(d) && norm(d.name)===norm(c.name) && twins(d,c))]
+    for(const l of locks) if(l.field ? !(inferred && l.web) && rows.some(r=>covers(r,l)) :
+      !inferred && (l.window==null || l.window===owner.window && near(l))) proved.add(l.id)
+  }
+  // Rows that were repeated or cut short can offer a target, never rule one out.
+  const weak=()=>!!(ui?.mirrorHit || ui?.brief)
+  // The first settled view after typing can prove it. A private, cut or
+  // reformatted value proves nothing, and web fields never clear this way.
+  async function readBack() {
+    if(!typed || !ui || dirty) return
+    const {lock,c,before,text}=typed
+    typed=undefined
+    if(lock.web || lock.window!==owner.window) return
+    if(ui.brief) try { await scan() } catch(e) { popupError(e); return }
+    if(!nativeView(owner,ui)) return
+    const hit=relocate(ui,c)
+    if(!hit) return
+    if(protectedValue(hit) || privateField(titleOf(hit)) || privateValues.has(text)) { lock.state='private'; return }
+    if(hit.valueCut || hit.truncated) return
+    let value=hit.value
+    if(typeof value!=='string') {
+      const r=await native({op:'value',window:owner.window,control:hit.control})
+      const row=r?.results?.[0]
+      if(row?.valueCut || row?.truncated) return
+      value=row?.value
+      if(typeof value!=='string') { lock.state='unreadable'; return }
+    }
+    if(hit.focused!==true || displayValue({...hit,value})!==value) return
+    if(!typedInto(before,value,text) && !sameNumber(owner,ui,{...hit,value,label:hit.label??c.label},text,value)) return
+    if(c.label && !hit.contested) hit.label??=c.label
+    locks=locks.filter(l=>l!==lock)
+  }
+  const near=l=>l.pid==null || owner.pid==null || l.pid===owner.pid
+  const commitBlocked=()=>locks.some(l=>l.web || near(l)) || locks.length>0 && !nativeView(owner,ui)
+  // Web pages keep the strict rule: no Enter or pixel input while a lock is open.
+  // A native lock covers its own window. Its process stays closed for commits, so
+  // Enter needs a view without one. True means that a pixel also needs a clear line.
+  async function gate(pixels=false) {
+    if(!locks.length) return false
+    const refuse='Unverified prior fill'
+    requireThat(!locks.some(l=>l.web),refuse)
+    if(!ui || dirty || weak()) await scan()
+    await readBack()
+    if(!locks.length) return false
+    requireThat(nativeView(owner,ui),refuse)
+    const open=locks.filter(near), here=open.filter(l=>l.window===owner.window)
+    if(!open.length) return false
+    requireThat(here.every(l=>l.state==='unreadable'),refuse+'. Check it with assert fieldEquals.')
+    if(here.length || !pixels) requireThat(!ui.controls.some(c=>c.type==='Document') && !namesCommit(ui),refuse+' in a window with a commit')
+    return true
+  }
+  // Nobody has seen this popup when the macro was written. Its default button can
+  // be anything, so Enter needs an earlier action in it and no commit in sight.
+  function popupEnter() {
+    if(!owner.parent) return
+    requireThat(owner.acted,'A popup opened. Act on it by name before Enter.')
+    requireThat(!cut(ui) && !namesCommit(ui) && !commit(ui.title),'Commit requires an exact UIA label. Click it by name in this popup.')
+  }
+  // Every Enter passes here right before it is sent. The checks can look at the window once
+  // more, which clears dirty and expires the IDs. So set dirty after this, and send the key
+  // to the control that this returns.
+  async function clearEnter(c) {
+    const seen=ui
+    await gate()
+    if(owner.parent && (!ui || dirty || weak())) await scan()
+    popupEnter()
+    return c && ui!==seen ? rebind(ui,c,relocate) : c
   }
   async function localClient() {
     if(spec.allowLocalFara===false) return
@@ -878,7 +1126,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     if(blockedEditor(pool,s)) s={...s,exact:true}
     const rows=pool.map(c=>({c,score:score(c,s,eligible,owner)})).filter(r=>r.score>=0.6).sort((a,b)=>b.score-a.score)
     const ties=rows.filter(r=>rows[0].score-r.score<0.1 && (rows[0].score!==1 || r.score===1))
-    if(s.target && !s.role && ['click','toggle','hover','scrollIntoView'].includes(s.op) && ties.length>1 && ties[0].score===1) {
+    if(s.target && !s.role && ['click','toggle','hover','scrollIntoView','drag'].includes(s.op) && ties.length>1 && ties[0].score===1) {
       const controls=ties.filter(r=>!passiveTypes.has(r.c.type))
       if(controls.length===1 && interactiveTypes.has(controls[0].c.type)) return controls
     }
@@ -919,7 +1167,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     if(s.visual && !s.target && !s.control) return
     if(s.visual && s.control && !bindings.has(s.control)) return
     if(Array.isArray(s.target)) {
-      if(ui.mirrorHit && candidates(poolFor(s),{...s,target:s.target[0],exact:true},fresh).length!==1) await scan()
+      if(weak() && candidates(poolFor(s),{...s,target:s.target[0],exact:true},fresh).length!==1) await scan()
       for(const target of s.target) {
         const exact={...s,target,exact:true}
         if(candidates(poolFor(s),exact,fresh).length===1) return choose(exact,allowScroll)
@@ -930,8 +1178,8 @@ export async function executeMacro(controller, session, spec, options = {}) {
     if(s.op==='extract') s={...s,exact:true}
     if(s.op==='click' && commit(s.target)) s={...s,exact:true}
     const pool=poolFor(s)
-    // Repeated rows never prove that a target is missing or ambiguous.
-    if(ui.mirrorHit && candidates(pool,s).length!==1) {
+    // Repeated or cut rows never prove that a target is missing or ambiguous.
+    if(weak() && candidates(pool,s).length!==1) {
       await scan()
       return choose(s,allowScroll)
     }
@@ -993,7 +1241,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
   // True only if no UIA row in any state carries the label. A disabled,
   // offscreen, protected or ambiguous control must not be clicked by its pixels.
   function unlisted(s) {
-    return !ui.controls.some(({type,name})=>score({type,name,control:1},{op:s.op,target:s.target},()=>true,owner)>=0.6)
+    return !ui.controls.some(({type,name,label})=>score({type,name,label,control:1},{op:s.op,target:s.target},()=>true,owner)>=0.6)
   }
   function clickPoint(s,point) {
     dirty=true
@@ -1004,36 +1252,36 @@ export async function executeMacro(controller, session, spec, options = {}) {
   // A button can wrap its label, as in "Place" above "Order".
   const stacked=({bounds:a},{bounds:b})=>a && b && Math.abs(2*a.x+a.w-2*b.x-b.w)<a.w+b.w &&
     Math.max(a.y,b.y)-Math.min(a.y+a.h,b.y+b.h)<0.8*Math.min(a.h,b.h)
-  const wrapped=(line,other)=>commit(other.text)?stacked(line,other):
-    commit(line.text+' '+other.text) || commit(other.text+' '+line.text)
+  const wrapped=(line,other)=>isCommitText(other.text)?stacked(line,other):
+    isCommitText(line.text+' '+other.text) || isCommitText(other.text+' '+line.text)
   // A match covers only the words that carry the target, so "Order" can lie on
   // "Place Order". Read its whole line from the same image before any click.
+  // Without a target, every line at that height must be free of commits.
   async function confirmLine(target,{frame,y,h=0,width,height,text}) {
-    const refuse='Commit requires an exact UIA label. The visual match for '+target+' is on a line with a commit'
-    requireThat(!commit(text),refuse)
+    const refuse='Commit requires an exact UIA label. '+(target===undefined ? 'That point' : 'The visual match for '+target)+' is on a line with a commit'
+    requireThat(!isCommitText(text),refuse)
     const margin=Math.max(16,2*h), top=Math.max(0,y-margin)
     const strip=width>0 && height>top?{x:0,y:top,w:width,h:Math.min(height,y+margin)-top}:{}
     const {lines,partial}=(await run({op:'ocr',frame,...strip})).results?.[0]??{}
-    const plain=t=>norm(t).replaceAll(' ','')
     // The reader always returns every line. Anything else cannot clear a click.
     const readable=Array.isArray(lines) && partial!==true && lines.every(line=>typeof line?.text==='string')
-    const labels=readable?lines.filter(line=>plain(line.text).includes(plain(target))):[]
-    requireThat(labels.length,'Unconfirmed visual match for '+target)
-    requireThat(!labels.some(line=>commit(line.text) || lines.some(other=>other!==line && wrapped(line,other))),refuse)
+    const labels=readable?lines.filter(line=>target===undefined ? line.text.trim() : readsAs(line.text,target)):[]
+    requireThat(labels.length,target===undefined ? 'Unverified prior fill. The line at that point is unreadable' : 'Unconfirmed visual match for '+target)
+    requireThat(!labels.some(line=>isCommitText(line.text) || lines.some(other=>other!==line && wrapped(line,other))),refuse)
   }
+  const confirmPoint=(frame,y)=>confirmLine(undefined,{frame,y,...(lastFrame?.frame===frame && {width:lastFrame.width,height:lastFrame.height})})
   // Opt-in. One unique on-screen match allows one click, bound to the image
   // that was searched. A miss or an ambiguous match sends no input.
   async function visualFallback(s) {
     const {window}=owner
     requireThat(!commit(s.target),'Commit requires an exact UIA label')
-    requireThat(!unverified,'Unverified prior fill')
+    await gate(true)
     const r=await run({op:'findVisual',window,text:s.target,unique:true})
     const hit=r.results?.[0]??r.findVisual, seen=Array.isArray(hit?.candidates)?hit.candidates:[]
     // The search also matches part of a longer word, such as "Save" in "Saved".
-    const words=t=>norm(t).match(/[\p{L}\p{N}]+/gu)?.join('')??''
     const actual=typeof hit?.text==='string'?hit.text:s.target
     if(hit?.found!==true || hit.ambiguous || !hit.frame || hit.x==null || hit.y==null || (hit.window??window)!==window ||
-      !commit(actual) && words(actual)!==words(s.target)) {
+      !isCommitText(actual) && !readsAs(actual,s.target,true)) {
       if(s.optional) return false
       if(seen.length) out.candidates=seen.slice(0,10)
       throw Error(hit?.ambiguous?'Ambiguous visual match for '+s.target:'Missing UIA target '+s.target+' and no unique visual match')
@@ -1043,6 +1291,57 @@ export async function executeMacro(controller, session, spec, options = {}) {
     ;(out.bound??=[]).push({step:index,requested:s.target,actual,source})
     await clickPoint(s,{frame:hit.frame,x:hit.x,y:hit.y})
     closeRequested=(!s.button || s.button==='left') && closeLabel.test(norm(s.target))
+  }
+
+  // By label, both ends come from UIA rows or both from one OCR image. By x and y
+  // they come from the latest frame. Nothing is sent until both ends are known.
+  async function drag(s) {
+    const {window}=owner, by=p=>({toX:p.x+(s.dx??0),toY:p.y+(s.dy??0)})
+    const move=(from,to,frame)=>{
+      requireThat([from.x,from.y,to.toX,to.toY].every(Number.isSafeInteger) && (!frame || Math.min(to.toX,to.toY)>=0),'Drag leaves the frame')
+      requireThat(from.x!==to.toX || from.y!==to.toY,'Drag needs two different points')
+      dirty=true
+      return run({op:'drag',window,...(frame && {frame}),x:from.x,y:from.y,...to,
+        ...(s.button && s.button!=='left' && {button:s.button}),...(s.ms && {ms:s.ms})})
+    }
+    if(s.x!==undefined) {
+      const frame=s.frame??(lastFrame?.window===window ? lastFrame.frame : undefined), to=by(s)
+      requireThat(frame,'A drag by x and y needs a frame. Take a shot or use findVisual first')
+      if(await gate(true) || owner.parent) for(const y of new Set([s.y,to.toY])) await confirmPoint(frame,y)
+      return move(s,to,frame)
+    }
+    const labels=[s.target,s.value].filter(t=>t!==undefined)
+    const ends=[]
+    for(const target of s.control ? [undefined,...s.value===undefined?[]:[s.value]] : labels) {
+      const c=await choose({op:'drag',target,exact:s.exact,optional:s.optional,visualFallback:s.visualFallback,
+        ...(ends.length===0 && {control:s.control,role:s.role,target:s.target})})
+      if(!c) break
+      ends.push(c)
+    }
+    if(ends.length===(s.value===undefined?1:2)) {
+      requireThat(!ends.some(c=>commit(c.name) || c.truncated),'A drag cannot commit')
+      await gate(true)
+      // Revealing the second end can scroll the first.
+      const [from,to]=ends.map(c=>rebind(ui,c))
+      return move(from,to ? {toX:to.x,toY:to.y} : by(from))
+    }
+    if(!s.visualFallback) return false
+    await gate(true)
+    const r=await run({...panelRead({target:labels},window),unique:true})
+    const image=r.results?.[0]??r.findVisual, points=[]
+    for(const target of labels) {
+      const hit=image?.targets?.find(t=>t.target===target)
+      const actual=typeof hit?.text==='string' ? hit.text : target
+      if(hit?.found!==true || !image.frame || (image.window??window)!==window || !isCommitText(actual) && !readsAs(actual,target,true)) {
+        if(s.optional) return false
+        if(hit?.candidates?.length) out.candidates=hit.candidates.slice(0,10)
+        throw Error((hit?.candidates?.length ? 'Ambiguous visual match for ' : 'Missing UIA target and no unique visual match for ')+target)
+      }
+      await confirmLine(target,{...hit,frame:image.frame,width:image.width,height:image.height})
+      points.push({x:hit.x,y:hit.y,requested:target,actual})
+    }
+    for(const {requested,actual} of points) (out.bound??=[]).push({step:index,requested,actual,source:'ocr'})
+    return move(points[0],points[1] ? {toX:points[1].x,toY:points[1].y} : by(points[0]),image.frame)
   }
 
   async function visualClick(s) {
@@ -1132,7 +1431,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     }
   }
   async function writeField(win,c,text,append=false,repair=false,needsFocus=false,multiline=false,format) {
-    if(privateField(c.name)) privateValues.add(text)
+    if(privateField(titleOf(c))) privateValues.add(text)
     requireThat(editable(c,win),'Field became read-only')
     if(multiline) requireThat(c.type==='Document' ? c.multiline!==false : c.type==='Edit' && c.multiline===true,
       'Multiline fill requires a verified multiline editor')
@@ -1169,10 +1468,11 @@ export async function executeMacro(controller, session, spec, options = {}) {
     const startIndex=index, barrier=writeBarrier
     let toggled=false, selected=false
     for(;;) {
-      const item={index,s,c}
+      const item=note({index,s,c})
       used.add(c.control)
       if(s.op==='select') item.noRepair=true
       else if(s.op==='toggle') {
+        item.ok=state(c)===s.desired
         requireThat(!s.repeat || !commit(c.name),'Commit cannot be repeated')
         if(state(c)!==s.desired) {
           toggled=true
@@ -1198,8 +1498,10 @@ export async function executeMacro(controller, session, spec, options = {}) {
         // Settle after a toggle first. A refused selection is retried from a fresh view.
         if(toggled) break
         if(!chosen(hits[0].c,next.option)) {
-          if(!await trySelect(next,hits[0].c)) break
-          selected=true
+          const risk=note({c:hits[0].c})
+          selected=!!await trySelect(next,hits[0].c)
+          risk.ok=true // Refused before any input, or tracked as a pending item from here on.
+          if(!selected) break
         }
       }
       index++
@@ -1208,15 +1510,33 @@ export async function executeMacro(controller, session, spec, options = {}) {
       out.uiaDirectHits++
     }
     const last=index
+    // If the settled view was cut short before it reached every edited field with its
+    // new value, read the whole window once before judging any of them.
+    async function settled(profile) {
+      const seen=await settle(profile,win)
+      return seen.brief && pending.some(({s,c,expected})=>{
+        if(s.verify===false) return false
+        const d=relocate(seen,c)
+        return !d || s.op!=='toggle' && d.value!==(expected??s.option)
+      }) ? scan(win) : seen
+    }
     if(dirty && pending.some(({s})=>s.op==='toggle' || s.enter || s.verify!==false))
-      view=await settle(selected?'click':'type',win)
+      view=await settled(selected?'click':'type')
     else if(!dialog && !dirty) view=ui
     async function matches(item) {
-      const field=rebind(view,item.c)
+      item.ok=await holds(item)
+      return item.ok
+    }
+    async function holds(item) {
+      const field=rebind(view,item.c,relocate)
       if(item.s.op==='select') return norm(await read(view,field))===norm(item.s.option)
       requireThat(editable(field,win),'Field became read-only')
       try {
-        return fieldMatches(item.expected,await read(view,field),item.s.format)
+        const value=await read(view,field), as={...field,label:field.label??item.c.label}
+        if(!fieldMatches(item.expected,value,item.s.format) && (item.s.format || !sameNumber(win,view,as,item.expected,value))) return false
+        // The value went in, so this is still the field that the label named.
+        if(item.c.label && !field.contested) field.label??=item.c.label
+        return true
       } catch(e) {
         guard()
         if(!legacy || !dialog || e.message!=='UIA value unavailable') throw e
@@ -1231,12 +1551,13 @@ export async function executeMacro(controller, session, spec, options = {}) {
           await poll(async()=>toggleMatches(await scan(win),item),750,'Toggle state mismatch')
           view=ui
         }
+        item.ok=true
       } else if(item.s.verify!==false && !await matches(item)) mismatches.push(item)
     }
     // A formatter may publish its final value after the first settled snapshot.
     // Re-read the entire group before deciding whether any repair is safe.
     if(mismatches.some(item=>item.noRepair || barrier!==writeBarrier)) {
-      view=await settle('type',win)
+      view=await settled('type')
       mismatches.length=0
       for(const item of pending) {
         index=item.index
@@ -1253,10 +1574,10 @@ export async function executeMacro(controller, session, spec, options = {}) {
         index=item.index
         requireThat(barrier===writeBarrier && !dialog,'Field value mismatch. No safe repair.')
         out.repairs++
-        await writeField(win,rebind(view,item.c),item.expected,false,true)
+        await writeField(win,rebind(view,item.c,relocate),item.expected,false,true)
         if(!dialog) view=ui
       }
-      view=await settle('type',win)
+      view=await settled('type')
       for(const item of pending) {
         index=item.index
         if(item.s.op==='toggle') requireThat(toggleMatches(view,item),'Toggle state mismatch')
@@ -1265,9 +1586,20 @@ export async function executeMacro(controller, session, spec, options = {}) {
       }
     }
     index=last
+    // Replacing a whole value and reading it back also settles an older doubt about it.
+    // No fieldEquals can read a check box, so its own state, just read back, stands in for one.
+    for(const item of locks.length && !dialog ? pending : []) {
+      const row=item.ok && relocate(view,item.c)
+      if(!row) continue
+      if(item.s.op==='toggle') locks=locks.filter(l=>!covers(row,l))
+      else if(item.s.op==='fill' && item.s.replace!==false && nativeView(win,view)) release(row)
+    }
     if(s.enter) {
+      // The new value can enable or reveal a commit. Judge the view that it left behind.
+      let target=rebind(view,c,relocate)
+      if(!dialog) target=await clearEnter(target)
       dirty=true
-      await run({op:'key',window:win.window,control:rebind(view,c).control,keys:'enter'})
+      await run({op:'key',window:win.window,control:target.control,keys:'enter'})
     }
     out.stepsExecuted+=last-startIndex
   }
@@ -1357,8 +1689,14 @@ export async function executeMacro(controller, session, spec, options = {}) {
       case 'controlAbsent': return complete(ui,fresh) && !ui.controls.some(c=>norm(c.name)===norm(v.value))
       case 'textNear': return nearby(ui.controls.filter(c=>fresh(c) && !secret(c)),v.name,v.value)
       case 'fieldEquals': {
-        let fields=matches.filter(c=>!c.truncated && field(c,owner))
-        if(!fields.length) fields=ui.controls.filter(c=>offscreen(c) && !c.truncated && field(c,owner) && norm(c.name)===norm(v.name))
+        let fields
+        if(v.control) fields=[bindings.get(v.control)].map(c=>c && relocate(ui,c,fresh)).filter(c=>c && !c.truncated && field(c,owner) &&
+          (!v.name || norm(titleOf(c))===norm(v.name)))
+        else {
+          fields=matches.filter(c=>!c.truncated && field(c,owner))
+          if(!fields.length) fields=ui.controls.filter(c=>offscreen(c) && !c.truncated && field(c,owner) && norm(c.name)===norm(v.name))
+          if(!fields.length) fields=rows.filter(c=>field(c,owner) && !norm(c.name) && norm(c.label)===norm(v.name))
+        }
         if(fields.length===2 && fields.some(c=>c.type==='ComboBox') && fields.some(c=>c.type==='Edit'))
           fields=fields.filter(c=>c.type==='Edit')
         if(fields.length!==1 || protectedValue(fields[0])) return false
@@ -1372,7 +1710,9 @@ export async function executeMacro(controller, session, spec, options = {}) {
           if(!c || !enabled(c) || c.truncated || protectedValue(c) || !field(c,owner)) return false
         }
         const value=await read(ui,c)
-        return value!=='[redacted]' && fieldMatches(v.value,value,v.format)
+        const equal=value!=='[redacted]' && (fieldMatches(v.value,value,v.format) || !v.format && sameNumber(owner,ui,c,v.value,value))
+        if(equal) prove(c,!v.control && !norm(c.name))
+        return equal
       }
       case 'anyTextIncludes':
         if(ui.controls.some(c=>fresh(c) && !secret(c) && (contains(c.name) || contains(c.value)))) return true
@@ -1385,6 +1725,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
   }
   async function verify(checks) {
     const failures=[]
+    proved=new Set()
     for(const v of checks) {
       guard()
       const attempt={}
@@ -1404,7 +1745,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       out.failedChecks=failures
       throw Error('Verification failed: '+failures.map(v=>v.type).join(', '))
     }
-    if(checks.some(v=>v.type==='fieldEquals')) unverified=false
+    locks=locks.filter(l=>!proved.has(l.id))
   }
   function safeCheck(v) {
     const safe={...v}
@@ -1414,9 +1755,9 @@ export async function executeMacro(controller, session, spec, options = {}) {
       const field=safeCheck({name,value:input.value??input})
       return [name,typeof input==='object'?{...input,value:field.value}:field.value]
     }))
-    const targets=[v.target??v.name??bindings.get(v.control)?.name].flat()
+    const targets=[v.target??v.name??titleOf(bindings.get(v.control)??{})].flat()
     const hidden=/password/i.test(v.name) || targets.some(privateField) ||
-      ui?.controls.some(c=>protectedValue(c) && targets.some(t=>norm(t)===norm(c.name)))
+      ui?.controls.some(c=>protectedValue(c) && targets.some(t=>norm(t)===norm(titleOf(c))))
     for(const key of ['value','text','option']) if(typeof v[key]==='string') {
       if(hidden) privateValues.add(v[key])
       safe[key]=hidden || privateValues.has(v[key])?'[redacted]':redactCard(key,v[key])
@@ -1426,21 +1767,26 @@ export async function executeMacro(controller, session, spec, options = {}) {
   async function bindControls(steps,from) {
     // A broad UI scan clears the native ID table. Bind only this owner's IDs.
     bindings.clear()
-    for(let i=from;i<steps.length;i++) {
-      const s=steps[i]
-      if(switchesOwner(s)) break
-      const {control}=s
-      if(pixel(s) || !control || bindings.has(control)) continue
-      bindingIndex=i
+    const bind=async (s,control)=>{
+      if(!control || bindings.has(control)) return
       const r=await send([{op:'ui',window:owner.window,control,allowOffscreen:true}])
-      if(s.visual && noDispatch(r) && r.error) continue
+      if(s.visual && noDispatch(r) && r.error) return
       const c=checked(r,1).results[0].controls.find(c=>c.control===control)
       const usable=c && (live(c) || (s.op!=='waitFor' && enabled(c,offscreen)))
-      if(s.visual && !usable) continue
+      if(s.visual && !usable) return
       requireThat(usable,'Unknown control '+control)
       bindings.set(control,c)
     }
+    let i=from
+    for(;i<steps.length;i++) {
+      const s=steps[i], switches=switchesOwner(s)
+      bindingIndex=i
+      if(!pixel(s) && !switches) await bind(s,s.control)
+      for(const v of checksOf(s)) await bind(v,v.control)
+      if(switches) break
+    }
     bindingIndex=undefined
+    if(i===steps.length) for(const v of spec.verify??[]) await bind(v,v.control)
   }
   function uniqueWindow(rows) {
     if(rows.length>1) {
@@ -1450,7 +1796,11 @@ export async function executeMacro(controller, session, spec, options = {}) {
     return rows[0]
   }
   async function openApp(s) {
-    const snapshot=()=>run({op:'windows'})
+    const snapshot=async()=>{
+      const r=await run({op:'windows'})
+      justListed={at:now(),ids:windowIds(r.results[0])}
+      return r
+    }
     const before=await snapshot()
     // Adapters can update the same windows array in place while polling.
     const windows=before.results[0].map(w=>({...w}))
@@ -1640,7 +1990,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       const toggle=typeof input==='boolean'
       const value=toggle?input:substitute(input.value??input)
       const choices=[]
-      const exact=ui.controls.filter(c=>clean(c.name)===clean(target) && (toggle ?
+      const exact=ui.controls.filter(c=>clean(titleOf(c))===clean(target) && (toggle ?
         ['RadioButton','CheckBox'].includes(c.type) : field(c,owner)))
       const wanted=toggle || exact.length?undefined:concept(target)
       const usable=c=>score(c,{op:c.type==='ComboBox'?'select':'fill'},fresh,owner)>0
@@ -1651,10 +2001,13 @@ export async function executeMacro(controller, session, spec, options = {}) {
         const op=toggle?'toggle':c.type==='ComboBox'?'select':'fill'
         if(toggle && !['RadioButton','CheckBox'].includes(c.type)) continue
         if(toggle && c.type==='RadioButton' && !value && state(c)!==false) continue
-        const weight=Math.max(score({...c,name:clean(c.name)},{op,target:clean(target)},fresh,owner),
+        const name=clean(titleOf(c))
+        // An inferred label must match exactly.
+        if(!norm(c.name) && name!==clean(target)) continue
+        const weight=Math.max(score({...c,name},{op,target:clean(target)},fresh,owner),
           usable(c)?synonym(meanings.get(c),wanted):0)
-        if(weight<0.6 || !clean(target) || !clean(c.name) || toggle && commit(c.name) && (s.repeat || norm(c.name)!==norm(target))) continue
-        choices.push({c,weight,step:{op,target:c.name,role:c.type,exact:true,
+        if(weight<0.6 || !clean(target) || !name || toggle && commit(c.name) && (s.repeat || norm(c.name)!==norm(target))) continue
+        choices.push({c,weight,step:{op,target:titleOf(c),role:c.type,exact:true,reported:true,
           ...(toggle?{desired:value}:op==='select'?{option:value}:{value,format:input.format})}})
       }
       return {target,order,choices:choices.sort((a,b)=>b.weight-a.weight)}
@@ -1703,11 +2056,124 @@ export async function executeMacro(controller, session, spec, options = {}) {
         if(item.op==='select' && ui && !dirty && chosen(identify(ui,plan[index].c,fresh),item.option)) continue
         await step(item,batch,true)
         if(item.op==='select') {
-          const selected=rebind(ui,plan[index].c)
+          const selected=rebind(ui,plan[index].c,relocate)
           requireThat(norm(await read(ui,selected))===norm(item.option),'Selected value mismatch')
         }
       }
     } finally { index=outer; out.stepsExecuted=count }
+  }
+  // One look at a window without a UI walk. Undefined means that it is gone.
+  async function look(window) {
+    const r=await send([{op:'state',window}])
+    if(windowUnavailable.test(r.error??'')) return
+    return {...checked(r,1).results[0],foreground:r.foreground}
+  }
+  const popupError=e=>{ guard(); if(resetPending || e.code==='DISPLAY_RESET') throw e }
+  // Input opened a popup of this same native process. Continue in it, but never for a
+  // browser, an unidentified app or another process. Windows must say that this window owns
+  // the popup, or it must be new since that input. An open document of the same process is
+  // neither. One input allows one such move, in owner.opening.
+  async function enterPopup(next) {
+    if(!followable(next) || !owner?.opening || !owner.pid || !nativeApp(owner) || resetPending || out.stopped) return false
+    const known=owner.opening.baseline
+    const parent={owner,bindings:new Map(bindings),ui,dirty,popup:out.popup}
+    // A key can open it after the window looks settled. Only text without a target waits for that.
+    const end=now()+(insertion(next) && !next.target && !next.control && lastInput?.op==='key' ? 500 : 0)
+    try {
+      for(;;) {
+        const st=await look(owner.window)
+        if(!st || st.pid!==owner.pid) return false
+        let popup=st.popup
+        if(!popup && st.foreground && st.foreground!==owner.window) {
+          const {results:[list]}=await run({op:'windows',pid:owner.pid})
+          popup=list.find(w=>w.window===st.foreground && known && !known.has(w.window))
+        }
+        if(popup && popup.window!==owner.window && popup.pid===owner.pid && !webClass.test(popup.className??'') &&
+          (st.foreground==null || st.foreground===popup.window)) {
+          for(let up=owner.parent;up;up=up.owner.parent) if(up.owner.window===popup.window) return false
+          owner={window:popup.window,pid:popup.pid,title:popup.title,className:popup.className,app:owner.app,contentApp:owner.contentApp,scope:'window',parent}
+          break
+        }
+        if(popup || now()>=end) return false
+        await delay(40,undefined,{signal})
+      }
+      bindings.clear()
+      ui=undefined
+      dirty=false
+      await settle('dialog')
+      delete parent.owner.opening
+      unlist()
+      delete out.popup
+      out.window=owner.window
+      return true
+    } catch(e) {
+      owner=parent.owner
+      ui=parent.ui
+      dirty=parent.dirty
+      if(parent.popup) out.popup=parent.popup
+      bindings.clear()
+      for(const [k,c] of parent.bindings) bindings.set(k,c)
+      popupError(e)
+      return false
+    }
+  }
+  // The popup closed after a key, click or choice in it. Return only when its window
+  // is gone and the parent is enabled, in front and has no other popup.
+  async function leavePopup(e) {
+    if(!owner?.parent || !owner.acted || resetPending || out.stopped ||
+      !(['key','click','select','toggle'].includes(lastInput?.op) || lastInput?.enter)) return false
+    const end=Math.min(deadline,now()+1500)
+    try {
+      for(;;) {
+        if(!await look(owner.window)) {
+          let up=owner.parent, st
+          while(up && !(st=await look(up.owner.window))) up=up.owner.parent
+          if(!up || st.pid!==up.owner.pid) return false
+          if(!st.popup && st.active!==false && st.enabled!==false && !st.minimized && (st.foreground==null || st.foreground===up.owner.window)) {
+            owner=up.owner
+            unlist()
+            out.window=owner.window
+            delete out.popup
+            bindings.clear()
+            for(const [k,c] of up.bindings) bindings.set(k,c)
+            ui=undefined
+            dirty=true
+            await settle('click')
+            return true
+          }
+        }
+        // Only a window or focus error means that it may still be closing.
+        if(now()>=end || !windowUnavailable.test(e.message) && !focusTransition.test(e.message)) return false
+        await delay(40,undefined,{signal})
+      }
+    } catch(err) { popupError(err); return false }
+  }
+  // Enter can close a popup before the helper has finished its own checks.
+  async function press(action) {
+    try { return await run(action) }
+    catch(e) {
+      guard()
+      if(!owner.parent || !e.response || noDispatch(e.response) || !enterKey.test(action.keys) || !windowUnavailable.test(e.message)) throw e
+    }
+  }
+  // Text is compared as written and with its spacing cleaned up. A label counts like a name.
+  const matchesFilter=c=>!filterRe || [c.name,c.label,c.type,c.value].some(v=>v!=null && (filterRe.test(String(v)) || filterRe.test(tidy(v))))
+  // Repeated, cut or half-loaded rows cannot show that nothing matches. Before an empty
+  // answer, look again at the live window, at most twice. It only reads and never focuses.
+  async function inspect() {
+    for(let n=0;n<2 && deadline-now()>2200;n++) {
+      const loaded=!!ui && ui.controls.some(c=>!['Window','Pane','Document'].includes(c.type))
+      const shown=loaded && !dirty && ui.controls.some(c=>!secret(c) && matchesFilter(c))
+      if(shown && !ui.brief || n && ui && cut(ui) && !weak()) return
+      if(!shown && ui && !dirty && !weak() && loaded && !(cut(ui) && (ui.timedOut || !ui.visibleCut))) {
+        // A native app can hold a document. The default page scope then sees nothing else.
+        if(owner.scope || spec.scope || !supportsScope || !nativeApp(owner)) return
+        owner.scope='window'
+      }
+      if(n) await delay(90,undefined,{signal})
+      // After a pixel click the app may still react. A background action must not take the focus.
+      try { await (!ui && dispatched && lastInput?.op!=='activate' ? settle('click') : scan(owner,false)) } catch(e) { popupError(e) }
+    }
   }
   let closeRequested=false
   async function step(s,steps,grouped=false) {
@@ -1727,16 +2193,25 @@ export async function executeMacro(controller, session, spec, options = {}) {
       return
     }
     if(pixel(s)) {
-      const {when,repeat,...action}=s
+      if(s.op==='drag') {
+        const sent=await drag(s)
+        ui=undefined
+        dirty=false
+        return sent
+      }
+      const {when,repeat,...action}=panel(s) ? panelRead(s,window) : s
       if(s.op==='key') {
-        requireThat(!unverified,'Unverified prior fill')
+        await (enterKey.test(s.keys) ? clearEnter() : gate())
         await run({op:'key',window,keys:s.keys,hold:s.hold})
         ui=undefined
         return
       }
-      if(s.op!=='watch' && !(s.op==='ocr' && (s.frame || s.display!==undefined || s.x!==undefined))) action.window??=window
+      requireThat(!s.window || s.window===window,'Window mismatch')
+      if(s.op!=='watch' && !panel(s) && !(s.op==='ocr' && (s.frame || s.display!==undefined || s.x!==undefined))) action.window??=window
       requireThat(!action.window || action.window===window,'Window mismatch')
-      if(['activate','click','reflex'].includes(s.op)) requireThat(!unverified,'Unverified prior fill')
+      // Neither can be checked for a commit, so any lock on this process blocks both.
+      if(['activate','reflex'].includes(s.op)) requireThat(!locks.some(l=>l.web || near(l)) && (!locks.length || nativeApp(owner)),'Unverified prior fill')
+      if(s.op==='click' && (await gate(true) || owner.parent)) await confirmPoint(s.frame,s.y)
       const result=await send([action])
       if(s.op==='activate' && (result.needsForeground || result.results?.[0]?.activated===false)) {
         // Only the caller may choose to take the foreground. Never fall back here.
@@ -1745,15 +2220,27 @@ export async function executeMacro(controller, session, spec, options = {}) {
         throw Object.assign(Error(result.error || result.skipped || 'This control needs the foreground. Click it by name instead.'),{response:result})
       }
       checked(result,1)
-      out[s.op]=result.results?.[0]??result[s.op]
+      out[s.op]=result.results?.[0]??result[action.op]
       if(result.shot) out.shot=result.shot
       ui=undefined
       return
     }
     if(s.op==='wait') {
       requireThat(now()+s.ms<=deadline,'Wait exceeds macro deadline')
-      await run({op:'wait',ms:s.ms})
-      return scan(owner,false)
+      const next=steps?.[index+1]
+      if(typed || !pixel(next) || next.when) {
+        await run({op:'wait',ms:s.ms})
+        return scan(owner,false)
+      }
+      // A pixel step reads the screen itself. Only prove the window, without a UIA walk.
+      const {results,foreground}=await run({op:'wait',ms:s.ms},{op:'state',window}), st=results.at(-1)
+      if(st.popup) { out.popup=st.popup; throw Error('Owned popup opened (window '+st.popup.window+')') }
+      requireThat(st.window===window && (!owner.pid || st.pid===owner.pid) && !st.minimized && st.active!==false &&
+        st.enabled!==false && (foreground==null || foreground===window),'Window identity or focus changed')
+      owner.pid??=st.pid
+      ui=undefined
+      dirty=false
+      return
     }
     if(s.op==='waitFor') {
       return poll(async end=>{
@@ -1768,15 +2255,26 @@ export async function executeMacro(controller, session, spec, options = {}) {
         const found=controls.some(c=>eligible(c) && matchesRole(c,s) &&
           (!s.target || (Array.isArray(s.target) ? !c.truncated && s.target.some(t=>norm(c.name)===norm(t)) :
             s.exact ? !c.truncated && norm(c.name)===norm(s.target) : norm(c.name).includes(norm(s.target)))))
+        if(titleMatches && !found && s.visualFallback) {
+          // Read-only. Report where the text is, so a later click can use that frame.
+          const r=await run({op:'findVisual',window:owner.window,text:s.target,...(s.region && {region:s.region})})
+          const hit=r.results?.[0]??r.findVisual
+          if(hit?.found!==true) return false
+          out.findVisual=hit
+          ;(out.bound??=[]).push({step:index,requested:s.target,actual:hit.text??s.target,source:hit.source || 'ocr'})
+          return true
+        }
         return titleMatches && (s.absent ? !found && complete(ui,eligible) : found)
       },s.ms??4000,'Wait condition not met',s.optional)
     }
     if(s.op==='filePick' && !s.trigger && owner.pid) return filePick(s)
-    if(!ui || dirty || ui.mirrorHit && !suggests(s)) await scan(owner,true,false,deadline,!dirty && suggests(s))
+    if(!ui || dirty || weak() && !suggests(s)) await scan(owner,true,false,deadline,!dirty && suggests(s))
     if(s.op==='fillForm') return fillForm(s)
     if(s.op==='navigate') return navigate(s)
 
     if(s.op==='local') {
+      // Nothing can check what the local model will press, so any lock that blocks a commit blocks it.
+      requireThat(!commitBlocked(),'Unverified prior fill. Check it with assert fieldEquals before a local step.')
       dirty=true
       out.faraGroundCalls++
       const result=await options.runLocalSubgoal({session,window,goal:s.goal,maxTurns:s.maxTurns??6,
@@ -1788,6 +2286,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       return
     }
     if(s.op==='assert') return verify([s])
+    if(s.op==='drag') return drag(s)
     if(s.op==='filePick') return filePick(s)
     if(s.op==='scroll') {
       for(let i=0;i<(s.times??1);i++) {
@@ -1805,33 +2304,39 @@ export async function executeMacro(controller, session, spec, options = {}) {
       const c=targeted ? await choose({...s,exact:true},false) : focused.length===1 && focused[0]
       if(!c && s.optional) return false
       requireThat(c && c.focused!==false && (!focused.length || focused.includes(c)),'Expected a focused writable editor')
-      if(privateField(c.name)) privateValues.add(s.text??s.value)
+      const text=s.text??s.value, target={window,control:c.control}
+      if(privateField(titleOf(c))) privateValues.add(text)
+      const lock=hold('unproven',c)
+      wrote.push({c,lock})
       dirty=true
-      const target={window,control:c.control}
-      unverified=true
       if(s.op==='type') await run({op:'text',...target,text:s.text})
       else if(s.value!==undefined) await run({op:'pasteText',...target,text:s.value})
       else await run({op:'key',...target,keys:s.keys})
+      // Only literal text can be compared with the field afterwards.
+      if(text!==undefined && !lock.web) typed={lock,c,text,before:c.valueCut || c.truncated ? undefined : c.value}
       return
     }
     if(s.op==='key' && !s.target && !s.control) {
+      if(enterKey.test(s.keys)) {
+        if(locks.length) dirty=true // Look once more before an Enter with an open lock.
+        await clearEnter()
+      }
       dirty=true
-      if(/(?:^|\+)(?:enter|return|space)$/i.test(s.keys)) requireThat(!unverified,'Unverified prior fill')
-      await run({op:'key',window,keys:s.keys,...(s.hold && {hold:s.hold}),...(ui.title?{title:ui.title}:{})})
+      await press({op:'key',window,keys:s.keys,...(s.hold && {hold:s.hold}),...(ui.title?{title:ui.title}:{})})
       if(changesDocument(s.keys)) owner.title=undefined
       closeRequested=norm(s.keys)==='alt+f4'
       return
     }
-    if(s.visual && (commit(s.target) || commit(s.visual) || unverified)) throw Error('Commit requires an exact UIA label')
-    const c=await choose(s)
+    if(s.visual && (commit(s.target) || commit(s.visual) || commitBlocked())) throw Error('Commit requires an exact UIA label')
+    let c=await choose(s)
     if(!c) return s.visual ? visualClick(s) : s.visualFallback && unlisted(s) ? visualFallback(s) : false
     if(['click','toggle','key'].includes(s.op) && (commit(c.name) || [s.target].flat().some(commit))) {
       requireThat(!s.repeat && !c.truncated && !s.double && !(s.count>1) && !s.hold &&
         [s.target].flat().some(t=>t && norm(t)===norm(c.name)),
         'Commit requires exact label, verified fills and no repeat')
-      requireThat(!unverified,'Commit blocked by unverified input. Verify with assert fieldEquals before committing.')
+      requireThat(!commitBlocked(),'Commit blocked by unverified input. Verify with assert fieldEquals before committing.')
     }
-    if(s.enter) requireThat(!unverified,'Unverified prior fill')
+    if(s.enter) c=await clearEnter(c) // Before anything is written. form() asks again after it.
     switch(s.op) {
       case 'scrollIntoView': return // choose already verified the visible control.
       case 'extract':
@@ -1850,14 +2355,21 @@ export async function executeMacro(controller, session, spec, options = {}) {
       }
       case 'select':
         requireThat(!commit(c.name) && !commit(s.option),'Commit cannot be selected')
-        return select(s,c)
+        {
+          const item=note({c})
+          const done=await select(s,c)
+          item.ok=true
+          return done
+        }
       case 'fill': case 'toggle':
-        if(s.verify===false) unverified=true
+        if(s.verify===false) hold('unproven',c)
         return form(owner,ui,c,s,steps,grouped)
       case 'key':
+        // Naming the control says where Enter goes, not that the input before it is right.
+        if(c.focused!==false && enterKey.test(s.keys)) c=await clearEnter(c)
         requireThat(c.focused!==false,'Targeted key requires a focused control')
         dirty=true
-        await run({op:'key',window,control:c.control,keys:s.keys,...(s.hold && {hold:s.hold})})
+        await press({op:'key',window,control:c.control,keys:s.keys,...(s.hold && {hold:s.hold})})
         if(changesDocument(s.keys)) owner.title=undefined
         closeRequested=norm(s.keys)==='alt+f4'
         break
@@ -1897,7 +2409,8 @@ export async function executeMacro(controller, session, spec, options = {}) {
       out.window=owner.window
       const dialog=steps[0]?.op==='filePick' && !steps[0].trigger
       const boundary=steps.findIndex(switchesOwner)
-      const bound=steps.slice(0,boundary<0?steps.length:boundary).some(s=>s.control && !pixel(s))
+      const bound=steps.slice(0,boundary<0?steps.length:boundary).some(s=>s.control && !pixel(s) || checksOf(s).some(v=>v.control)) ||
+        boundary<0 && spec.verify?.some(v=>v.control)
       if(initialWindow && (owner.pattern || bound || (owner.pid && pixel(steps[0])) || (steps[0]?.op==='shot' && steps[0].x===undefined) || (dialog && !owner.pid)))
         await checkInitialOwner(owner,dialog || steps[0]?.background===true)
       await bindControls(steps,0)
@@ -1905,10 +2418,13 @@ export async function executeMacro(controller, session, spec, options = {}) {
     for(index=0;index<steps.length;index++) {
       const s=steps[index]
       dispatched=false
+      wrote=[]
+      unlist()
+      follows=followable(steps[index+1])
       closeRequested=false
       if(s.when || s.repeat) {
         requireThat(owner,'A guarded step needs an existing window')
-        if(!ui || dirty || ui.mirrorHit) await scan()
+        if(!ui || dirty || weak()) await scan()
         if(s.when && !await check(s.when.check??s.when)) continue
         if(s.repeat && await check(s.repeat.until)) continue
       }
@@ -1930,15 +2446,20 @@ export async function executeMacro(controller, session, spec, options = {}) {
           let done
           try { done=await step(current,s.repeat?undefined:steps) }
           catch(e) {
-            if(dismissals>=2 || !spec.dismiss || !['click','fill','toggle','hover'].includes(s.op) ||
-              !(/^Missing .*UIA target/.test(e.message) || /covered/i.test(e.message) && e.response && noDispatch(e.response))) throw e
-            const dismiss=await choose({op:'click',target:spec.dismiss,optional:true,exact:true},false)
-            if(!dismiss) throw e
-            dismissals++
-            await clickBatch(owner,dismiss)
-            await settle('click')
-            done=await step(current)
+            // Nothing was sent. The step may belong to a popup, or to its parent again.
+            const moved=!dispatched && !s.repeat && (await leavePopup(e) || await enterPopup(s))
+            if(!moved) {
+              if(dismissals>=2 || !spec.dismiss || !['click','fill','toggle','hover'].includes(s.op) ||
+                !(/^Missing .*UIA target/.test(e.message) || /covered/i.test(e.message) && e.response && noDispatch(e.response))) throw e
+              const dismiss=await choose({op:'click',target:spec.dismiss,optional:true,exact:true},false)
+              if(!dismiss) throw e
+              dismissals++
+              await clickBatch(owner,dismiss)
+              await settle('click')
+            }
+            if(!moved || s.op!=='wait') done=await step(current,moved?steps:undefined)
           }
+          if(dispatched) lastInput=s
           if(done!==false) out.stepsExecuted++
           else aliases.length=previous
           if(!s.repeat) break
@@ -1954,20 +2475,28 @@ export async function executeMacro(controller, session, spec, options = {}) {
         try { await settle(s.op==='fill' && !s.enter?'type':'click') }
         catch(e) {
           guard()
+          if(await leavePopup(e) || await enterPopup(next)) continue
           if(next || !closeRequested || resetPending || !windowUnavailable.test(e.message)) throw e
           invalidate()
           out.windowClosed=true
           dirty=false
         }
       }
+      await readBack()
     }
     index=undefined
     if(out.windowClosed) requireThat(!spec.verify?.length,'Cannot verify UI on a closed window')
-    else if(spec.verify?.length) { if(!ui || dirty || ui.mirrorHit) await scan() }
-    else if((!ui || dirty) && !(steps.length && pixel(steps.at(-1)))) await scan(owner,true,false,deadline,!steps.length)
+    else if(spec.verify?.length) { if(!ui || dirty || weak()) await scan() }
+    else if((!ui || dirty) && !(steps.length && pixel(steps.at(-1)))) {
+      try { await scan(owner,true,false,deadline,!steps.length && !filterRe) }
+      catch(e) { popupError(e); if(steps.length || e.message!=='Unstable UI') throw e }
+    }
     await verify(spec.verify??[])
+    // A filter asks for rows, also after a pixel step that needed none itself.
+    if(owner && !out.windowClosed && spec.returnUi!==false && (!steps.length || filterRe || ui?.brief)) await inspect()
+    requireThat(ui || steps.length || !owner,'Unstable UI')
     guard()
-    if(!unverified && spec.verify?.length) for(const args of aliases) await cacheCall('recordAlias',...args)
+    if(!locks.length && spec.verify?.length) for(const args of aliases) await cacheCall('recordAlias',...args)
     out.verified=out.ok=true
   } catch(e) {
     if(e.errors) out.errors=e.errors
@@ -1975,21 +2504,26 @@ export async function executeMacro(controller, session, spec, options = {}) {
       index=bindingIndex
       out.phase='bind'
     }
-    if(dispatched && ['fill','fillForm','type','paste','select','toggle'].includes(compiled?.steps[index]?.op)) unverified=true
+    if(dispatched && ['fill','fillForm','type','paste','select','toggle'].includes(compiled?.steps[index]?.op)) {
+      // Lock the fields that were written and not read back, so that a check of each one
+      // can clear it. Without any, the last field stands in. type and paste hold theirs already.
+      const open=wrote.filter(w=>!w.ok)
+      for(const w of open.length ? open : [wrote.at(-1)??{}]) if(!w.lock) hold('unproven',w.c,w.shared)
+    }
     if(index!=null && bindingIndex==null && out.stepsExecuted && !dispatched && !signal?.aborted && !resetPending && !out.stopped && !out.displayReset &&
       !e.response?.uncertain && !compiled.steps[index].repeat && index<(spec.steps?.length??0)) {
       out.resumeId=crypto.randomUUID()
       Object.defineProperty(out,'remainingSteps',{value:spec.steps.slice(index)})
       Object.defineProperty(out,'resumeOwner',{value:{window:owner.window,pid:owner.pid,scope:owner.scope??spec.scope??'page'}})
       out.remaining=out.remainingSteps.map(({op})=>op)
-      out.unverified=unverified
+      out.unverified=locks.length>0
     }
     for(const k of ['code','path','phase','hint','op']) if(e[k]!==undefined) out[k]=e[k]
     for(const k of ['completed','attempted','uncertain']) if(e.response?.[k]!==undefined) out[k]=e.response[k]
     if(e.index!==undefined) out.failedAt=e.index
     if(index!==undefined) { out.failedAt=index; out.failedStep=safeCheck(spec.steps?.[index]??compiled.steps[index]) }
     out.error=safeError(e.message)
-    if(!out.stopped && !resetPending && (dirty || !ui) && owner && index!=null && !pixel(compiled.steps[index])) {
+    if(!out.stopped && !resetPending && (dirty || !ui || ui.brief) && owner && index!=null && !pixel(compiled.steps[index])) {
       try { await scan(owner,false) } catch { /* Preserve the original failure. */ }
     }
   } finally {
@@ -1999,7 +2533,10 @@ export async function executeMacro(controller, session, spec, options = {}) {
     if(client && client!==options.faraClient) client.close()
     await host?.stop?.()
     if(out.displayReset || out.stopped) { delete out.resumeId; delete out.remaining }
-    if(unverified) out.unverified=true
+    if(locks.length) {
+      out.unverified=true
+      Object.defineProperty(out,'locks',{value:locks})
+    }
     // Pixel steps drop the UI rows, not the title. A dense header always names
     // its window, so look the title up once if no earlier observation gave it.
     if(!ui && owner) {
@@ -2013,11 +2550,12 @@ export async function executeMacro(controller, session, spec, options = {}) {
       out.title=ui.title
       out.scope=owner.scope??spec.scope??'page'
       out.partial=dirty || !!ui.partial
+      // Say how many rows there are even if the caller asked for none.
+      if(!dirty) out.total=ui.controls.length
       if((spec.returnUi!==false || !out.ok) && !dirty) {
         let textCount=0, offscreenCount=0, previous
         const source=options.format==='dense'?pairText(ui.controls):ui.controls
         // Reserve passive rows for complete pairs without changing document order.
-        const matchesFilter=c=>!filterRe || [c.name,c.type,c.value].some(v=>v!=null && filterRe.test(String(v)))
         const reserved=new Set(source.filter(c=>c.paired && matchesFilter(c)).slice(0,15))
         textCount=reserved.size
         const list=source.filter(c=>{
@@ -2043,14 +2581,14 @@ export async function executeMacro(controller, session, spec, options = {}) {
           if(compactTypes.has(c.type)) return true
           return c.type==='Text' && (c.name??'').length<=64 && ++textCount<=15
         })
-        out.total=ui.controls.length
         const keep=new Set(list.filter(c=>!reserved.has(c)).slice(0,250-reserved.size))
         out.controls=list.filter(c=>reserved.has(c) || keep.has(c)).slice(0,250).map(c=>{
           const row={enabled:c.enabled??true}
-          for(const k of ['control','type','name','toggle','selected','value','offscreen','focused','writable','readOnly','disabled','multiline','truncated','valueCut'])
+          for(const k of ['control','type','name','label','toggle','selected','value','offscreen','focused','writable','readOnly','disabled','multiline','truncated','valueCut'])
             if(c[k]!==undefined) row[k]=c[k]
           if(row.value!=null) row.value=displayValue(c)
           if(row.name) row.name=redactCodes(row.name)
+          if(row.label) row.label=redactCodes(row.label)
           if(row.type==='Text' && typeof row.name==='string') row.name=row.name.trim()
           if(c.rect) row.rect=c.rect
           return row
@@ -2075,6 +2613,71 @@ function rowDistance(c,d) {
   if(!a || !b || !!c.offscreen!==!!d.offscreen) return Infinity
   const dx=b[0]-a[0],dy=Math.abs(a[1]-b[1])
   return dx>=0 && dx<=600 && dy<=14 ? dy*1000+dx : Infinity
+}
+const box=c=>c.rect??c.bounds??c
+const inside=(a,b)=>{ const p=box(a), q=box(b); return p.w && q.w && p.x>=q.x && p.y>=q.y && p.x+p.w<=q.x+q.w && p.y+p.h<=q.y+q.h }
+// An editable combo exposes its inner edit at the same place. They are one input.
+const twins=(a,b)=>a.type==='Edit' && b.type==='ComboBox' ? inside(a,b) : a.type==='ComboBox' && b.type==='Edit' && inside(b,a)
+// Qt and Win32 inspectors often leave an input unnamed beside a plain text label.
+// Bind the nearest label to the left on the same line. Any doubt binds nothing: a
+// label that two inputs share, two labels at one place, or another field between.
+// named holds each clear {c,d} pair of a label text and its input. claims maps a text to
+// every input that takes it, best maps an input to its text, and doubted holds the inputs
+// and texts of every pair that is not clear. A password field owns its label too, unnamed.
+function claimLabels(rows) {
+  const named=[], claims=new Map(), best=new Map(), doubted=new Set()
+  const unnamed=c=>!c.name?.trim(), placed=c=>fresh(c) && !c.coordinateOnly && position(c), usable=c=>placed(c) && !secret(c)
+  const fields=rows.filter(c=>['Edit','ComboBox'].includes(c.type) && placed(c))
+  if(!fields.some(unnamed)) return {named,claims,best,doubted}
+  const labels=rows.filter(c=>c.type==='Text' && usable(c) && !c.truncated && /\p{L}/u.test(c.name) && c.name.trim().length<=64)
+  for(const d of fields) {
+    const [x,y]=position(d)
+    const line=labels.map(c=>({c,dx:x-position(c)[0],dy:Math.abs(y-position(c)[1])}))
+      .filter(({c,dx})=>dx>0 && Number.isFinite(rowDistance(c,d)) && (!box(c).w || x-box(c).x-box(c).w<=240)).sort((a,b)=>a.dy-b.dy)
+    const [first,rival]=line.filter(r=>r.dy<=line[0].dy+4).sort((a,b)=>a.dx-b.dx)
+    if(!first) continue
+    if(rival && rival.dx-first.dx<=4) { doubted.add(d); continue }
+    best.set(d,first.c)
+    claims.set(first.c,[...claims.get(first.c)??[],{d,dx:first.dx}])
+  }
+  for(const [c,claim] of claims) {
+    if(claim.length>2 || claim.length===2 && !twins(claim[0].d,claim[1].d)) {
+      for(const x of [c,...claim.map(r=>r.d)]) doubted.add(x)
+      continue
+    }
+    const label=c.name.trim().replace(/\s*[:*]+$/,'')
+    if(!label || commit(label)) continue
+    for(const {d,dx} of claim) {
+      if(rows.some(e=>['CheckBox','RadioButton'].includes(e.type) && usable(e) && rowDistance(e,d)<Infinity && position(d)[0]-position(e)[0]<dx)) doubted.add(d)
+      else if(unnamed(d) && usable(d)) named.push({c,d,label})
+    }
+  }
+  return {named,claims,best,doubted}
+}
+// Labels the clear pairs in place and returns them.
+export function inferLabels(rows,{named}=claimLabels(rows)) {
+  for(const {d,label} of named) d.label=label
+  return named
+}
+// Focus, a new value or a cut view can hide what named an input. It keeps that label only
+// while the same text and the same single input are both still where they were, and nothing
+// in this view disputes the pair. Another input that takes the text, a nearer text or a box
+// between them does. Such a pair is forgotten until a whole view names it again. Returns
+// the pairs that remain.
+function keepLabels(pairs,rows,{claims,best,doubted}) {
+  return pairs.filter(({c,d})=>{
+    const texts=rows.filter(r=>r.type==='Text' && fresh(r) && r.name===c.name && sameBox(r,c))
+    if(!texts.length) return true
+    const [hit,...more]=rows.filter(r=>r.type===d.type && live(r) && !secret(r) && !norm(r.name) && sameBox(r,d))
+    const own=r=>hit ? r===hit || twins(r,hit) : r.type===d.type && sameBox(r,d) || twins(r,d)
+    if(doubted.has(hit) || best.has(hit) && !texts.includes(best.get(hit)) ||
+      texts.some(t=>doubted.has(t) || claims.get(t)?.some(r=>!own(r.d)))) {
+      if(hit) hit.contested=true
+      return false
+    }
+    if(texts.length===1 && hit && !more.length) hit.label??=d.label
+    return true
+  })
 }
 function nearby(rows,name,value) {
   const labels=rows.filter(c=>norm(c.name)===norm(name) && !c.truncated)
@@ -2139,7 +2742,7 @@ export function formatDenseMacroResult(result) {
     const code=codes.get(c.type)??'?'
     const flags=(c.offscreen?'^':'')+(c.disabled || c.enabled===false?'-':'')+(c.readOnly?'!':'')+
       (c.focused?'*':'')+(c.truncated || c.valueCut?'~':'')
-    lines.push((code==='t'?'':number(c.control)+' ')+code+flags+' '+quote(c.name)+
+    lines.push((code==='t'?'':number(c.control)+' ')+code+flags+' '+quote(c.name)+(c.label?' label='+quote(c.label):'')+
       (c.value!=null?' ='+quote(displayValue(c)):state(c)!=null?' ='+state(c):''))
   }
   const timing=formatTiming(result.timing)

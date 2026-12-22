@@ -281,15 +281,19 @@ namespace Slop
             finally { Checking = false; }
         }
 
-        // About 30 fps. On a slow machine the pace drops before the load passes
-        // roughly half of one low-priority core.
+        // Use a common clock so switching displays never resets the animation.
+        // A 60 Hz time base gives even intervals at 30, 20 and 15 Hz. Wake at
+        // 30 Hz for hover and motion, adding only the intervening 20 Hz deadlines
+        // needed for a moving pointer on a multi-display desktop.
         void RenderLoop()
         {
-            const double Period = 1 / 30.0;
+            const double Period = 1 / 60.0;
             var clock = System.Diagnostics.Stopwatch.StartNew();
             double before = 0, next = 0, cost = 0, t = 0;
+            Point previous = Point.Empty;
+            double movingUntil = 0;
             string dump = Environment.GetEnvironmentVariable("SLOP_OVERLAY_DUMP");
-            for (int frame = 0; !disposed; frame++)
+            for (int frame = 0; !disposed; )
             {
                 double began = clock.Elapsed.TotalSeconds;
                 if (renderStop.WaitOne(Math.Max(1, (int)((next - began) * 1000)))) return;
@@ -299,16 +303,41 @@ namespace Slop
                 float dt = (float)Math.Min(.1, began - before);
                 before = began;
                 t += dt;
+                int activePeriod = veils.Count > 1 && t >= 1.2 ? 3 : 2;
                 try
                 {
+                    Point pointer;
+                    bool located = GetCursorPos(out pointer);
+                    if (located && pointer != previous)
+                    {
+                        previous = pointer;
+                        movingUntil = t + .6;
+                    }
+                    bool slowTick = frame % 4 == 0, fastTick = (frame & 1) == 0;
                     foreach (Veil v in veils)
                     {
                         if (disposed || stop == null) return;
-                        v.Border.Render(t, dt, Aurora.Smooth((float)(t / 1.2)));
-                        for (int i = 0; i < 4; i++) v.Edges[i].Present(v.Border.Strips[i].Pixels);
-                        if (frame % 6 == 0) v.Pill.Refresh();
-                        v.Pill.Render(t, v.PillSurface.Hovered);
-                        v.PillSurface.Present(v.Pill.Pixels);
+                        bool hovered = v.PillSurface.Hovered;
+                        bool active = located && t < movingUntil && v.Monitor.Contains(pointer);
+                        int borderPeriod = t < 1.2 || hovered ? 2 : active ? activePeriod : 4;
+                        if (frame % borderPeriod == 0)
+                        {
+                            float elapsed = (float)Math.Min(.1, t - v.LastBorder);
+                            v.LastBorder = t;
+                            v.Border.Render(t, elapsed, Aurora.Smooth((float)(t / 1.2)));
+                            for (int i = 0; i < 4; i++)
+                            {
+                                AuroraBorder.Strip strip = v.Border.Strips[i];
+                                v.Edges[i].Present(strip.Pixels, strip.Pending);
+                            }
+                        }
+                        if (frame % 12 == 0) v.Pill.Refresh();
+                        // Preserve the original hover response in both directions.
+                        if (slowTick || (fastTick && Math.Abs((hovered ? 1f : 0f) - v.Pill.Hover) > .002f))
+                        {
+                            v.Pill.Render(t, hovered);
+                            v.PillSurface.Present(v.Pill.Pixels);
+                        }
                     }
                     if (!string.IsNullOrEmpty(dump) && t > 2.5)
                     {
@@ -322,7 +351,10 @@ namespace Slop
                     // Never crash background renderer on transient desktop transitions.
                 }
                 cost += (clock.Elapsed.TotalSeconds - began - cost) * .1;
-                next = Math.Max(next + Math.Max(Period, cost * 2), clock.Elapsed.TotalSeconds);
+                int ticks = (frame & 1) == 0 ? 2 : 1;
+                if (activePeriod == 3 && t < movingUntil && frame % 3 == 2) ticks = 1;
+                frame = (frame + ticks) % 12;
+                next = Math.Max(next + Math.Max(ticks * Period, cost * 2), clock.Elapsed.TotalSeconds);
             }
         }
 
@@ -370,6 +402,7 @@ namespace Slop
             internal Rectangle Monitor;
             internal float Scale;
             internal AuroraBorder Border;
+            internal double LastBorder;
             internal readonly Surface[] Edges = new Surface[4];
             internal AuroraPill Pill;
             internal Surface PillSurface;
@@ -562,6 +595,20 @@ namespace Slop
             DeleteDC(dc);
         }
 
+        // The DIB persists across frames. Copy adjacent changed rows together,
+        // leaving the other interleaved field untouched except for moving motes.
+        internal static void CopyRows(int[] pixels, byte[] pending, int width, IntPtr bits)
+        {
+            for (int y = 0; y < pending.Length; )
+            {
+                if (pending[y] == 0) { y++; continue; }
+                int first = y;
+                while (y < pending.Length && pending[y] != 0) { pending[y]--; y++; }
+                int at = first * width;
+                Marshal.Copy(pixels, at, IntPtr.Add(bits, at * sizeof(int)), (y - first) * width);
+            }
+        }
+
         sealed class Surface : NativeWindow
         {
             readonly Rectangle bounds;
@@ -604,12 +651,13 @@ namespace Slop
             // Renderer thread. A pixel-only update sends no message to the owner, so it
             // can neither wait for the message pump nor hold it up. CheckIndicators
             // restores a failed surface or stops the session.
-            public void Present(int[] pixels)
+            public void Present(int[] pixels, byte[] pending = null)
             {
                 lock (gate)
                 {
                     if (retired || Failed || dibBits == IntPtr.Zero) return;
-                    Marshal.Copy(pixels, 0, dibBits, pixels.Length);
+                    if (pending == null) Marshal.Copy(pixels, 0, dibBits, pixels.Length);
+                    else CopyRows(pixels, pending, bounds.Width, dibBits);
                     Point origin = Point.Empty;
                     Size size = bounds.Size;
                     uint blend = 0x01FF0000; // AC_SRC_OVER, opacity 255, AC_SRC_ALPHA
@@ -729,6 +777,7 @@ namespace Slop
         [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr h, int code, IntPtr message, IntPtr data);
         [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr h);
         [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+        [DllImport("user32.dll")] static extern bool GetCursorPos(out Point point);
         [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(Point point, uint flags);
         [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint x, out uint y);
         [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);

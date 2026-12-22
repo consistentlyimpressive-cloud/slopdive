@@ -3,8 +3,11 @@ import {spawn} from 'node:child_process'
 import {statSync} from 'node:fs'
 import {homedir} from 'node:os'
 import {resolve,join,dirname} from 'node:path'
+import {fileURLToPath} from 'node:url'
 import {setTimeout as sleep} from 'node:timers/promises'
 
+const workspace=fileURLToPath(new URL('../../',import.meta.url))
+const original=join(homedir(),'.t3','scratch','2026-11-24-i-want-money-making-ideas-a23f259b')
 const isFile=path=>statSync(path,{throwIfNoEntry:false})?.isFile()===true
 const localAgent=new http.Agent({keepAlive:true,maxFreeSockets:2})
 const failure=(code,message)=>Object.assign(Error(message),{code})
@@ -23,15 +26,18 @@ function endpoint(options) {
 
 const alias=env=>env.SLOP_FARA_ALIAS ?? (env.SLOP_FARA_MODEL?.endsWith('.gguf') ? undefined : env.SLOP_FARA_MODEL) ?? 'slop-task'
 
-// Resolve optional Fara files under the user profile, never the current directory.
+// Mirror the Fara9 branch of overnight/llm/task-model.ps1. Resolve relative
+// to this module or the known source tree, never search PATH or an arbitrary
+// working directory for executables when running from an installed skill.
 export function discoverFaraConfig(options={}) {
   const env=options.env??process.env
-  const root=resolve(options.root??env.SLOP_FARA_ROOT??join(homedir(),'.slopdive','models'))
+  const root=resolve(options.root??env.SLOP_FARA_ROOT??
+    (isFile(join(workspace,'overnight/llm/task-model.ps1')) ? workspace : original))
   const baseUrl=endpoint(options),url=new URL(baseUrl)
-  const exePath=resolve(root,options.exePath??env.SLOP_FARA_EXE??'llama-server.exe')
+  const exePath=resolve(root,options.exePath??env.SLOP_FARA_EXE??'overnight/llm/serve/llama/llama-server.exe')
   const modelPath=resolve(root,options.modelPath??env.SLOP_FARA_MODEL_PATH??
-    (env.SLOP_FARA_MODEL?.endsWith('.gguf') ? env.SLOP_FARA_MODEL : 'Fara1.5-9B-Q4_K_M.gguf'))
-  const mmprojPath=resolve(root,options.mmprojPath??env.SLOP_FARA_MMPROJ??'mmproj-Fara1.5-9B-f16.gguf')
+    (env.SLOP_FARA_MODEL?.endsWith('.gguf') ? env.SLOP_FARA_MODEL : 'overnight/roster/fara9/Fara1.5-9B-Q4_K_M.gguf'))
+  const mmprojPath=resolve(root,options.mmprojPath??env.SLOP_FARA_MMPROJ??'overnight/roster/fara9/mmproj-Fara1.5-9B-f16.gguf')
   const model=options.model??alias(env)
   const args=['-m',modelPath,'--alias',model,'-ngl',env.SLOP_FARA_GPU_LAYERS??'99',
     '-c',env.SLOP_FARA_CTX??'16384','-np','2','-fa','on',

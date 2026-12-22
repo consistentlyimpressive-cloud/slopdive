@@ -116,6 +116,7 @@ namespace Slop
         internal static void ClearForDisplayReset()
         {
             mark=null;
+            FrameBuffer.Clear();
             ClearSnapshot();
         }
         internal static void RetireWindow(IntPtr window)
@@ -273,7 +274,154 @@ namespace Slop
                 Check();
                 if(uncovered) CheckUncovered(this);
             }
+            internal void Copy(FrameBuffer buffer,bool uncovered=false)
+            {
+                Check();
+                if(uncovered) CheckUncovered(this);
+                buffer.Copy(Box);
+                Check();
+                if(uncovered) CheckUncovered(this);
+            }
             public Bitmap Buffer() { return new Bitmap(Box.Width,Box.Height,PixelFormat.Format24bppRgb); }
+        }
+
+        [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr window);
+        [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr window,IntPtr dc);
+        [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr dc,int[] header,uint usage,out IntPtr bits,IntPtr section,uint offset);
+        [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr dst,int x,int y,int w,int h,IntPtr src,int sx,int sy,int rop);
+        [DllImport("gdi32.dll")] static extern bool GdiFlush();
+
+        // Exclusive leases, including while GDI+ encodes or scans the pixels.
+        // Never keep a screen DC between captures or share it across threads.
+        internal sealed class FrameBuffer : IDisposable
+        {
+            sealed class Surface : IDisposable
+            {
+                internal IntPtr Handle,Bits;
+                internal readonly Bitmap Image;
+                internal readonly Size Size;
+                internal readonly int Stride;
+
+                internal Surface(Size size)
+                {
+                    Size=size;
+                    Stride=checked((size.Width*3+3)&~3);
+                    int[] header={40,size.Width,-size.Height,1|(24<<16),0,0,0,0,0,0};
+                    Handle=CreateDIBSection(IntPtr.Zero,header,0,out Bits,IntPtr.Zero,0);
+                    try
+                    {
+                        if(Handle==IntPtr.Zero || Bits==IntPtr.Zero) throw new ExternalException("Cannot allocate capture buffer.");
+                        Image=new Bitmap(size.Width,size.Height,Stride,PixelFormat.Format24bppRgb,Bits);
+                    }
+                    catch { Dispose(); throw; }
+                }
+                public void Dispose()
+                {
+                    if(Image!=null) Image.Dispose();
+                    if(Handle!=IntPtr.Zero) DeleteObject(Handle);
+                    Handle=Bits=IntPtr.Zero;
+                }
+            }
+
+            static Surface idle,preview;
+            static FrameBuffer()
+            {
+                AppDomain.CurrentDomain.ProcessExit+=delegate { Clear(); };
+            }
+            internal static void Clear()
+            {
+                using(Interlocked.Exchange(ref idle,null)) { }
+                using(Interlocked.Exchange(ref preview,null)) { }
+            }
+
+            Surface surface;
+            readonly bool sample;
+            internal Bitmap Image { get { return surface.Image; } }
+            internal IntPtr Handle { get { return surface.Handle; } }
+            internal FrameBuffer(Size size,bool sample=false)
+            {
+                this.sample=sample;
+                surface=sample ? Interlocked.Exchange(ref preview,null) : Interlocked.Exchange(ref idle,null);
+                if(surface!=null && surface.Size==size) return;
+                if(surface!=null) surface.Dispose();
+                surface=new Surface(size);
+            }
+
+            internal void Copy(Rectangle box)
+            {
+                IntPtr screen=GetDC(IntPtr.Zero);
+                if(screen==IntPtr.Zero) throw new ExternalException("Cannot acquire the screen.");
+                try { Blit(screen,box); }
+                finally { ReleaseDC(IntPtr.Zero,screen); }
+            }
+            internal void Blit(IntPtr from,Rectangle box)
+            {
+                IntPtr dc=CreateCompatibleDC(from),old=IntPtr.Zero;
+                if(dc==IntPtr.Zero) throw new ExternalException("Cannot initialize screen capture.");
+                try
+                {
+                    old=SelectObject(dc,Handle);
+                    var size=surface.Size;
+                    if(old==IntPtr.Zero || old==(IntPtr)(-1) ||
+                       !(sample ? SetStretchBltMode(dc,3)!=0 && StretchBlt(dc,0,0,size.Width,size.Height,from,
+                                    box.X,box.Y,box.Width,box.Height,0x00cc0020)
+                                : box.Size==size && BitBlt(dc,0,0,size.Width,size.Height,from,box.X,box.Y,0x00cc0020)) ||
+                       !GdiFlush()) throw new ExternalException("Screen capture failed.");
+                }
+                finally
+                {
+                    if(old!=IntPtr.Zero && old!=(IntPtr)(-1)) SelectObject(dc,old);
+                    DeleteDC(dc);
+                }
+            }
+            internal byte[] Sample()
+            {
+                var pixels=new byte[surface.Stride*surface.Size.Height];
+                Marshal.Copy(surface.Bits,pixels,0,pixels.Length);
+                return pixels;
+            }
+            public void Dispose()
+            {
+                var value=Interlocked.Exchange(ref surface,null);
+                if(value==null) return;
+                // Keep at most one idle frame of <=30 MB plus one tiny probe.
+                if(value.Size.Width*(long)value.Size.Height>10000000 ||
+                    (sample ? Interlocked.CompareExchange(ref preview,value,null)
+                            : Interlocked.CompareExchange(ref idle,value,null))!=null) value.Dispose();
+            }
+        }
+
+        internal sealed class PixelProbe
+        {
+            readonly Rectangle box;
+            readonly byte[] pixels;
+            internal PixelProbe(Rectangle box,byte[] pixels) { this.box=box; this.pixels=pixels; }
+            internal bool Same(PixelProbe other)
+            {
+                if(other==null || other.box!=box) return false;
+                for(int i=0;i<pixels.Length;i++)
+                    if(Math.Abs(pixels[i]-other.pixels[i])>=6) return false;
+                return true;
+            }
+        }
+
+        // This hint is never published as a frame or used by explicit pixel
+        // waits. COLORONCOLOR samples without HALFTONE's full-source averaging.
+        internal static PixelProbe Probe(IntPtr host,int pid)
+        {
+            Session.CheckDesktop();
+            if(Desktop.IsSettling(host,pid)) return null;
+            var box=Desktop.Client(host);
+            if(box.Width<=0 || box.Height<=0 || !Desktop.OnDisplays(box)) return null;
+            try
+            {
+                using(var buffer=new FrameBuffer(new Size(128,72),true))
+                {
+                    buffer.Copy(box);
+                    return new PixelProbe(box,buffer.Sample());
+                }
+            }
+            catch(ExternalException) { return null; } // Fall back to comparing UI walks.
         }
 
         sealed class Baseline
@@ -288,10 +436,10 @@ namespace Slop
         {
             mark=null;
             var area=new Region(a,changed);
-            using (var image=area.Buffer())
+            using (var buffer=new FrameBuffer(area.Box.Size))
             {
-                area.Copy(image);
-                mark=new Baseline(area,new Changes(image,area.Box.Location));
+                area.Copy(buffer);
+                mark=new Baseline(area,new Changes(buffer.Image,area.Box.Location));
             }
         }
         static void CheckUncovered(Region area,bool screenshot=false)
@@ -306,16 +454,24 @@ namespace Slop
             if(cover!=IntPtr.Zero)
                 throw new Exception("Client covered by window "+cover+". Inspect the obstruction before retrying.");
         }
+        // A frame can still map coordinates after input, but its pixels can
+        // only answer an ordinary read made before the next dispatch.
+        static bool NeedsLiveText(Map a,bool changed,bool guard)
+        {
+            return changed || guard || Opt.Flag(a,"fresh") ||
+                (a.ContainsKey("frame") && !Desktop.HasUntouchedFrame(frame));
+        }
         public static object Text(Map a,bool changed)
         {
-            var area=new Region(a,changed);
-            bool retained=a.ContainsKey("frame") && area.Target!=IntPtr.Zero && !changed && Desktop.HasFrame(frame);
-            using (var image=retained ? Desktop.CopyFrame(frame,area.Target,area.Box) : area.Buffer())
+            bool guard=Opt.Flag(a,"uncovered");
+            bool live=NeedsLiveText(a,changed,guard);
+            var area=new Region(a,live);
+            bool retained=a.ContainsKey("frame") && area.Target!=IntPtr.Zero && !live;
+            using (var buffer=retained ? null : new FrameBuffer(area.Box.Size))
+            using (var image=retained ? Desktop.CopyFrame(frame,area.Target,area.Box) : null)
             {
-                bool guard=a.ContainsKey("uncovered") && (bool)a["uncovered"];
-                if(guard) CheckUncovered(area);
-                if(!retained) area.Copy(image);
-                var result=ReadText.Read(image,area.Box,a);
+                if(!retained) area.Copy(buffer,guard);
+                var result=ReadText.Read(image ?? buffer.Image,area.Box,a);
                 area.Check();
                 if(guard) CheckUncovered(area);
                 return result;
@@ -325,7 +481,7 @@ namespace Slop
         // Box can be larger, for example around a hollow shape.
         internal sealed class Spot
         {
-            internal int X,Y,Area;
+            internal int X,Y,Area,Rank;
             internal Rectangle Box;
             internal string Text;
         }
@@ -371,28 +527,52 @@ namespace Slop
 
         // Capture the client and publish it as a 1:1 frame without encoding an
         // image. Return the requested part of the same pixels.
-        static Bitmap Observe(Region area,Rectangle part)
+        static Bitmap Observe(Region area,Rectangle part,FrameBuffer buffer)
         {
             DwmFlush();
-            var full=area.Buffer();
-            try
+            Session.CheckDisplay();
+            VerifyLive(area);
+            area.Copy(buffer);
+            VerifyLive(area);
+            var full=buffer.Image;
+            // There is no JPEG for a later refresh to compare with.
+            Publish(area,full,new Changes(full,area.Box.Location),full.Size,new byte[0]);
+            if(part==area.Box) return null; // Caller borrows the buffer directly.
+            part.Offset(-area.Box.X,-area.Box.Y);
+            return full.Clone(part,full.PixelFormat);
+        }
+
+        static string Label(object raw)
+        {
+            string text=raw as string;
+            text=text==null ? "" : string.Join(" ",text.Split((char[])null,StringSplitOptions.RemoveEmptyEntries));
+            if(text.Length==0) throw new Exception("Expected visible text.");
+            return text;
+        }
+        // Several equally good matches are a tie. Never guess between them.
+        static bool Tied(List<Spot> spots) { return spots.Count(spot=>spot.Rank==spots[0].Rank)>1; }
+
+        // One OCR pass for a whole panel: every requested label, or its lines as
+        // compact [text,x,y] rows. Both use the published frame.
+        static Map Panel(string[] texts,List<Spot>[] spots,List<Spot> rows,int limit)
+        {
+            var result=new Map{{"found",texts.Length==0 ? rows.Count!=0 : spots.All(s=>s.Count!=0 && !Tied(s))},{"source","ocr"},
+                {"frame",frame},{"width",pixels.Width},{"height",pixels.Height}};
+            if(texts.Length!=0)
             {
-                Session.CheckDisplay();
-                VerifyLive(area);
-                area.Copy(full);
-                VerifyLive(area);
-                // There is no JPEG for a later refresh to compare with.
-                Publish(area,full,new Changes(full,area.Box.Location),full.Size,new byte[0]);
-                if(part!=area.Box)
+                result["targets"]=texts.Select((text,i)=>
                 {
-                    part.Offset(-area.Box.X,-area.Box.Y);
-                    return full.Clone(part,full.PixelFormat);
-                }
-                var whole=full;
-                full=null;
-                return whole;
+                    bool found=spots[i].Count!=0 && !Tied(spots[i]);
+                    var row=new Map{{"target",text},{"found",found}};
+                    if(found) foreach(var pair in InFrame(spots[i][0])) row[pair.Key]=pair.Value;
+                    else if(spots[i].Count!=0) row["candidates"]=spots[i].Take(6).Select(InFrame).ToList();
+                    return row;
+                }).ToList();
+                return result;
             }
-            finally { if(full!=null) full.Dispose(); }
+            result["rows"]=rows.Take(limit).Select(InFrame).Select(p=>new[]{p["text"],p["x"],p["y"]}).ToList();
+            if(rows.Count>limit) result["more"]=rows.Count-limit;
+            return result;
         }
 
         // Locate text, a color or a remembered icon without input. The result
@@ -400,8 +580,8 @@ namespace Slop
         internal static void FindVisual(Map a,Map response)
         {
             if(Live.Active) throw new Exception("findVisual needs a snapshot session.");
-            bool ocr=a.ContainsKey("text"),blob=a.ContainsKey("color"),icon=a.ContainsKey("icon");
-            if((ocr ? 1 : 0)+(blob ? 1 : 0)+(icon ? 1 : 0)!=1) throw new Exception("Choose one of text, color or icon.");
+            bool panel=a.ContainsKey("labels"),ocr=panel || a.ContainsKey("text"),blob=a.ContainsKey("color"),icon=a.ContainsKey("icon");
+            if((ocr ? 1 : 0)+(blob ? 1 : 0)+(icon ? 1 : 0)!=1 || (panel && a.ContainsKey("text"))) throw new Exception("Choose one of text, color or icon.");
             bool unique=a.ContainsKey("unique") && (bool)a["unique"];
             var area=ClientRegion(Desktop.Window(a));
             bool latest=IsLatest(a,area),reuse=latest && Desktop.HasUntouchedFrame(frame);
@@ -413,12 +593,17 @@ namespace Slop
             var scan=a.ContainsKey("region") ? SearchRegion(a,area,latest) : crop;
             if(scan.Width<=0 || scan.Height<=0) throw new Exception("Empty search region.");
             // Reject bad options before a new frame replaces the caller's.
-            string text=null,name=null;
+            string name=null;
+            string[] texts=null;
+            int limit=60;
+            var rows=panel ? new List<Spot>() : null;
             var rule=new ColorRule();
             if(ocr)
             {
-                text=string.Join(" ",Opt.Str(a,"text").Split((char[])null,StringSplitOptions.RemoveEmptyEntries));
-                if(text.Length==0) throw new Exception("Expected visible text.");
+                var labels=panel ? a["labels"] as System.Collections.IList : new object[]{Opt.Str(a,"text")};
+                if(labels==null || labels.Count>20) throw new Exception("Expected up to 20 labels.");
+                texts=labels.Cast<object>().Select(Label).ToArray();
+                if(panel) limit=Opt.Num(a,"limit",1,200,60);
                 if(scan.Width<16 || scan.Height<16) throw new Exception("OCR region too small. Search at least 16 by 16 pixels.");
             }
             else if(blob) rule.Seed(a,area,scan);
@@ -426,10 +611,13 @@ namespace Slop
 
             // An icon patch extends beyond a region that only holds its point.
             var part=icon ? view : scan;
-            List<Spot> spots;
-            using(var image=reuse ? Desktop.CopyFrame(frame,area.Target,part) : Observe(area,part))
+            List<Spot> spots=null;
+            List<Spot>[] matches=null;
+            using(var buffer=reuse ? null : new FrameBuffer(area.Box.Size))
+            using(var copy=reuse ? Desktop.CopyFrame(frame,area.Target,part) : Observe(area,part,buffer))
             {
-                if(ocr) spots=ReadText.Find(image,scan,text);
+                var image=copy ?? buffer.Image;
+                if(ocr) matches=ReadText.Find(image,scan,texts,rows);
                 else if(icon) spots=Desktop.FindPatch(name,area,image,view,scan);
                 else
                 {
@@ -441,7 +629,9 @@ namespace Slop
                 }
             }
             area.Check();
-            bool several=spots.Count>1,found=spots.Count>0 && !(unique && several);
+            if(panel) { response["findVisual"]=Panel(texts,matches,rows,limit); return; }
+            if(ocr) spots=matches[0];
+            bool several=ocr ? spots.Count>1 && Tied(spots) : spots.Count>1,found=spots.Count>0 && !(unique && several);
             var result=new Map{{"found",found},{"source",ocr ? "ocr" : blob ? "blob" : "icon"}};
             if(found) foreach(var pair in InFrame(spots[0])) result[pair.Key]=pair.Value;
             result["frame"]=frame;
@@ -472,12 +662,13 @@ namespace Slop
             bool waitForText=output=="ocr" && Opt.Str(a,"title","").Length!=0;
             var clock=Stopwatch.StartNew();
             DwmFlush();
-            using (var current=region.Buffer())
+            using (var buffer=new FrameBuffer(region.Box.Size))
             {
+                var current=buffer.Image;
                 var poll=new Changes.Poll(current.Size,region.Box.Location);
                 while (true)
                 {
-                    region.Copy(current);
+                    region.Copy(buffer);
                     var next=poll.Sample(current);
                     var diff=baseline.Grid.Diff(next);
                     if (diff.IsEmpty) previous=null;
@@ -519,7 +710,7 @@ namespace Slop
                                 if (output=="shot")
                                 {
                                     results.Add(details);
-                                    return Encode(a,area,part ?? current,false,part==null ? next : null);
+                                    return Encode(a,area,part ?? current,false,part==null ? next : null,buffer:part==null ? buffer : null);
                                 }
                                 var reading=ReadText.Read(part ?? current,area.Box,a);
                                 area.Check();
@@ -557,15 +748,15 @@ namespace Slop
         {
             internal readonly Region Area;
             internal readonly Changes Grid;
-            internal Bitmap Image;
+            internal FrameBuffer Buffer;
             readonly long captured;
-            internal Settled(Region area,Bitmap image,Changes grid,long time)
+            internal Settled(Region area,FrameBuffer buffer,Changes grid,long time)
             {
-                Area=area; Image=image; Grid=grid; captured=time;
+                Area=area; Buffer=buffer; Grid=grid; captured=time;
             }
             internal bool Matches(Map a)
             {
-                if(Image==null || !a.ContainsKey("window") || a.ContainsKey("control") ||
+                if(Buffer==null || !a.ContainsKey("window") || a.ContainsKey("control") ||
                    Opt.Str(a,"crop","full")!="client" || Desktop.Window(a)!=Area.Target) return false;
                 Area.Check();
                 if(Desktop.IsSettling(Area.Target,Area.Pid))
@@ -577,7 +768,7 @@ namespace Slop
             }
             public void Dispose()
             {
-                if(Image!=null) { Image.Dispose(); Image=null; }
+                if(Buffer!=null) { Buffer.Dispose(); Buffer=null; }
             }
         }
 
@@ -590,10 +781,10 @@ namespace Slop
             var area=new Region(new Map{{"window",host.ToInt32()},{"crop","client"}},true);
             Changes previous=null;
             long since=0;
-            var image=area.Buffer();
+            var buffer=new FrameBuffer(area.Box.Size);
             try
             {
-                var poll=new Changes.Poll(image.Size,area.Box.Location);
+                var poll=new Changes.Poll(buffer.Image.Size,area.Box.Location);
                 while(true)
                 {
                     area.Check();
@@ -601,9 +792,9 @@ namespace Slop
                     long captured=0;
                     if(!Desktop.IsSettling(host,area.Pid))
                     {
-                        area.Copy(image);
+                        area.Copy(buffer);
                         captured=Stopwatch.GetTimestamp();
-                        next=poll.Sample(image);
+                        next=poll.Sample(buffer.Image);
                         if(Desktop.IsSettling(host,area.Pid)) next=null;
                     }
                     long now=clock.ElapsedMilliseconds;
@@ -612,8 +803,8 @@ namespace Slop
                     else if(now-since>=quiet && Desktop.Foreground()==host)
                     {
                         if(!beforeShot) return null;
-                        var result=new Settled(area,image,next,captured);
-                        image=null; // Ownership moves to Session.Execute until its finally block.
+                        var result=new Settled(area,buffer,next,captured);
+                        buffer=null; // Ownership moves to Session.Execute until its finally block.
                         return result;
                     }
                     if(now>=ms) break;
@@ -624,7 +815,7 @@ namespace Slop
                     Session.Pause((int)Math.Min(ms-now,delay));
                 }
             }
-            finally { if(image!=null) image.Dispose(); }
+            finally { if(buffer!=null) buffer.Dispose(); }
             throw new TimeoutException("Window did not settle. Inspect the current result before continuing.");
         }
 
@@ -636,9 +827,38 @@ namespace Slop
             CheckUncovered(area,true);
         }
 
+        // GDI+ Clone alone can still reference the external DIB. A raw BitBlt
+        // bypasses copy-on-write. Keep independent pixels for consumers that
+        // can outlive the lease (retained frame and asynchronous clipboard).
+        [DllImport("kernel32.dll",EntryPoint="RtlMoveMemory")]
+        static extern void CopyMemory(IntPtr to,IntPtr from,UIntPtr length);
+        static Bitmap Detached(Bitmap image)
+        {
+            var box=new Rectangle(Point.Empty,image.Size);
+            var copy=new Bitmap(box.Width,box.Height,PixelFormat.Format24bppRgb);
+            try
+            {
+                var src=image.LockBits(box,ImageLockMode.ReadOnly,copy.PixelFormat);
+                try
+                {
+                    var dst=copy.LockBits(box,ImageLockMode.WriteOnly,copy.PixelFormat);
+                    try
+                    {
+                        if(src.Stride==dst.Stride && src.Stride>0)
+                            CopyMemory(dst.Scan0,src.Scan0,(UIntPtr)(src.Stride*box.Height));
+                        else for(int row=0;row<box.Height;row++)
+                            CopyMemory(IntPtr.Add(dst.Scan0,row*dst.Stride),IntPtr.Add(src.Scan0,row*src.Stride),(UIntPtr)(box.Width*3));
+                    }
+                    finally { copy.UnlockBits(dst); }
+                }
+                finally { image.UnlockBits(src); }
+                return copy;
+            }
+            catch { copy.Dispose(); throw; }
+        }
         static void CopyBitmapToClipboard(Bitmap bmp, Action onDispatch)
         {
-            var clone=(Bitmap)bmp.Clone();
+            var clone=Detached(bmp);
             ClipboardWriter.Write(delegate { return clone; },null,null,onDispatch,clone);
         }
 
@@ -711,7 +931,7 @@ namespace Slop
             if(settled!=null)
             {
                 if(!save && !copy && settled.Matches(a))
-                    return Encode(a,settled.Area,settled.Image,false,settled.Grid,showGrid);
+                    return Encode(a,settled.Area,settled.Buffer.Image,false,settled.Grid,showGrid,settled.Buffer);
                 settled.Dispose();
             }
             var area=new Region(a,changed,verified);
@@ -724,10 +944,11 @@ namespace Slop
                 if(!client.Box.Contains(area.Box))
                     throw new Exception("PNG crop must be inside the foreground client.");
             }
-            using (var full=area.Buffer())
+            using (var buffer=new FrameBuffer(area.Box.Size))
             {
+                var full=buffer.Image;
                 if(save) RequireForeground(client);
-                area.Copy(full,evidence);
+                area.Copy(buffer,evidence);
                 if(save || copy)
                 {
                     var result=new Map{{"width",full.Width},{"height",full.Height}};
@@ -743,7 +964,7 @@ namespace Slop
                     }
                     results.Add(result);
                 }
-                return Encode(a,area,full,a.ContainsKey("frame") && !a.ContainsKey("x"),showGrid:showGrid);
+                return Encode(a,area,full,a.ContainsKey("frame") && !a.ContainsKey("x"),showGrid:showGrid,buffer:buffer);
             }
         }
         static void GridLabel(Graphics g,Font font,Brush chip,Brush ink,StringFormat format,
@@ -876,7 +1097,9 @@ namespace Slop
         static void Publish(Region area,Bitmap full,Changes grid,Size view,byte[] digest)
         {
             var next=new Baseline(area,grid);
-            Desktop.NoteFrame(frame+1,area.Target,area.Pid,area.Bounds,area.Box,full);
+            // NoteFrame retains only window views of at most ten million pixels.
+            using(var retained=area.Target!=IntPtr.Zero && (long)full.Width*full.Height<=10000000 ? Detached(full) : null)
+                Desktop.NoteFrame(frame+1,area.Target,area.Pid,area.Bounds,area.Box,retained ?? full);
             lastDigest=digest;
             owner=area.Target;
             ownerBounds=area.Bounds;
@@ -887,7 +1110,60 @@ namespace Slop
             ++frame;
         }
 
-        static object Encode(Map a,Region area,Bitmap full,bool refresh,Changes grid=null,bool showGrid=false)
+        [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+        [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+        [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc,IntPtr item);
+        [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr item);
+        [DllImport("gdi32.dll")] static extern int SetStretchBltMode(IntPtr dc,int mode);
+        [DllImport("gdi32.dll")] static extern bool SetBrushOrgEx(IntPtr dc,int x,int y,IntPtr previous);
+        [DllImport("gdi32.dll")] static extern bool StretchBlt(IntPtr to,int x,int y,int w,int h,IntPtr from,int fx,int fy,int fw,int fh,int rop);
+
+        // HALFTONE averages every source pixel, so small text survives, at a
+        // fraction of the time that GDI+ needs for bicubic filtering.
+        static bool Halftone(Bitmap full,Bitmap small,FrameBuffer buffer)
+        {
+            IntPtr image=IntPtr.Zero,from=IntPtr.Zero,old=IntPtr.Zero;
+            using(var g=Graphics.FromImage(small))
+            {
+                IntPtr to=g.GetHdc();
+                try
+                {
+                    image=buffer==null ? full.GetHbitmap() : buffer.Handle;
+                    from=CreateCompatibleDC(to);
+                    if(image==IntPtr.Zero || from==IntPtr.Zero) return false;
+                    old=SelectObject(from,image);
+                    return old!=IntPtr.Zero && old!=(IntPtr)(-1) && SetStretchBltMode(to,4)!=0 && SetBrushOrgEx(to,0,0,IntPtr.Zero) &&
+                        StretchBlt(to,0,0,small.Width,small.Height,from,0,0,full.Width,full.Height,0x00CC0020);
+                }
+                finally
+                {
+                    if(old!=IntPtr.Zero && old!=(IntPtr)(-1)) SelectObject(from,old);
+                    if(from!=IntPtr.Zero) DeleteDC(from);
+                    if(buffer==null && image!=IntPtr.Zero) DeleteObject(image);
+                    g.ReleaseHdc(to);
+                }
+            }
+        }
+        static Bitmap Shrink(Bitmap full,int w,int h,FrameBuffer buffer=null)
+        {
+            var small=new Bitmap(w,h,PixelFormat.Format24bppRgb);
+            try
+            {
+                bool done=false;
+                try { done=Halftone(full,small,buffer); }
+                catch(ExternalException) { } // Out of GDI handles. The slower filter still works.
+                if(!done) using(var g=Graphics.FromImage(small))
+                {
+                    g.InterpolationMode=InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode=PixelOffsetMode.HighQuality;
+                    g.DrawImage(full,new Rectangle(0,0,w,h));
+                }
+                return small;
+            }
+            catch { small.Dispose(); throw; }
+        }
+
+        static object Encode(Map a,Region area,Bitmap full,bool refresh,Changes grid=null,bool showGrid=false,FrameBuffer buffer=null)
         {
             Rectangle r=area.Box;
             int max = Opt.Num(a,"max",128,4096,refresh ? Math.Max(pixels.Width,pixels.Height) : 1440);
@@ -895,18 +1171,10 @@ namespace Slop
             int w = Math.Max(1,(int)Math.Round(scale * r.Width)), h = Math.Max(1,(int)Math.Round(scale * r.Height));
             bool marks=a.ContainsKey("marks") && (bool)a["marks"];
             // Keep full pristine for change detection and visual memory, even at 1:1.
-            using (var small = scale < 1 ? new Bitmap(w,h,PixelFormat.Format24bppRgb) : showGrid || marks ? (Bitmap)full.Clone() : null)
+            using (var small = scale < 1 ? Shrink(full,w,h,buffer) : showGrid || marks ? (Bitmap)full.Clone() : null)
             using (var encoded = new MemoryStream())
             using (var options = new EncoderParameters(1))
             {
-                if (scale < 1)
-                using (var g = Graphics.FromImage(small))
-                {
-                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                    g.SmoothingMode=SmoothingMode.HighQuality;
-                    g.DrawImage(full, new Rectangle(0,0,w,h));
-                }
                 if (showGrid) DrawGrid(small);
                 if(marks) DrawMarks(small,a,area,grid=grid ?? new Changes(full,r.Location));
                 Session.Check();

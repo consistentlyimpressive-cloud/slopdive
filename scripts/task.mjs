@@ -7,7 +7,7 @@ import {setTimeout as pause} from 'node:timers/promises'
 import {verifyAction,requiresFreshTarget} from './verify-action.mjs'
 import {createRecovery} from './task-recovery.mjs'
 
-// Byte-identical to the benchmarked prompt (the
+// Byte-identical to the benchmarked prompt (overnight/llm/task/alias2.txt: the
 // decode-lane alias.txt plus two rules; 66/68 vs 65/68 on the shared bench).
 export const taskSystem='You operate one Windows app through Slop. Given the goal and controls, then updates, return exactly ONE next command:\nclick ID\nfill ID text\nkey keys\ndone\nask question\n\nIDs are uppercase letter codes. Copy only enabled IDs from the controls. Match names exactly. Never guess. Ask when the requested control is missing instead of choosing a similar option. Fill only Edit controls, directly, with unquoted literal text. Example: to type \"meet at noon\" in Edit ZZ, reply fill ZZ meet at noon\nFor lookup, fill just the identifier before submitting the search. To send a message, select the intended conversation first, fill the matching Edit, then press Return using key enter. Follow exact button requests. Reply done as soon as the requested result is visible.\nClick a CheckBox only to change it: leave it alone if it already has the requested On or Off state. Reply done only after every part of the goal is finished.'
 
@@ -621,7 +621,7 @@ export async function runTask(spec,{send,scan:read=send,watch,choose,model,signa
   }
   try {
     if(!await model.ready(signal))
-      throw Object.assign(Error('The local task model is not running at '+model.base+'. See references/task.md to start a local server.'),{outcome:'unavailable'})
+      throw Object.assign(Error('The local task model is not running at '+model.base+'. Start it with overnight\\llm\\task-model.ps1 (see references/task.md).'),{outcome:'unavailable'})
     if(model.supportsFreeform && !await model.supportsFreeform(signal)){
       review({code:'plan-required',reason:'Use a guarded look and an explicit hybrid plan or verified objective. No input ran.'})
       info.ms=Math.round(now()-started)

@@ -14,15 +14,6 @@ namespace Slop
     {
         sealed class ScreenDib : IDisposable
         {
-            [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hwnd);
-            [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hwnd,IntPtr dc);
-            [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
-            [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr dc,int[] header,uint usage,out IntPtr bits,IntPtr section,uint offset);
-            [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc,IntPtr bitmap);
-            [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr dst,int x,int y,int w,int h,IntPtr src,int sx,int sy,int op);
-            [DllImport("gdi32.dll")] static extern bool GdiFlush();
-            [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr obj);
-            [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
             IntPtr screen,dc,dib,bits,old;
             readonly Rectangle rect;
             internal readonly int[] data;
@@ -53,11 +44,21 @@ namespace Slop
                 Blit(rect.X,rect.Y,rect.Width,rect.Height);
                 Marshal.Copy(bits,data,0,data.Length);
             }
-            internal int Pixel(int x,int y)
+            // A trail may briefly obscure the point. Start every attempt with
+            // a new scan, including the rest of the region for possible rivals.
+            internal bool Confirm(Blob blob,ColorRule rule,bool unique,Action wait)
             {
+                int x=blob.X,y=blob.Y;
                 if(!rect.Contains(x,y)) throw new Exception("Target outside search region.");
-                Blit(x,y,1,1);
-                return Marshal.ReadInt32(bits);
+                int point=(y-rect.Top)*rect.Width+x-rect.Left;
+                for(int attempt=0;;attempt++)
+                {
+                    Grab();
+                    int center=data[point];
+                    if(rule.Confirms(data,rect,blob,unique,Overlay.Recordable)) return true;
+                    if(attempt>=4 || !Overlay.Recordable || rule.Matches(center) || !TrailTint(center)) return false;
+                    wait();
+                }
             }
             // The finder modifies only data. This view borrows the unmodified
             // top-down DIB until the next blit and must be disposed before it.
@@ -76,9 +77,17 @@ namespace Slop
             }
         }
 
+        [DllImport("user32.dll")] static extern bool GetCursorPos(out Point cursor);
+        static bool TrailTint(int c)
+        {
+            int r=(c>>16)&255,g=(c>>8)&255,b=c&255;
+            return g>=105 && g*2>=b && g>r+18 && b>r && b>=75;
+        }
+
         struct Blob
         {
             internal int X,Y,Count;
+            internal bool HasPress;
             internal Rectangle Box;
             internal bool Near(Blob b)
             {
@@ -107,8 +116,9 @@ namespace Slop
             internal int rgb,tol,min;
             int[] queue;
             int[] data;
-            int tail,visited;
+            int tail,visited,press;
             Blob best,rival;
+            Rectangle hotspot;
             // Another component is at least half as large. Reliable only
             // after a unique search, which samples finely enough to see it.
             internal bool Ambiguous { get { return best.Count>0 && rival.Count*2>=best.Count; } }
@@ -153,11 +163,18 @@ namespace Slop
                     if(k<data.Length-w) Visit(k+w);
                 }
                 if(tail<min) return;
+                // Ignore only an entire small trail-colored sprite. Cutting a
+                // hole out of a larger blob could split it or move its centroid.
+                if(!hotspot.IsEmpty && hotspot.Contains(r.X+left,r.Y+top) &&
+                    hotspot.Contains(r.X+right,r.Y+bottom)) return;
                 // Preserve raster-order ties regardless of which seed was found first.
                 bool smaller=tail<best.Count || (tail==best.Count && earliest>=first);
                 if(smaller && tail<=rival.Count) return;
                 var blob=Shape(r,left,top,right,bottom,(int)(sx/tail),(int)(sy/tail));
                 if(smaller) { rival=blob; return; }
+                // The flood queue still holds precisely this component. A
+                // matching pixel inside a hole may belong to a different one.
+                blob.HasPress=press>=0 && Array.IndexOf(queue,press,0,tail)>=0;
                 rival=best;
                 first=earliest;
                 best=blob;
@@ -182,8 +199,21 @@ namespace Slop
                 return blob;
             }
 
-            internal Blob? Find(int[] buffer,Rectangle r,int seed,bool unique)
+            internal bool Confirms(int[] buffer,Rectangle r,Blob target,bool unique,bool recordable)
             {
+                if(!r.Contains(target.X,target.Y)) return false;
+                int point=(target.Y-r.Top)*r.Width+target.X-r.Left;
+                Point? cursor=recordable && !unique ? new Point(target.X,target.Y) : (Point?)null;
+                var current=Find(buffer,r,-1,unique,cursor,point);
+                return current.HasValue && current.Value.HasPress && target.Near(current.Value) &&
+                    (!unique || !Ambiguous);
+            }
+
+            internal Blob? Find(int[] buffer,Rectangle r,int seed,bool unique,Point? cursor=null,int pressPoint=-1)
+            {
+                press=pressPoint;
+                hotspot=cursor.HasValue && TrailTint(rgb)
+                    ? new Rectangle(cursor.Value.X-10,cursor.Value.Y-10,21,21) : Rectangle.Empty;
                 data=buffer;
                 // Targets are small. Do not reserve a queue as large as the client.
                 if(queue==null) queue=new int[Math.Min(65536,data.Length)];
@@ -340,7 +370,9 @@ namespace Slop
                     VerifyLive(area);
                     if(guarded) RequireFrame(a);
                     dib.Grab();
-                    var b=rule.Find(dib.data,scan,-1,unique);
+                    Point cursor;
+                    Point? hotspot=Overlay.Recordable && !unique && GetCursorPos(out cursor) ? cursor : (Point?)null;
+                    var b=rule.Find(dib.data,scan,-1,unique,hotspot);
                     if(unique && rule.Ambiguous) throw new Exception("Multiple comparable targets. Narrow the region.");
                     long now=clock.ElapsedMilliseconds;
                     if(now>=ms) break;
@@ -358,12 +390,13 @@ namespace Slop
                         // same capture when it covers the entire client.
                         bool full=scan==area.Box;
                         VerifyLive(area);
-                        using(var image=full ? dib.View() : area.Buffer())
+                        using(var buffer=full ? null : new FrameBuffer(area.Box.Size))
+                        using(var image=full ? dib.View() : null)
                         {
-                            if(!full) area.Copy(image);
+                            if(!full) area.Copy(buffer);
                             try
                             {
-                                if(ReadText.Read(image,area.Box,query,deadline:deadline).lines.Count>0)
+                                if(ReadText.Read(image ?? buffer.Image,area.Box,query,deadline:deadline).lines.Count>0)
                                 { report["reason"]="untilText"; return; }
                             }
                             catch(TimeoutException) { report["reason"]="deadline"; return; }
@@ -401,7 +434,7 @@ namespace Slop
                           Stopwatch clock,int ms,Map report,Func<int,int,bool> stop,Action onDispatch)
         {
             var click=new Map{{"op","click"},{"x",b.X},{"y",b.Y}};
-            Input.Run(click,delegate {
+            Action guard=delegate {
                 Session.CheckDisplay();
                 VerifyLive(area);
                 if(guarded) RequireFrame(a);
@@ -412,9 +445,11 @@ namespace Slop
                     report["reason"]="deadline";
                     throw new TimeoutException("Reflex deadline reached before press.");
                 }
-            },stop,delegate {
-                // Hover can remove the candidate. Only this pixel was consumed.
-                if(!rule.Matches(dib.Pixel(b.X,b.Y)))
+            };
+            Input.Run(click,guard,stop,delegate {
+                // A recorded cursor can cover the target after the pointer
+                // moves. A real disappearance or persistent occlusion fails shut.
+                if(!dib.Confirm(b,rule,Opt.Flag(a,"unique"),delegate { Session.Pause(8); guard(); }))
                     throw new Exception("Reflex target changed before press.");
             },onDispatch);
         }

@@ -1,4 +1,4 @@
-﻿# Macro reference (SlopDive v5.2.0)
+﻿# Macro reference (SlopDive v5.3.0)
 
 Call `desktop` with `command:"macro"`. Put `session`, `keepSession`, `finish`, `resume`, `replace`, `format` and `jit` at the envelope. A new macro session stays open across calls by default until `finish:true`, `command:"stop"`, or an explicit `keepSession:false` (with an automatic 90s idle release failsafe). A retained session owns desktop control.
 
@@ -12,10 +12,25 @@ Call `desktop` with `command:"macro"`. Put `session`, `keepSession`, `finish`, `
 - For wheel input use `{"op":"scroll","direction":"up","times":6}` with `up`, `down`, `left` or `right` and optional `amount` (1–1000 ticks, default 3). You can instead pass signed `dx` and/or `dy` in wheel ticks (−1000 to 1000, positive right/down). Both forms accept `times` from 1 to 20.
 - `fillForm` maps labels to strings for edits and combos, booleans for radios and checkboxes, or objects with `value` and `format`. Formats include `card16`, `expiry`, `phoneUS`, `dateDMY` and `dateMDY`. Common variants of a label, such as CVC for Security code or ZIP for Postal code, bind only to a single clear match and appear as `~` rows. Billing never matches shipping, and numbers must agree. Use `fill` with `multiline:true` for a verified multiline editor. Use `type` or `paste` at the focused caret. Use `key` with `keys` for a single chord, `scroll` for wheel input and `filePick` for authorized files.
 - For fast insertion of large or multiline blocks, use `{"op":"paste","text":"<!doctype html>\n<p>Hello</p>"}`. The optional `target` or `control` must identify the focused writable editor. Omit both to use the unique focused editor. `value` is an alias for `text`. Supply 1–65,536 UTF-16 code units. Tabs and template expressions stay literal, and line breaks become CRLF. This replaces the Windows clipboard and sends Ctrl+V once. Bare `{"op":"paste"}` uses the existing clipboard. Inspect the result before retrying an uncertain paste.
-- `wait` delays. `waitFor` polls a target or title and accepts `untilText` as an alias for `target`. Use `assert` inline or `verify` at the end with optional polling `ms`. Checks include `fieldEquals`, `textNear`, `anyTextIncludes`, `titleIncludes`, `controlExists` and `controlAbsent`. For `textNear`, supply a unique label in `name` and the expected adjacent value in `value`.
+- `wait` delays. `waitFor` polls a target or title and accepts `untilText` as an alias for `target`. Use `assert` inline or `verify` at the end with optional polling `ms`. Checks include `fieldEquals`, `textNear`, `anyTextIncludes`, `titleIncludes`, `controlExists` and `controlAbsent`. For `textNear`, supply a unique label in `name` and the expected adjacent value in `value`. `fieldEquals` takes a `name` or a `control` ID.
+- Add `visualFallback:true` to `waitFor` to also look for `untilText` on screen, with an optional `region`. It sends no input and returns the frame and point as `findVisual`. It cannot be used with `absent`.
+- `drag` moves from `target` (or `control`) to the label in `value`, or by `dx` and `dy` pixels. With `x` and `y` it starts at a point in `frame`, or in the latest frame of the same session. `button` and `ms` are optional. `visualFallback:true` finds both labels on screen if UI Automation does not list them. A drag never commits.
 
 ```json
 {"command":"macro","finish":true,"macro":{"window":10,"scope":"window","steps":[{"op":"fillForm","fields":{"Title":"Design review","Owner":"Ari","Notify":false}},{"op":"assert","type":"fieldEquals","name":"Title","value":"Design review","ms":1200}]}}
+```
+
+## Qt and other native apps
+
+Inspect the rows first. They are cheaper than a shot, and inputs work by `control` even if they have no name.
+
+- An unnamed input with one clear text label to its left gets that text as `label` (`16 e "" label="Size" ="1.0"`). Use it as a target for `fill`, `fillForm` and `fieldEquals`. The match must be exact and appears as a `~` row with `source="label"`. If two inputs share a label, neither gets it. Labels never name a commit and are not used on web pages.
+- `type` and `paste` clear their own `unverified` mark if the same focused field then holds that text (plain decimal formatting such as `40` → `40.0` is accepted in fully scanned native apps, never for leading-zero codes, 13+ digit numbers, private fields, or any web page, which still need `fieldEquals`).
+- An open mark covers its own window. Elsewhere in the same process it only blocks commits, and Enter if the window lists one. If the field has no readable value and the window shows no commit or document, Enter works, and a frame click works if Slop can read that line and finds no commit on it. Browsers keep the full block everywhere.
+- A macro continues in a popup that its own input opened in the same process, and returns to the parent when Enter, a click or a selection closes it. Act on the popup before you send Enter. Enter is refused if the popup lists a commit, so click that by its exact name. Browser popups still stop the macro.
+
+```json
+{"command":"macro","session":"SESSION","macro":{"window":10,"scope":"window","steps":[{"op":"key","keys":"shift+space"},{"op":"type","text":"Transform"},{"op":"key","keys":"enter"},{"op":"fillForm","fields":{"Size":"0.5"}}]}}
 ```
 
 ## Pixels and patterns
@@ -34,7 +49,7 @@ Retain a shot, then use the returned session and frame in a separate call. Repla
 
 Use `findVisual` for a canvas, PDF or creative app that has no matching row. Give exactly one of these:
 
-- `text` finds words on screen, ignoring case.
+- `text` finds words on screen, ignoring case. An exact match wins. Without one, 1, l and I count as the same character, so do 0 and O, and spaces are ignored.
 - `color` finds a solid area. Use a name or `#RRGGBB`, with optional `tol` (4–80) and `minArea` in pixels.
 - `icon` finds a saved image patch, even if it moved. Save it once per session from a shot with `{"command":"run","actions":[{"op":"remember","window":10,"target":"gear","frame":7,"x":420,"y":260}]}`. Then use `"icon":"gear"`.
 
@@ -45,6 +60,12 @@ Limit the search with `region` as [x,y,width,height]. Pass `frame` to search the
 ```
 
 If `found` is true, click the returned `frame`, `x` and `y` in the next macro. Only the latest frame is valid. A new shot or search replaces it.
+
+To read a whole panel at once, give `ocr` a `region`. It returns a clickable `frame` and compact `[text,x,y]` rows. Add `target` with up to 20 labels to get only their points. A label with several equal matches returns `candidates`.
+
+```json
+{"command":"macro","session":"SESSION","macro":{"window":10,"steps":[{"op":"ocr","region":[900,80,380,600],"target":["Size","Center X"]}]}}
+```
 
 To do both in one step, add `visualFallback:true` to a named click. Slop tries UI Automation first. If no control matches, it looks for that text on screen and clicks a single match. The result lists that click as a `~` row with its `source`. Several matches, none, or only part of a longer word click nothing. Slop reads the whole line again before it clicks, and an unreadable line stops it. It is refused for commits such as Pay, Send or Delete.
 
@@ -95,7 +116,7 @@ Workflows last until the process exits. Set `SLOP_JIT_PATH` to a file path to ke
 
 ## Output
 
-Dense MCP rows start with an `@w` window header and JSON-quoted labels and values. Codes include e (edit), b (button), c (checkbox), r (radio), o (combo), l (link) and t (text). Flags show offscreen (^), disabled (-), read-only (!), focused (*) and truncated (~). Use envelope `format:"json"` for structured rows. Programmatic `connect()` defaults to JSON. `returnUi:false` suppresses successful rows. Failures include available fresh UI. `SLOP_LEGACY=1` additionally lists `desktop_legacy`.
+Dense MCP rows start with an `@w` window header and JSON-quoted labels and values. Codes include e (edit), b (button), c (checkbox), r (radio), o (combo), l (link) and t (text). Flags show offscreen (^), disabled (-), read-only (!), focused (*) and truncated (~). `rows` gives the rows shown and the total found, also with `returnUi:false`. Use envelope `format:"json"` for structured rows. Programmatic `connect()` defaults to JSON. `returnUi:false` suppresses successful rows. Failures include available fresh UI. `SLOP_LEGACY=1` additionally lists `desktop_legacy`.
 
 The response that releases a session ends with one timing row. `slop` is time spent in Slop and `between` is time spent waiting for the caller. `command:"status"` returns the same totals as `timing` until another session starts.
 

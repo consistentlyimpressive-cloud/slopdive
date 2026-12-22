@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 import { Controller, actionSchema, onJsonLines } from './controller.mjs'
 import { route, routingSchema } from './route.mjs'
 import { planSchema } from './plan.mjs'
@@ -13,7 +12,7 @@ import { workflowSchema } from './workflow.mjs'
 import { routineFields } from './routines.mjs'
 
 const control = new Controller()
-const VERSION='5.2.0'
+const VERSION='5.3.0'
 const macroExample='{"command":"macro","keepSession":true,"macro":{"window":10,"scope":"window","steps":[]}}'
 const legacyTool = {
   name:'desktop_legacy',
@@ -85,12 +84,14 @@ const stepSchema={type:'object',required:['op'],properties:{
   // Advertised only while the macro engine accepts them too.
   stableFrames:fieldsOf('reflex').stableFrames,
   ...(fieldsOf('findVisual').icon && {icon:{type:'string',description:'findVisual takes text, color or icon.'}}),
-  ...(fieldsOf('click').visualFallback && {visualFallback:{type:'boolean',description:'click by on-screen text if UIA has no match. Never commits.'}}),
+  ...(fieldsOf('click').visualFallback && {visualFallback:{type:'boolean',description:'If UIA has no match, use on-screen text. Never commits.'}}),
   frame:{type:'integer'},x:{type:'integer'},y:{type:'integer'},background:{type:'boolean'},
-  color:{type:'string'},region:{type:'array',items:{type:'integer'},description:'reflex or findVisual [x,y,w,h]'},
+  color:{type:'string'},region:{type:'array',items:{type:'integer'},description:'[x,y,w,h]'},
   output:{type:'string',enum:['regions','shot','ocr','none']},when:{type:'object'},repeat:{type:'object'}
 }}
+const checkSchema=macroSchema.properties.verify.items
 const frontierMacroSchema={type:'object',additionalProperties:false,properties:{...macroSchema.properties,
+  verify:{type:'array',items:{...checkSchema,properties:{...checkSchema.properties,control:{type:'integer'}}}},
   filter:{type:'string',description:'Substring or /pattern/i.'},
   ...(macroSchema.properties.fresh && {fresh:{type:'boolean',description:'Bypass cached UI rows.'}}),
   steps:{type:'array',maxItems:40,items:stepSchema,description:'Omit to inspect. Commit by exact label after verified fills, never in repeat. Scroll direction or dx/dy, times 1-20.'}

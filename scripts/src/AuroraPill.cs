@@ -20,7 +20,15 @@ namespace Slop
         readonly float orbX, orbR, glyphX, glyphHalf, glyphRad, keyX, keyHw, keyHh, keyRad, splitX, washL, washR;
         readonly int divX;
         readonly byte[] maskLabel, maskStop, maskKey, maskShadow;
-        readonly float[] distance, halo, washA, lens;
+        // Only the rays, rim colours, orb waves and hover change every frame.
+        struct Sample
+        {
+            internal float Distance, Rim, Halo, Edge, Wash, Inner, Key, Shadow, Ink, Stop;
+        }
+        struct Glass { internal int Index; internal float Mix; }
+        readonly Sample[] shape;
+        readonly Glass[] glass;
+        readonly float[] waves, side;
         readonly float[] rimR, rimG, rimB;
         readonly LightCanvas light = new LightCanvas();
         // Frosted desktop behind the glass, refreshed a few times a second.
@@ -76,18 +84,32 @@ namespace Slop
 
             int n = Width * Height;
             Pixels = new int[n];
-            distance = new float[n]; washA = new float[n];
+            shape = new Sample[n]; waves = new float[Width * 3]; side = new float[Width];
+            float[] halo = Aurora.HaloProfile(Pad * 2f, 1.25f, 2f, 4f);
+            for (int x = 0; x < Width; x++) side[x] = Aurora.Smooth((x + .5f - splitX + 4 * s) / (18 * s));
             for (int y = 0, i = 0; y < Height; y++)
             for (int x = 0; x < Width; x++, i++)
             {
                 float dx = Math.Max(0, Math.Abs(x + .5f - cx) - hx), dy = y + .5f - cy;
-                distance[i] = (float)Math.Sqrt(dx * dx + dy * dy) - rad;
+                float fx = x + .5f, fy = y + .5f;
+                float sd = (float)Math.Sqrt(dx * dx + dy * dy) - rad, depth = Math.Max(0, -sd);
+                shape[i].Distance = sd;
+                shape[i].Rim = Aurora.Clamp(.5f + .65f * unit - Math.Abs(sd), 0, 1);
+                if (sd > -1f)
+                {
+                    shape[i].Halo = Aurora.Sample(halo, sd * 4f);
+                    shape[i].Edge = Aurora.Smooth(Math.Min(Math.Min(fx, Width - fx), Math.Min(fy, Height - fy)) / (4f * s));
+                }
+                if (sd >= .5f && shape[i].Rim <= 0f) continue;
+                shape[i].Inner = Aurora.Clamp(1 - Math.Abs(depth - 1.7f * s) / (.8f * s), 0, 1) * (dy < 0 ? .20f : .07f);
+                shape[i].Key = Key(fx, fy);
+                shape[i].Shadow = 1 - maskShadow[i] * (.55f / 255f);
+                shape[i].Ink = Math.Max(Math.Max(maskLabel[i], maskStop[i]) / 255f, maskKey[i] * (.92f / 255f));
+                shape[i].Stop = Aurora.Clamp(.5f - Box(fx - glyphX, dy, glyphHalf, glyphHalf, glyphRad), 0, 1);
                 // A quiet pool of dark glass under the words, with no edge of its own.
                 float wx = Math.Max(0, Math.Max(washL - x, x - washR)), wy = Math.Max(0, Math.Abs(dy) - 5f * unit);
-                washA[i] = .30f * Aurora.Smooth(1 - (float)Math.Sqrt(wx * wx + wy * wy) / (9f * unit));
+                shape[i].Wash = .30f * Aurora.Smooth(1 - (float)Math.Sqrt(wx * wx + wy * wy) / (9f * unit));
             }
-            halo = Aurora.HaloProfile(Pad * 2f, 1.25f, 2f, 4f);
-            lens = BuildLens();
             rimR = new float[Width]; rimG = new float[Width]; rimB = new float[Width];
         }
 
@@ -101,6 +123,20 @@ namespace Slop
             offX = outer.Left - source.Left; offY = outer.Top - source.Top;
             int n = source.Width * source.Height;
             raw = new int[n]; temp = new int[n]; frost = new int[n];
+            glass = new Glass[Width * Height];
+            float[] lens = BuildLens();
+            for (int y = 0, i = 0; y < Height; y++)
+            for (int x = 0; x < Width; x++, i++)
+            {
+                float fx = x + .5f, fy = y + .5f, ry = fy - cy, depth = Math.Max(0, -shape[i].Distance);
+                // Snell refraction bends the frosted desktop hardest at the rim.
+                float k = Math.Max(0, 1 - depth / bevel), dx = fx - Aurora.Clamp(fx, cx - hx, cx + hx);
+                float len = (float)Math.Sqrt(dx * dx + ry * ry), bend = lens[(int)Math.Min(lens.Length - 1, depth * 8)];
+                int bx = (int)Aurora.Clamp(fx + offX - (len > 0 ? dx / len * bend : 0), 0, source.Width - 1);
+                int by = (int)Aurora.Clamp(fy + offY - (len > 0 ? ry / len * bend : 0), 0, source.Height - 1);
+                glass[i].Index = by * source.Width + bx;
+                glass[i].Mix = .10f + .16f * k * k;
+            }
             captureBitmap = Overlay.CreateTopDownDib(source.Width, source.Height, out captureDc, out captureOld, out captureBits);
         }
 
@@ -139,72 +175,63 @@ namespace Slop
         void Shade(double t, float hover)
         {
             Rays(t, hover);
-            float s = Scale, glow = 1 + .6f * hover, body = hasBackdrop ? 1f : .92f;
+            float glow = 1 + .6f * hover, body = hasBackdrop ? 1f : .92f;
             for (int x = 0; x < Width; x++)
                 Aurora.Palette((float)(Aurora.Clamp((x - Pad) / (float)PillW, 0, 1) * .667 - t * .07), out rimR[x], out rimG[x], out rimB[x]);
             float wave = (float)(t * 1.6 % 6.2831853);
+            int orbLeft = Math.Max(0, (int)(orbX - 6.6f * unit - .5f));
+            int orbRight = Math.Min(Width - 1, (int)(orbX + 6.6f * unit));
+            for (int x = orbLeft; x <= orbRight; x++)
+            for (int j = 0; j < 3; j++)
+                waves[x * 3 + j] = 1.9f * (float)Math.Sin((x + .5f - orbX) / unit * .55f + wave + j);
             for (int y = 0, i = 0; y < Height; y++)
             {
                 float fy = y + .5f, ry = fy - cy, gloss = .20f * Aurora.Clamp(1 - (fy - Pad) / (11f * unit), 0, 1);
                 for (int x = 0; x < Width; x++, i++)
                 {
-                    float sd = distance[i], fx = x + .5f, rim = Aurora.Clamp(.5f + .65f * unit - Math.Abs(sd), 0, 1);
-                    float outA = 0;
-                    if (sd > -1f)
-                    {
-                        // Fade the last pixels so the glow can never show the window's box.
-                        float edge = Math.Min(Math.Min(fx, Width - fx), Math.Min(fy, Height - fy)) / (4f * s);
-                        outA = Math.Min(1, Aurora.Sample(halo, sd * 4f) * glow) * Aurora.Smooth(edge);
-                    }
+                    float sd = shape[i].Distance, rim = shape[i].Rim;
+                    float outA = Math.Min(1, shape[i].Halo * glow) * shape[i].Edge;
                     if (sd >= .5f && rim <= 0f)
                     {
                         Pixels[i] = Premultiply(rimR[x], rimG[x], rimB[x], outA, x, y);
                         continue;
                     }
-                    float r = 12, g = 8, b = 36, depth = Math.Max(0, -sd);
+                    float r = 12, g = 8, b = 36;
                     if (hasBackdrop)
                     {
-                        // Snell refraction bends the frosted desktop hardest at the rim.
-                        float k = Math.Max(0, 1 - depth / bevel), dx = fx - Aurora.Clamp(fx, cx - hx, cx + hx);
-                        float len = (float)Math.Sqrt(dx * dx + ry * ry), bend = lens[(int)Math.Min(lens.Length - 1, depth * 8)];
-                        int bx = (int)Aurora.Clamp(fx + offX - (len > 0 ? dx / len * bend : 0), 0, source.Width - 1);
-                        int by = (int)Aurora.Clamp(fy + offY - (len > 0 ? ry / len * bend : 0), 0, source.Height - 1);
-                        int c = frost[by * source.Width + bx];
-                        float mix = .10f + .16f * k * k;
+                        int c = frost[glass[i].Index];
+                        float mix = glass[i].Mix;
                         r += (((c >> 16) & 255) - r) * mix; g += (((c >> 8) & 255) - g) * mix; b += ((c & 255) - b) * mix;
                     }
                     ulong ray = light.Light[i];
                     if (ray != 0)
                     {
-                        float open = 1 - .35f * Math.Min(1, (ray >> 48) / 4080f);
-                        r = r * open + ((ray >> 32) & 0xffff) * .0625f; g = g * open + ((ray >> 16) & 0xffff) * .0625f; b = b * open + (ray & 0xffff) * .0625f;
+                        float open = 1 - .35f * Math.Min(1, (int)(ray >> 48) / 4080f);
+                        r = r * open + (int)((ray >> 32) & 0xffff) * .0625f; g = g * open + (int)((ray >> 16) & 0xffff) * .0625f; b = b * open + (int)(ray & 0xffff) * .0625f;
                     }
                     if (hover > 0)
                     {
-                        float side = Aurora.Smooth((fx - splitX + 4 * s) / (18 * s)) * hover * .42f;
-                        r += (214 - r) * side; g += (38 - g) * side; b += (62 - b) * side;
+                        float hotSide = side[x] * hover * .42f;
+                        r += (214 - r) * hotSide; g += (38 - g) * hotSide; b += (62 - b) * hotSide;
                     }
-                    float wash = washA[i] * (1 - .5f * hover);
+                    float wash = shape[i].Wash * (1 - .5f * hover);
                     r += (9 - r) * wash; g += (6 - g) * wash; b += (30 - b) * wash;
                     r += (255 - r) * gloss; g += (255 - g) * gloss; b += (255 - b) * gloss;
                     // A hairline catchlight just inside the rim gives the glass its thickness.
-                    float inner = Aurora.Clamp(1 - Math.Abs(depth - 1.7f * s) / (.8f * s), 0, 1) * (ry < 0 ? .20f : .07f);
+                    float inner = shape[i].Inner;
                     r += (255 - r) * inner; g += (255 - g) * inner; b += (255 - b) * inner;
 
-                    Orb(fx, fy, wave, ref r, ref g, ref b);
+                    if (x >= orbLeft && x <= orbRight) Orb(x, fy, ref r, ref g, ref b);
                     if (x == divX) { float v = .26f * Aurora.Smooth(2.2f - Math.Abs(ry) / (.13f * PillH)); r += (255 - r) * v; g += (255 - g) * v; b += (255 - b) * v; }
-                    Key(fx, fy, ref r, ref g, ref b);
-
-                    float shadow = maskShadow[i] * (.55f / 255f);
-                    r *= 1 - shadow; g *= 1 - shadow; b *= 1 - shadow;
-                    float ink = Math.Max(maskLabel[i], maskStop[i]) / 255f;
-                    ink = Math.Max(ink, maskKey[i] * (.92f / 255f));
+                    float key = shape[i].Key;
+                    if (key > 0) { r += (255 - r) * key; g += (255 - g) * key; b += (255 - b) * key; }
+                    float shadow = shape[i].Shadow, ink = shape[i].Ink;
+                    r *= shadow; g *= shadow; b *= shadow;
                     r += (255 - r) * ink; g += (255 - g) * ink; b += (255 - b) * ink;
-                    float stop = Box(fx - glyphX, fy - cy, glyphHalf, glyphHalf, glyphRad);
-                    if (stop < .5f)
+                    float stop = shape[i].Stop;
+                    if (stop > 0)
                     {
-                        float c = Math.Min(1, .5f - stop), hot = hover;
-                        r += (255 - r) * c; g += (77 + 178 * hot - g) * c; b += (94 + 161 * hot - b) * c;
+                        r += (255 - r) * stop; g += (77 + 178 * hover - g) * stop; b += (94 + 161 * hover - b) * stop;
                     }
                     if (rim > 0) { r += (rimR[x] - r) * rim; g += (rimG[x] - g) * rim; b += (rimB[x] - b) * rim; }
 
@@ -215,6 +242,7 @@ namespace Slop
             }
         }
 
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         static int Premultiply(float r, float g, float b, float a, int x, int y)
         {
             if (a < .002f) return 0;
@@ -224,9 +252,9 @@ namespace Slop
         }
 
         // A small porthole of violet, cyan and mint waves.
-        void Orb(float fx, float fy, float wave, ref float r, ref float g, ref float b)
+        void Orb(int x, float fy, ref float r, ref float g, ref float b)
         {
-            float dx = (fx - orbX) / unit, dy = (fy - cy) / unit, d = (float)Math.Sqrt(dx * dx + dy * dy);
+            float dx = (x + .5f - orbX) / unit, dy = (fy - cy) / unit, d = (float)Math.Sqrt(dx * dx + dy * dy);
             if (d > 6.6f) return;
             float cover = Aurora.Clamp((5.6f - d) * unit + .5f, 0, 1);
             if (cover > 0)
@@ -235,7 +263,7 @@ namespace Slop
                 for (int i = 0; i < 3; i++)
                 {
                     float[] c = i == 0 ? Aurora.Violet : i == 1 ? Aurora.Cyan : Aurora.Mint;
-                    float v = Aurora.Clamp((1.35f - Math.Abs(dy - (i - 1) * 2.8f - 1.9f * (float)Math.Sin(dx * .55f + wave + i))) * unit + .5f, 0, 1) * .95f;
+                    float v = Aurora.Clamp((1.35f - Math.Abs(dy - (i - 1) * 2.8f - waves[x * 3 + i])) * unit + .5f, 0, 1) * .95f;
                     or += (c[0] - or) * v; og += (c[1] - og) * v; ob += (c[2] - ob) * v;
                 }
                 r += (or - r) * cover; g += (og - g) * cover; b += (ob - b) * cover;
@@ -244,13 +272,12 @@ namespace Slop
             r += (255 - r) * ring; g += (255 - g) * ring; b += (255 - b) * ring;
         }
 
-        void Key(float fx, float fy, ref float r, ref float g, ref float b)
+        float Key(float fx, float fy)
         {
             float d = Box(fx - keyX, fy - cy, keyHw, keyHh, keyRad);
-            if (d > 1.5f) return;
+            if (d > 1.5f) return 0;
             float v = Aurora.Clamp(.5f - d, 0, 1) * .08f, ring = Aurora.Clamp(1.1f * Math.Max(1, Scale * .8f) - Math.Abs(d + .5f), 0, 1) * .46f;
-            v = Math.Max(v, ring);
-            r += (255 - r) * v; g += (255 - g) * v; b += (255 - b) * v;
+            return Math.Max(v, ring);
         }
 
         static float Box(float x, float y, float hw, float hh, float radius)

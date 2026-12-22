@@ -86,7 +86,7 @@ Only if the tool was absent before starting, use the same controller in a persis
 {
   const {pathToFileURL} = await import("node:url")
   const {homedir} = await import("node:os")
-  const url = pathToFileURL(homedir() + "/.slopdive/runtime/scripts/controller.mjs")
+  const url = pathToFileURL(homedir() + "/.codex/skills/slop/scripts/controller.mjs")
   const {connect} = await import(url.href)
   globalThis.slop = connect(bytes => nodeRepl.emitImage(bytes))
   nodeRepl.write(await slop.start({op:"windows",title:"Calculator"}))

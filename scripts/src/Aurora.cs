@@ -120,15 +120,17 @@ namespace Slop
                        Mix(Hash[(q + a * 7) & 65535], Hash[(q + b * 7) & 65535], fx), fy);
         }
 
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         internal static ulong Lanes(float a, float r, float g, float b)
         {
-            return ((ulong)(a + .5f) << 48) | ((ulong)(r + .5f) << 32) | ((ulong)(g + .5f) << 16) | (ulong)(b + .5f);
+            return ((ulong)(uint)(int)(a + .5f) << 48) | ((ulong)(uint)(int)(r + .5f) << 32) | ((ulong)(uint)(int)(g + .5f) << 16) | (ulong)(uint)(int)(b + .5f);
         }
 
         // Byte lanes times an opacity of 0 to 256, in sixteenths of a level.
         internal static ulong Scale(ulong bytes, int opacity) { return ((bytes * (ulong)opacity) >> 4) & Fine; }
 
         // Lanes of 16 bits (256 per level), dithered and packed to a premultiplied ARGB pixel.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         internal static int Pack(ulong wide, ulong dither)
         {
             ulong v = ((wide + dither) >> 8) & Bytes;
@@ -203,12 +205,18 @@ namespace Slop
         internal ulong[] Light = new ulong[0];
         internal int Width, Height;
         const ulong Full = 60000UL << 48; // leave headroom so no lane can carry
-        static readonly float[] CoronaV = new float[65];
+        readonly float[] coronaV = new float[65];
+        struct CoronaSample { internal float Distance, Blend, Accent; internal int Ray; }
+        CoronaSample[] corona;
+        int coronaRadius;
+        float coronaX, coronaY;
 
         internal void Reset(int w, int h)
         {
             Width = w; Height = h;
-            if (Light.Length < w * h) Light = new ulong[w * h];
+            // A growing pointer sweep should not allocate a new large object for
+            // every small increase in width or height.
+            if (Light.Length < w * h) Light = new ulong[Math.Max(w * h, Light.Length + Light.Length / 2)];
             else Array.Clear(Light, 0, w * h);
         }
 
@@ -269,29 +277,53 @@ namespace Slop
             }
         }
 
+        // The rays animate, but their angles relative to the click never
+        // change. Reuse the same polar grid for all integer pointer positions.
+        void PrepareCorona(int radius, float x, float y)
+        {
+            if (coronaRadius == radius && coronaX == x && coronaY == y) return;
+            int width = radius * 2 + 1;
+            if (corona == null || corona.Length < width * width) corona = new CoronaSample[width * width];
+            for (int py = -radius, i = 0; py <= radius; py++)
+            for (int px = -radius; px <= radius; px++, i++)
+            {
+                float dx = px + .5f - x, dy = py + .5f - y;
+                float turn = ((float)Math.Atan2(dy, dx) * .15915494f + .5f) * 64f;
+                int j = Math.Min(63, (int)turn);
+                float f = turn - j;
+                corona[i].Distance = (float)Math.Sqrt(dx * dx + dy * dy);
+                corona[i].Ray = j;
+                corona[i].Blend = Aurora.Smooth(f);
+                corona[i].Accent = .82f + .18f * (float)Math.Cos(f * 6.2831853f);
+            }
+            coronaRadius = radius; coronaX = x; coronaY = y;
+        }
+
         // Click corona: 64 uneven rays opening from a thin mint ring. age is 0..1.
         internal void Corona(float x, float y, float unit, float age, double seed)
         {
             float m = age, open = 1f - (1f - m) * (1f - m) * (1f - m), r = (5f + 30f * open) * unit;
             float grow = Aurora.Smooth(m * 5f) * (1f - m * .4f) * unit, fade = (float)Math.Pow(1f - m, 1.4), ring = (1f - m) * .9f;
-            for (int j = 0; j < 64; j++) CoronaV[j] = Aurora.Noise(j * .421875, 27, seed + m * 2, 71);
-            CoronaV[64] = CoronaV[0];
+            for (int j = 0; j < 64; j++) coronaV[j] = Aurora.Noise(j * .421875, 27, seed + m * 2, 71);
+            coronaV[64] = coronaV[0];
             float reach = r + 31f * grow + 2f, half = .65f * unit;
             int x0 = Math.Max(0, (int)(x - reach)), x1 = Math.Min(Width - 1, (int)(x + reach));
             int y0 = Math.Max(0, (int)(y - reach)), y1 = Math.Min(Height - 1, (int)(y + reach));
+            int cx = (int)Math.Floor(x), cy = (int)Math.Floor(y);
+            PrepareCorona((int)Math.Ceiling(66 * unit + 3), x - cx, y - cy);
+            int stride = 2 * coronaRadius + 1;
             for (int py = y0; py <= y1; py++)
-            for (int px = x0; px <= x1; px++)
+            for (int px = x0, p = (py - cy + coronaRadius) * stride + x0 - cx + coronaRadius; px <= x1; px++, p++)
             {
-                float dx = px + .5f - x, dy = py + .5f - y, d = (float)Math.Sqrt(dx * dx + dy * dy);
+                float d = corona[p].Distance;
                 if (d < r - half - 1f || d > reach) continue;
                 int i = py * Width + px;
                 if (Light[i] > Full) continue;
-                float turn = ((float)Math.Atan2(dy, dx) * .15915494f + .5f) * 64f;
-                int j = Math.Min(63, (int)turn);
-                float f = turn - j, z = Aurora.Mix(CoronaV[j], CoronaV[j + 1], Aurora.Smooth(f));
+                int j = corona[p].Ray;
+                float z = Aurora.Mix(coronaV[j], coronaV[j + 1], corona[p].Blend);
                 float v = (d - r) / Math.Max(1f, (6f + 24f * z) * grow);
                 if (v > 0f && v < 1f)
-                    Light[i] += Aurora.Scale(Aurora.Ray[(int)(v * 256f)], (int)(256f * Math.Min(1f, fade * (.25f + .95f * z) * (.82f + .18f * (float)Math.Cos(f * 6.2831853f)))));
+                    Light[i] += Aurora.Scale(Aurora.Ray[(int)(v * 256f)], (int)(256f * Math.Min(1f, fade * (.25f + .95f * z) * corona[p].Accent)));
                 float line = Aurora.Clamp(half + .5f - Math.Abs(d - r), 0f, 1f) * ring;
                 if (line > .01f) Light[i] += Aurora.Scale(Aurora.Motes[0][24], (int)(256f * line));
             }
@@ -325,10 +357,13 @@ namespace Slop
             internal Rectangle Bounds;
             internal int LowW, LowH;
             internal int[] Along, Pixels;
-            internal float[] Deep;
+            // A curtain row needs one copy. A mote needs another when lifted
+            // off next frame, even if the underlying field is unchanged.
+            internal byte[] Pending;
+            internal float[] Deep, Haze;
             internal ulong[] Low;
         }
-        sealed class Gust { internal double U, V, Left, Right, Amp, Reach, Lean, Hue, Born, Life, Up, Down; }
+        struct Gust { internal double U, V, Left, Right, Amp, Reach, Lean, Hue, Born, Life, Up, Down; }
         struct Speck { internal float X, Y, NX, NY, R, Phase, V; internal double Age, Life; internal int Kind; }
 
         internal readonly Strip[] Strips = new Strip[4];
@@ -340,19 +375,24 @@ namespace Slop
         readonly List<Gust> gusts = new List<Gust>();
         struct Under { internal int[] Pixels; internal int Index, Value; }
         readonly List<Under> under = new List<Under>(8192);
-        readonly List<Speck> specks = new List<Speck>();
+        readonly List<Speck> specks = new List<Speck>(80);
+        static readonly int[] Kinds = { 0, 0, 1, 2, 3 };
         readonly float[] cE, cR, cL, cH, cW, cZ0, cZ1; // slow terms, on every eighth sample
         readonly float[] glow, lean, deepest;
-        readonly float[][] height = new float[2][], ray = new float[2][], fold = new float[2][];
-        readonly int[][] tint = new int[2][];
+        struct Curtain { internal float Height, Light, Fold; internal int Tint; }
+        readonly Curtain[][] layers = new Curtain[2][];
+        static readonly float[] Opacity = new float[4097];
         readonly NoiseRow nA, nB, nC, nHue, nWarp, nWarp2, nGust;
         readonly NoiseRow[] nRay = new NoiseRow[2], nFine = new NoiseRow[2], nBank = new NoiseRow[2], nFold = new NoiseRow[2];
-        readonly ulong[] line;
+        readonly ulong[] line, weight;
+        readonly int[] skip;
         const int TintSteps = 32, DepthSteps = 64;
-        static readonly float[] TintR = new float[TintSteps * (DepthSteps + 1)], TintG = new float[TintR.Length], TintB = new float[TintR.Length];
+        struct Tint { internal float R, G, B; }
+        static readonly Tint[] Tints = new Tint[TintSteps * (DepthSteps + 1)];
 
         static AuroraBorder()
         {
+            for (int i = 0; i < Opacity.Length; i++) Opacity[i] = .56f * (1f - Aurora.Fall(i / 512f));
             // Emerald and mint at the inner hem, glacial cyan, then violet at the screen edge.
             for (int ci = 0; ci < TintSteps; ci++)
             for (int mi = 0; mi <= DepthSteps; mi++)
@@ -360,9 +400,9 @@ namespace Slop
                 float c = ci / (TintSteps - 1f), m = mi / (float)DepthSteps;
                 float x1 = Aurora.Clamp(m * 1.7f - .1f + c * .45f, 0, 1), x2 = Aurora.Clamp((m - .36f) * 1.8f + (c - .38f) * 1.15f, 0, 1);
                 int i = ci * (DepthSteps + 1) + mi;
-                TintR[i] = Aurora.Mix(14, Aurora.Mix(146, 214, c), x2);
-                TintG[i] = Aurora.Mix(Aurora.Mix(240, 190, x1), Aurora.Mix(70, 88, c), x2);
-                TintB[i] = Aurora.Mix(Aurora.Mix(148, 232, x1), Aurora.Mix(230, 242, c), x2);
+                Tints[i].R = Aurora.Mix(14, Aurora.Mix(146, 214, c), x2);
+                Tints[i].G = Aurora.Mix(Aurora.Mix(240, 190, x1), Aurora.Mix(70, 88, c), x2);
+                Tints[i].B = Aurora.Mix(Aurora.Mix(148, 232, x1), Aurora.Mix(230, 242, c), x2);
             }
         }
 
@@ -378,6 +418,14 @@ namespace Slop
             Q = (R - D * .35f) * 1.5707963f;
             P = 2 * (L1 + L2) + 4 * Q;
             step = Math.Max(2, (int)Math.Round(1.6f * scale));
+            weight = new ulong[step];
+            skip = new int[step];
+            for (int i = 0; i < step; i++)
+            {
+                float f = (i + .5f) / step + .5f;
+                skip[i] = (int)f;
+                weight[i] = (ulong)((f - skip[i]) * 16f + .5f);
+            }
             M = Math.Max(16, (int)Math.Round(P * scale / step / 8));
             N = M * 8;
             int fine = Math.Max(1, (int)Math.Round(P / 19)), quick = Math.Max(1, (int)Math.Round(P / 6.5)), bank = Math.Max(1, (int)Math.Round(P / 120));
@@ -387,7 +435,7 @@ namespace Slop
             {
                 nRay[k] = new NoiseRow(fine, k + 21); nFine[k] = new NoiseRow(quick, k + 31);
                 nBank[k] = new NoiseRow(bank, k + 41); nFold[k] = new NoiseRow((fine + 1) / 2, k + 61);
-                height[k] = new float[N]; ray[k] = new float[N]; fold[k] = new float[N]; tint[k] = new int[N];
+                layers[k] = new Curtain[N];
             }
             cE = new float[M + 1]; cR = new float[M + 1]; cL = new float[M + 1]; cH = new float[M + 1];
             cW = new float[M + 1]; cZ0 = new float[M + 1]; cZ1 = new float[M + 1];
@@ -440,8 +488,9 @@ namespace Slop
             s.LowW = (bounds.Width + step - 1) / step + 2;
             s.LowH = (bounds.Height + step - 1) / step + 2;
             int n = s.LowW * s.LowH;
-            s.Along = new int[n]; s.Deep = new float[n]; s.Low = new ulong[n];
+            s.Along = new int[n]; s.Deep = new float[n]; s.Haze = new float[n]; s.Low = new ulong[n];
             s.Pixels = new int[bounds.Width * bounds.Height];
+            s.Pending = new byte[bounds.Height];
             for (int j = 0; j < s.LowH; j++)
             for (int i = 0; i < s.LowW; i++)
             {
@@ -451,6 +500,7 @@ namespace Slop
                 int k = (int)(at / P * N) % N;
                 s.Along[j * s.LowW + i] = k < 0 ? k + N : k;
                 s.Deep[j * s.LowW + i] = deep;
+                s.Haze[j * s.LowW + i] = Aurora.Fall(deep * (2.6f / D));
             }
             return s;
         }
@@ -541,7 +591,8 @@ namespace Slop
                     cH[i] += ((float)g.Hue - cH[i]) * Math.Min(1, w) * .7f;
                 }
             }
-            foreach (float[] c in new[] { cE, cR, cL, cH, cW, cZ0, cZ1 }) c[M] = c[0];
+            cE[M] = cE[0]; cR[M] = cR[0]; cL[M] = cL[0]; cH[M] = cH[0];
+            cW[M] = cW[0]; cZ0[M] = cZ0[0]; cZ1[M] = cZ1[0];
         }
 
         void Curtains(double t, float power)
@@ -566,54 +617,64 @@ namespace Slop
                     float z = k == 0 ? cZ0[c] + (cZ0[c + 1] - cZ0[c]) * f : cZ1[c] + (cZ1[c + 1] - cZ1[c]) * f;
                     float ry = Aurora.Smooth((x - .2f) * 1.5f), gate = k == 0 ? .55f + .65f * z : Aurora.Smooth((z - .40f) * 3.2f);
                     float hh = Aurora.Clamp(D * reach * (k == 0 ? .78f : .62f) * (.62f + .72f * z) + ((ry - .5f) * 17 + (y - .5f) * 8) * Math.Min(1, .25f + e), 6, D - 9);
-                    height[k][i] = hh;
-                    ray[k][i] = e * gate * (.20f + 1.25f * ry * (.5f + .75f * y)) * (k == 0 ? 1f : .85f) * power;
-                    tint[k][i] = (int)(Aurora.Clamp(.30f + hue * .55f + (z - .5f) * .7f, 0, 1) * (TintSteps - 1) + .5f) * (DepthSteps + 1);
-                    fold[k][i] = 1.25f - (.22f + .85f * nFold[k].At(q)) * .55f;
+                    layers[k][i].Height = hh;
+                    layers[k][i].Light = e * gate * (.20f + 1.25f * ry * (.5f + .75f * y)) * (k == 0 ? 1f : .85f) * power;
+                    layers[k][i].Tint = (int)(Aurora.Clamp(.30f + hue * .55f + (z - .5f) * .7f, 0, 1) * (TintSteps - 1) + .5f) * (DepthSteps + 1);
+                    layers[k][i].Fold = 1.25f - (.22f + .85f * nFold[k].At(q)) * .55f;
                     if (hh > deepest[i]) deepest[i] = hh;
                 }
+                deepest[i] = Math.Min(D, deepest[i] + 24f);
             }
         }
 
-        // The light drifts a fraction of a pixel per frame, so each frame refreshes
-        // every other sample row. That halves the cost and cannot be seen.
+        // Both curtains share the same colour and falloff tables. Keep each
+        // ray's four properties together since the slanted lookup varies by depth.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        static void AddRay(ref Curtain ray, float d, ref float a, ref float r, ref float g, ref float b)
+        {
+            float light = ray.Light;
+            if (light < .006f) return;
+            float e = ray.Height - d, v;
+            int c = ray.Tint;
+            if (e >= 0)
+            {
+                float m = e / ray.Height, up = 1f - m * ray.Fold;
+                v = light * (.44f * Aurora.Fall(e * .10f) + (up > 0 ? .74f * up : 0f));
+                c += (int)(m * DepthSteps + .5f);
+            }
+            else v = light * 1.18f * Aurora.Fall(-e * .19f);
+            int opacity = (int)(v * (1.55f * 512));
+            // The first two entries are below the original .002 opacity cutoff.
+            if (opacity < 2) return;
+            v = Opacity[opacity >= 4096 ? 4096 : opacity];
+
+            float w = v * (1f - a * .5f);
+            r += Tints[c].R * w; g += Tints[c].G * w; b += Tints[c].B * w;
+            a = 1f - (1f - a) * (1f - v);
+        }
+
+        // Interleave the slowly moving curtains. Motes update on every frame.
         void Shade(Strip strip, int field)
         {
-            float[] h0 = height[0], h1 = height[1], r0 = ray[0], r1 = ray[1], f0 = fold[0], f1 = fold[1], deep = strip.Deep;
-            int[] t0 = tint[0], t1 = tint[1], along = strip.Along;
+            Curtain[] first = layers[0], second = layers[1];
+            float[] deep = strip.Deep, fall = strip.Haze;
+            int[] along = strip.Along;
             ulong[] low = strip.Low;
-            float hazeFall = 2.6f / D;
             for (int j = field; j < strip.LowH; j += 2)
             for (int p = j * strip.LowW, stop = p + strip.LowW; p < stop; p++)
             {
                 float d = deep[p];
                 int s = along[p];
-                if (d >= D || d > deepest[s] + 24f) { low[p] = 0; continue; }
+                float end = deepest[s] - d;
+                if (end <= 0) { low[p] = 0; continue; }
                 float r = 0, g = 0, b = 0, a = 0, slant = lean[s] * d;
-                for (int k = 0; k < 2; k++)
-                {
-                    int ss = (int)(s + (k == 0 ? slant : slant * .6f) + N);
-                    while (ss >= N) ss -= N;
-                    float light = k == 0 ? r0[ss] : r1[ss];
-                    if (light < .006f) continue;
-                    float hh = k == 0 ? h0[ss] : h1[ss], e = hh - d, v;
-                    int c = k == 0 ? t0[ss] : t1[ss];
-                    if (e >= 0)
-                    {
-                        float m = e / hh, up = 1f - m * (k == 0 ? f0[ss] : f1[ss]);
-                        v = light * (.44f * Aurora.Fall(e * .10f) + (up > 0 ? .74f * up : 0f));
-                        c += (int)(m * DepthSteps + .5f);
-                    }
-                    else v = light * 1.18f * Aurora.Fall(-e * .19f);
-                    v = .56f * (1f - Aurora.Fall(v * 1.55f)); // never more than about half opaque
-                    if (v < .002f) continue;
-                    float w = v * (1f - a * .5f);
-                    r += TintR[c] * w; g += TintG[c] * w; b += TintB[c] * w;
-                    a = 1f - (1f - a) * (1f - v);
-                }
-                float haze = glow[s] * Aurora.Fall(d * hazeFall) * (1f - a);
+                int i = (int)(s + slant + N), k = (int)(s + slant * .6f + N);
+                while (i >= N) i -= N;
+                while (k >= N) k -= N;
+                AddRay(ref first[i], d, ref a, ref r, ref g, ref b);
+                AddRay(ref second[k], d, ref a, ref r, ref g, ref b);
+                float haze = glow[s] * fall[p] * (1f - a);
                 r += 96 * haze; g += 72 * haze; b += 214 * haze; a += haze;
-                float end = Math.Min(D, deepest[s] + 24f) - d;
                 if (end < 14f)
                 {
                     float o = Aurora.Smooth(end / 14f);
@@ -635,18 +696,17 @@ namespace Slop
             int w = strip.Bounds.Width, h = strip.Bounds.Height, lw = strip.LowW;
             ulong[] low = strip.Low, dither = Aurora.Bayer;
             int[] px = strip.Pixels;
-            var weight = new ulong[step];
-            var skip = new int[step];
-            for (int i = 0; i < step; i++)
-            {
-                float f = (i + .5f) / step + .5f;
-                skip[i] = (int)f;
-                weight[i] = (ulong)((f - skip[i]) * 16f + .5f);
-            }
             for (int y = 0; y < h; y++)
             {
                 if ((y / step & 1) != field) continue;
+                strip.Pending[y] = 1;
                 int sub = y % step, at = (y / step + skip[sub]) * lw, o = y * w, by = (y & 3) << 2;
+                if (step == 2)
+                {
+                    int mid = at + (sub == 0 ? lw : 0), side = at + (sub == 0 ? 0 : lw);
+                    DoubleRow(low, mid, side, px, o, w, by);
+                    continue;
+                }
                 ulong wy = weight[sub], iy = 16 - wy, any = 0;
                 for (int i = 0; i < lw; i++)
                 {
@@ -656,24 +716,6 @@ namespace Slop
                     any |= v;
                 }
                 if (any == 0) { Array.Clear(px, o, w); continue; }
-                if (step == 2)
-                {
-                    // Weights are 4 and 12 sixteenths, so neighbours share their products.
-                    ulong left = line[0], mid = line[1], d0 = dither[by], d1 = dither[by | 1], d2 = dither[by | 2], d3 = dither[by | 3];
-                    for (int x = 0, cell = 2; x < w; x += 2, cell++)
-                    {
-                        ulong right = line[cell];
-                        if ((left | mid | right) == 0) { px[o + x] = 0; if (x + 1 < w) px[o + x + 1] = 0; }
-                        else
-                        {
-                            ulong most = mid * 12;
-                            px[o + x] = Aurora.Pack(left * 4 + most, (x & 2) == 0 ? d0 : d2);
-                            if (x + 1 < w) px[o + x + 1] = Aurora.Pack(most + right * 4, (x & 2) == 0 ? d1 : d3);
-                        }
-                        left = mid; mid = right;
-                    }
-                    continue;
-                }
                 for (int x = 0, cell = 0; x < w; cell++)
                 {
                     int end = Math.Min(w, x + step);
@@ -692,11 +734,46 @@ namespace Slop
             }
         }
 
+        // At 2x both axes use 3:1 weights. Keep the vertical result scaled by
+        // four, dropping the same two fractional bits as the general filter.
+        // Fuse both passes, reusing adjacent samples and a complete Bayer cycle.
+        static void DoubleRow(ulong[] low, int mid, int side, int[] px, int o, int w, int by)
+        {
+            const ulong mask = 0x3FFC3FFC3FFC3FFCUL;
+            ulong[] dither = Aurora.Bayer;
+            ulong d0 = dither[by], d1 = dither[by + 1], d2 = dither[by + 2], d3 = dither[by + 3];
+            ulong a = (low[mid] * 3 + low[side]) & mask, b = (low[mid + 1] * 3 + low[side + 1]) & mask;
+            int end = o + w;
+            mid += 2; side += 2;
+            for (; o <= end - 4; o += 4, mid += 2, side += 2)
+            {
+                ulong c = (low[mid] * 3 + low[side]) & mask, d = (low[mid + 1] * 3 + low[side + 1]) & mask;
+                if ((a | b | c | d) == 0) px[o] = px[o + 1] = px[o + 2] = px[o + 3] = 0;
+                else
+                {
+                    px[o] = Aurora.Pack(a + 3 * b, d0);
+                    px[o + 1] = Aurora.Pack(3 * b + c, d1);
+                    px[o + 2] = Aurora.Pack(b + 3 * c, d2);
+                    px[o + 3] = Aurora.Pack(3 * c + d, d3);
+                }
+                a = c; b = d;
+            }
+            if (o >= end) return;
+            px[o] = Aurora.Pack(a + 3 * b, d0);
+            if (o + 1 >= end) return;
+            ulong last = (low[mid] * 3 + low[side]) & mask;
+            px[o + 1] = Aurora.Pack(3 * b + last, d1);
+            if (o + 2 < end) px[o + 2] = Aurora.Pack(b + 3 * last, d2);
+        }
+
         // Slow motes lift off the brighter pockets and drift inward.
         void Drift(double t, float dt, float power)
         {
-            if (specks.Count < Math.Min(80, P / 24) && random.NextDouble() < dt * 20 * power)
+            // Keep the same emission rate even on a display paced below 20 Hz.
+            int ticks = Math.Max(1, (int)Math.Ceiling(dt * 20));
+            for (int tick = 0; tick < ticks && specks.Count < Math.Min(80, P / 24); tick++)
             {
+                if (random.NextDouble() >= dt * 20 * power / ticks) continue;
                 double u = random.NextDouble(), total = 0;
                 if (random.NextDouble() < .88)
                 {
@@ -710,9 +787,9 @@ namespace Slop
                     }
                 }
                 u = Unit(u);
-                var q = new Speck { Life = Between(3, 6.5), Kind = new[] { 0, 0, 1, 2, 3 }[random.Next(5)], R = (float)Between(1.8, 4.6),
+                var q = new Speck { Life = Between(3, 6.5), Kind = Kinds[random.Next(5)], R = (float)Between(1.8, 4.6),
                                     Phase = (float)Between(0, 9), V = (float)Between(4, 17) };
-                Place((float)(u * P), Aurora.Clamp(height[0][(int)(u * N) % N] * (float)Between(.55, 1.05), 6, D), out q.X, out q.Y, out q.NX, out q.NY);
+                Place((float)(u * P), Aurora.Clamp(layers[0][(int)(u * N) % N].Height * (float)Between(.55, 1.05), 6, D), out q.X, out q.Y, out q.NX, out q.NY);
                 specks.Add(q);
             }
             for (int i = specks.Count - 1; i >= 0; i--)
@@ -745,6 +822,7 @@ namespace Slop
                     float dx = px + .5f - ox, dy = py + .5f - oy, q = (dx * dx + dy * dy) * k;
                     if (q >= 512f) continue;
                     int i = py * w + px;
+                    s.Pending[py] = 2;
                     under.Add(new Under { Pixels = s.Pixels, Index = i, Value = s.Pixels[i] });
                     s.Pixels[i] = Aurora.AddLight(s.Pixels[i], Aurora.Scale(mote[(int)q], opacity));
                 }
@@ -754,7 +832,11 @@ namespace Slop
         internal void Render(double t, float dt, float power)
         {
             // Lift last frame's motes off first, since half of the rows are kept.
-            for (int i = under.Count - 1; i >= 0; i--) under[i].Pixels[under[i].Index] = under[i].Value;
+            for (int i = under.Count - 1; i >= 0; i--)
+            {
+                Under u = under[i];
+                u.Pixels[u.Index] = u.Value;
+            }
             under.Clear();
             Weather(t);
             Curtains(t, power);
