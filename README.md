@@ -1,4 +1,4 @@
-# SlopDive v5.4.0
+# SlopDive v6.0.0
 
 SlopDive gives Claude Code, Codex, Antigravity, T3 Code, Cursor, and other MCP assistants fast, reliable control of your Windows desktop. Ask your AI to fill out a form, move between apps, or check what changed, and watch it work.
 
@@ -49,20 +49,28 @@ Both hit **30/30** with **100% accuracy**:
 
 In standalone runs on this same PC, SlopDive also cleared a 24-check multi-section Checkout (`24/24` in **25–36 s**).
 
-### Vision & Non-UIA Speedups (`v5.2.0` → `v5.4.0` · Live `3440×1440` Desktop)
+### Vision & Non-UIA Speedups (`v5.2.0` → `v5.4.0` → `v6.0.0` · Live `3440×1440` Desktop)
 
-Measured live on the same maximized `3440×1440` studio window (`n = 15` runs each):
+Measured live back-to-back on the exact same maximized `3440×1440` studio window (`n = 15` medians):
 
-| Operation (`3440×1440`) | v5.2.0 | **v5.4.0** | Speedup |
-| --- | ---: | ---: | ---: |
-| **Full-screen `shot` (`1400px` grid JPEG)** | `117.8 ms` | **`34.5 ms`** | **3.4× faster** |
-| **Full-screen `shot` (`1024px` clean JPEG)** | `113.5 ms` | **`31.1 ms`** | **3.7× faster** |
-| **Full-frame WinRT OCR (cold / unchanged pixels)** | `134.3 / 108.4 ms` | **`90.8 / 23.3 ms`** | **1.5× / 4.7× faster** |
-| **Panel OCR (`420×900`)** | `14.3 ms` | **`6.3 ms`** | **2.3× faster** |
-| **`findVisual` text (`1/l/I` & `0/O` folded)** | `114.5 ms` | **`30.6 ms`** | **3.7× faster** |
-| **`findVisual` color / template `icon`** | `57.6 / 64.0 ms` | **`35.2 / 44.4 ms`** | **1.6× / 1.4× faster** |
+| Operation (`3440×1440`) | v5.2.0 | v5.4.0 | **v6.0.0 (DXGI)** | Speedup vs v5.2 |
+| --- | ---: | ---: | ---: | ---: |
+| **Full-screen `shot` (`1024px` clean JPEG)** | `86.9 ms` | `30.9 ms` | **`10.8 ms`** | **8.0× faster** |
+| **Full-screen `shot` (`1400px` grid JPEG)** | `84.7 ms` | `33.5 ms` | **`13.6 ms`** | **6.2× faster** |
+| **Full-screen `shot` + Set-of-Mark (`som: true`, 25 badges)** | — | — | **`13.8 ms`** | **+0.2 ms over grid** |
+| **`findVisual` text (`"Glow Size"`, full frame)** | `100.7 ms` | `33.0 ms` | **`13.1 ms`** | **7.7× faster** |
+| **`findVisual` color (`#2563eb`, full frame)** | `53.4 ms` | `33.3 ms` | **`12.2 ms`** | **4.4× faster** |
+| **`findVisual` template `icon` (`SlopVision.exe`)** | `55.7 ms` | `38.4 ms` | **`24.8 ms`** | **2.2× faster** |
+| **Full-frame WinRT OCR (unchanged repeat)** | `99.2 ms` | `26.0 ms` | **`21.8 ms`** | **4.5× faster** |
+| **Panel OCR (`420×900` inspector)** | `13.4 ms` | `6.4 ms` | **`6.2 ms`** | **2.2× faster** |
 
-`v5.4.0` also adds multi-point `stroke` canvas drawing (`2–64` vertices per stroke, up to `64` steps/macro), nested Start Menu app discovery, title-less frameless Qt window support, and faster Boreal Veil cursor trails.
+### What's New in `v6.0.0`
+
+- **DXGI Desktop Duplication + Dirty-Rect OCR Cache:** Persistent GPU frame duplication with transition fences, dirty-tile OCR reuse, and atomic `strict: true` `peek` crops (`12.5 ms` median).
+- **Native Set-of-Mark (`som: true`):** Pure-C# detector paints collision-free numbered badges in `~2.5 ms` (`13.8 ms` total at `3440×1440`) with live pre-press pixel-patch verification (`0.05 ms`).
+- **64-Action Wire Coalescing, Procedural `ink` & Native `gapMs`:** Packs up to 64 strokes per wire packet, compiles 8 geometric shape primitives (`arc`, `ellipse`, `bezier`, `hatch`, `fill`, `svgPath`, `line`, `polyline`) in `0.02 ms`, and adds native post-release dwell (`gapMs`) to prevent bridged strokes. On an apples-to-apples PhotoCraft portrait benchmark (same reference, same model), `v6.0.0` finished in **89.99 s** vs **111.09 s** (`v5.4`) and **124.55 s** (`v5.2`, **27.7% faster**).
+- **Bounded Reactive Loops (`repeat.until`) & Opt-In Cloud Visual Checks:** Run bounded loops locally without extra model round-trips, or opt into `SLOP_DECIDE=cloud` (`SLOP_DECIDE_APPS` allowlist) with single-capture OCR/password/secret filtering before any pixel leaves the PC.
+- **Multi-Monitor Obstruction & Edge Fixes:** Improved auto-hide taskbar edge trimming across monitor seams, `alpha == 0` ghost-window filtering, descriptive covering-window errors (`app`, `class`, `bounds`), and `scope:"page"` browser-chrome hints.
 
 ## Models & subscriptions (BYOK)
 

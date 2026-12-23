@@ -6,9 +6,11 @@ import {profiles} from './fast-settle.mjs'
 import {chord,changesDocument,destructiveKey} from './plan.mjs'
 import {compileWorkflow} from './workflow.mjs'
 import {privateField,protectedValue as sensitiveField,redactCodes} from './web-surface.mjs'
-import {actionSchema,Controller,validate as validateActions} from './controller.mjs'
+import {actionSchema,Controller,maxActions,validate as validateActions} from './controller.mjs'
+import {validateInkStep,compileInk} from './ink.mjs'
+import {cloudDecideEnabled,evaluateVisualCheck} from './visual-decide.mjs'
 
-import {isCommit as commit,isCommitText,commitsGuarded,jitHit,maxSteps} from './workflow-jit.mjs'
+import {isCommitText,commitsGuarded,jitHit,maxSteps,usesVisual} from './workflow-jit.mjs'
 
 const now = () => performance.now()
 function requireThat(condition,message) { if (!condition) throw Error(message) }
@@ -71,7 +73,12 @@ const id={type:'integer',minimum:1,maximum:2147483647}
 const ms={...id,maximum:300000}
 const object=(properties,required=[])=>({type:'object',additionalProperties:false,properties,required})
 const format={...str,enum:['card16','expiry','phoneUS','dateDMY','dateMDY']}
-const check={ms,type:{...str,enum:['titleIncludes','controlExists','controlAbsent','fieldEquals','anyTextIncludes','textNear']},value:str,name:label,control:id,format}
+const region={type:'array',items:{...id,minimum:0},minItems:4,maxItems:4}
+const mark={...id,maximum:200},gapMs={...id,minimum:0,maximum:200}
+const choice={...label,maxLength:200}
+const check={ms,type:{...str,enum:['titleIncludes','controlExists','controlAbsent','fieldEquals','anyTextIncludes','textNear','visual']},
+  value:str,name:label,control:id,format,region,options:{type:'array',minItems:2,maxItems:16,
+    items:{anyOf:[choice,object({id:{anyOf:[choice,id]},when:choice},['id','when'])]}}}
 const selector={target:{anyOf:[label,{type:'array',items:label,minItems:1,maxItems:20}]},name:label,type:label,role:label,control:id,exact:bool,optional:bool}
 const scope={...str,enum:['page','window']}
 const appFields={app:label,titlePattern:label,ms,scope}
@@ -81,19 +88,19 @@ const optionLabel={...label,maxLength:320}
 const coord={...id,minimum:-100000,maximum:100000}, size={...id,maximum:16384}
 const ticks={type:'integer',minimum:-1000,maximum:1000}
 const hold={...id,minimum:10,maximum:5000}
-const pixelSearch={region:{type:'array',items:{...id,minimum:0},minItems:4,maxItems:4},tol:{...id,minimum:4,maximum:80},minArea:{...id,minimum:16,maximum:1000000},unique:bool}
+const pixelSearch={region,tol:{...id,minimum:4,maximum:80},minArea:{...id,minimum:16,maximum:1000000},unique:bool}
 // The points of a stroke lie in an image, so none is negative.
 const strokePoint={type:'array',minItems:2,maxItems:2,items:{type:'integer',minimum:0,maximum:100000}}
 const pastePayload={...str,minLength:1,maxLength:65536,description:'Replace the clipboard with literal text and paste once. Supports multiple lines and tabs.'}
 const operations={
   open:appFields,launch:appFields,window:{window:id,pid:id,titlePattern:label,scope},
   navigate:{url:{...str,minLength:8,maxLength:2048},newTab:bool,ms:{...id,minimum:500,maximum:30000}},
-  shot:{quality:{...id,minimum:40,maximum:95},marks:bool,crop:{...str,enum:['client','full']},x:coord,y:coord,w:size,h:size,
+  shot:{quality:{...id,minimum:40,maximum:95},marks:bool,som:bool,crop:{...str,enum:['client','full']},x:coord,y:coord,w:size,h:size,
     max:{...id,minimum:128,maximum:4096},png:bool,copyToClipboard:bool,grid:bool},
-  click:{hold,frame:id,x:coord,y:coord,...selector,intent:label,visual:label,
+  click:{hold,frame:id,mark,x:coord,y:coord,...selector,intent:label,visual:label,
     visualFallback:{...bool,description:'If UIA does not expose the target at all, click its unique on-screen text. Never for a commit.'},button:{...str,enum:['left','right','middle']},count:{...id,maximum:3},double:bool},
   fill:{...selector,value:str,text:str,format,multiline:bool,replace:{...bool,default:true},enter:{...bool,default:false},verify:{...bool,default:true}},
-  hover:selector,wait:{ms:{...id,maximum:5000}},
+  hover:{...selector,frame:id,mark},wait:{ms:{...id,maximum:5000}},
   type:{...selector,text:{...str,minLength:1,description:'Insert short single-line text at the focused caret. Use paste for long or multiline text.'}},
   paste:{...selector,text:pastePayload,value:pastePayload},
   toggle:{...selector,desired:bool,on:bool,checked:bool},
@@ -101,9 +108,10 @@ const operations={
   local:{goal:{...label,maxLength:3000},maxTurns:{...id,maximum:30},vision:bool,files:{type:'array',items:label,maxItems:16}},
   filePick:{files:{type:'array',items:label,minItems:1},path:label,trigger:label,ms},
   waitFor:{...selector,title:label,untilText:label,absent:bool,ms,visualFallback:bool,region:pixelSearch.region},
-  drag:{...selector,value:label,frame:id,x:coord,y:coord,dx:coord,dy:coord,visualFallback:bool,
+  drag:{...selector,value:label,frame:id,mark,gapMs,x:coord,y:coord,dx:coord,dy:coord,visualFallback:bool,
     button:{...str,enum:['left','right','middle']},ms:{...id,maximum:20000}},
-  stroke:{frame:id,points:{type:'array',minItems:2,maxItems:64,items:strokePoint},button:{...str,enum:['left','right','middle']},ms:{...id,maximum:5000}},
+  ink:{frame:id,gapMs,shapes:{type:'array',minItems:1,maxItems:32,items:{type:'object'}},button:{...str,enum:['left','right','middle']},ms:{...id,maximum:5000}},
+  stroke:{frame:id,gapMs,points:{type:'array',minItems:2,maxItems:64,items:strokePoint},button:{...str,enum:['left','right','middle']},ms:{...id,maximum:5000}},
   key:{hold,...selector,keys:label,key:label,value:label},
   scrollIntoView:selector,
   scroll:{direction:{...str,enum:['up','down','left','right']},amount:{...id,maximum:1000},dx:ticks,dy:ticks,times:{...id,maximum:20}},
@@ -119,14 +127,16 @@ const operations={
   pageText:{window:id,limit:id,find:str},
   assert:check
 }
-const required={fillForm:['fields'],extract:['target','into'],open:['app'],launch:['app'],window:['window'],navigate:['url'],wait:['ms'],type:['text'],assert:['type','value'],local:['goal'],stroke:['points']}
+const required={fillForm:['fields'],extract:['target','into'],open:['app'],launch:['app'],window:['window'],navigate:['url'],wait:['ms'],type:['text'],assert:['type','value'],local:['goal'],ink:['shapes'],stroke:['points']}
 const targets=['name','target','control']
-const groups={click:[[...targets,'frame','intent','visual']],hover:[targets],fill:[targets,['value','text']],toggle:[targets,['desired','on','checked']],
+const groups={click:[[...targets,'frame','mark','intent','visual']],hover:[[...targets,'mark']],fill:[targets,['value','text']],toggle:[targets,['desired','on','checked']],
   scrollIntoView:[targets],scroll:[['direction','dx','dy']],
-  key:[['keys','key','value']],select:[targets,['option','value']],filePick:[['files','path']],waitFor:[[...targets,'role','type','title','untilText']],drag:[[...targets,'x'],['value','dx','dy']],findVisual:[['text','color','icon']]}
+  key:[['keys','key','value']],select:[targets,['option','value']],filePick:[['files','path']],waitFor:[[...targets,'role','type','title','untilText']],drag:[[...targets,'x','mark'],['value','dx','dy']],findVisual:[['text','color','icon']]}
 const condition=object(check,['type','value'])
+const repeatLimit={...id,maximum:25}
+const repeat=object({times:repeatLimit,max:repeatLimit,until:condition},['until'])
 const variants=Object.entries(operations).map(([op,fields])=>{
-  const variant=object({op:{...str,enum:[op]},when:{anyOf:[condition,object({check:condition},['check'])]},repeat:object({max:{...id,maximum:40},until:condition},['max','until']),...fields},['op',...(required[op]??[])])
+  const variant=object({op:{...str,enum:[op]},when:{anyOf:[condition,object({check:condition},['check'])]},repeat,...fields},['op',...(required[op]??[])])
   if(groups[op]) variant.allOf=groups[op].map(names=>({anyOf:names.map(name=>({required:[name]}))}))
   return variant
 })
@@ -244,18 +254,36 @@ function distance(a,b) {
   return d.at(-1)
 }
 const heldKey=s=>s.op==='key' && s.hold && !s.target && !s.control && !s.name && s.keys && !destructiveKey(s.keys)
+const markCenter=({x,y,w,h})=>({x:x+Math.floor(w/2),y:y+Math.floor(h/2)})
+const drawMs=a=>(a.ms??(a.points?Math.min(250,10*a.points.length):200))+(a.gapMs??12)
+const inFrame=(a,bounds)=>{
+  const points=a.points??[[a.x,a.y],[a.toX,a.toY]]
+  return points.every(([x,y])=>Number.isInteger(x) && Number.isInteger(y) && x>=0 && y>=0 &&
+    x<=100000 && y<=100000 && x<(bounds?.width??Infinity) && y<(bounds?.height??Infinity))
+}
 const panel=s=>s.op==='ocr' && (s.region || s.target)
 // One OCR pass over a region. It returns a clickable frame, the lines and any requested labels.
 const panelRead=(s,window)=>({op:'findVisual',window,labels:[s.target??[]].flat(),
   ...Object.fromEntries(['frame','region','limit'].filter(k=>k in s).map(k=>[k,s[k]]))})
-const pixel=s=>s && (s.frame && s.op==='click' || s.op==='drag' && s.x!==undefined || heldKey(s) || ['watch','ocr','reflex','findVisual','activate','pageText','moveRel','shot','stroke'].includes(s.op))
+const pixel=s=>s && (s.mark || s.frame && s.op==='click' || s.op==='drag' && s.x!==undefined || heldKey(s) || ['watch','ocr','reflex','findVisual','activate','pageText','moveRel','shot','stroke','ink'].includes(s.op))
 // Input at the pixels of one frame, so it belongs to the one window in that image.
-const framed=s=>pixel(s) && ['click','drag','stroke'].includes(s.op)
+const framed=s=>pixel(s) && ['click','hover','drag','stroke','ink'].includes(s.op)
+// A visual decision cannot authorize input whose effect has no independent
+// control label, including a default button reached through the keyboard.
+const opaquePress=s=>s.enter || ['activate','reflex','local','filePick','navigate','drag','stroke','ink'].includes(s.op) ||
+  s.op==='click' && (s.frame || s.mark || s.visual || s.visualFallback) ||
+  s.op==='key' && (!s.target && !s.name && !s.control || enterKey.test(s.keys??s.key??s.value) || destructiveKey(s.keys??s.key??s.value))
+const hasLineBreak=value=>typeof value==='string' && /[\r\n]/.test(value)
+const hasLabel=text=>typeof text==='string' && /[\p{L}\p{N}]/u.test(text)
 function validateFormat(value,format,path) {
   try { displays(value,format) }
   catch(e) { invalid(path,e.message,'INVALID_FORMAT') }
 }
 function validateCheck(s,path) {
+  if(s.type==='visual') {
+    if(!s.region || !s.region[2] || !s.region[3]) invalid(path+'.region','Visual checks need a region [x,y,w,h]')
+    if(s.name || s.value.length>320 || /[\x00-\x1f]|\$\{/.test(s.value)) invalid(path+'.value','Expected a literal visual question up to 320 characters')
+  } else if(s.region || s.options) invalid(path,'Only visual checks accept region or options')
   if(s.type==='textNear' && !s.name) invalid(path+'.name','Missing label')
   if(s.control && s.type!=='fieldEquals') invalid(path+'.control','Only fieldEquals accepts control')
   if(s.type==='fieldEquals') {
@@ -283,12 +311,32 @@ function compileStep(s,i) {
     for(const k of keys.slice(1)) check(s[k]===s[keys[0]],k,'Conflicting '+keys.join(' and '))
     return s[keys[0]]
   }
-  if(s.when) validateCheck(s.when.check??s.when,path+'.when')
-  if(s.repeat) {
-    validateCheck(s.repeat.until,path+'.repeat.until')
-    check(!switchesOwner(s) && !pixel(s) && !s.visual && !s.visualFallback && !['local','key','filePick','type','paste','drag'].includes(s.op) && !s.enter &&
-      ![s.target,s.name,s.intent,s.option,...Object.keys(s.fields??{})].flat().some(commit),'repeat','Commit or opaque action forbidden in repeat')
+  if(s.when) {
+    const test=s.when.check??s.when
+    validateCheck(test,path+'.when')
+    if(test.type==='visual') {
+      check(!opaquePress(s) && ![s.target,s.name,s.intent,s.visual,s.option,s.op==='select' && s.value,...Object.keys(s.fields??{})].flat().some(isCommitText),
+        'when','A visual check cannot authorize a commit')
+    }
   }
+  if(s.repeat) {
+    check(('max' in s.repeat)!==('times' in s.repeat),'repeat','Specify repeat.times from 1 to 25 (or max)')
+    validateCheck(s.repeat.until,path+'.repeat.until')
+    const implicitEnter=s.multiline || s.op==='fill' && hasLineBreak(s.value??s.text) ||
+      Object.values(s.fields??{}).some(v=>hasLineBreak(v.value??v))
+    check(!switchesOwner(s) && !pixel(s) && !s.visual && !s.visualFallback && !['local','key','filePick','type','paste','drag','navigate'].includes(s.op) &&
+      !s.enter && !implicitEnter &&
+      ![s.target,s.name,s.intent,s.option,s.op==='select' && s.value,...Object.keys(s.fields??{})].flat().some(isCommitText),'repeat','Commit or opaque action forbidden in repeat')
+  }
+  if(s.op==='ink') return validateInkStep(s,path)
+  if(s.mark) {
+    check(!['target','name','type','role','control','exact','optional','x','y','intent','visual','visualFallback','value'].some(k=>k in s),
+      'mark','Use mark without a selector or coordinates')
+    if(s.op==='drag') check(s.dx || s.dy,'dx','Drag needs nonzero dx or dy')
+    if('double' in s && s.count) check(s.count===(s.double?2:1),'count','Conflicting count and double')
+    return s
+  }
+  if(s.op==='hover') check(!s.frame,'frame','Hover with frame requires mark')
   if(s.op==='extract') check(/^[a-z_]\w*$/i.test(s.into),'into','Invalid variable')
   if(s.op==='fillForm') {
     const fields=Object.entries(s.fields)
@@ -304,7 +352,7 @@ function compileStep(s,i) {
     if(points) check(s.x!==undefined && s.y!==undefined && !text && !s.control && s.value===undefined && !s.visualFallback,'x',
       'Pixel drag takes x, y and dx or dy. Label drag takes target and value, dx or dy')
     check(s.value===undefined?s.dx || s.dy:!('dx' in s || 'dy' in s),'dx','Drag to a value label or by a nonzero dx or dy')
-    check(![text,s.value].flat().some(commit),'target','A drag cannot commit')
+    check(![text,s.value].flat().some(isCommitText),'target','A drag cannot commit')
     if(s.visualFallback) check(typeof text==='string' && !s.control,'visualFallback','Visual fallback needs one target or name label')
     const role=alias('role','type')
     try { validateActions([panelRead({target:[text??[],s.value??[]].flat()},1)]) } catch(e) { invalid(path+'.target',e.message,'INVALID_STEP') }
@@ -352,6 +400,7 @@ function compileStep(s,i) {
     return s
   }
   if(s.op==='shot') {
+    check(!s.som || !(s.grid || s.marks),'som','Use som separately from grid and marks')
     const coords=['x','y','w','h'].filter(k=>k in s)
     check(!coords.length || coords.length===4,'x','Shot requires x, y, w and h together')
     check(!s.png || (!coords.length && s.crop!=='full'),'png','PNG requires a client shot')
@@ -382,7 +431,7 @@ function compileStep(s,i) {
     check(typeof text==='string' && !s.control && !s.visual,'visualFallback','Visual fallback needs one target or name label')
     // Reading a commit label is safe. OCR can miss text, so it never proves absence.
     if(reads) check(!s.absent,'visualFallback','Visual fallback cannot prove absence')
-    else check(!commit(text) && !commit(s.intent),'visualFallback','Commit requires an exact UIA label, never a visual fallback')
+    else check(!isCommitText(text) && !isCommitText(s.intent),'visualFallback','Commit requires an exact UIA label, never a visual fallback')
     try { validateActions([{op:'findVisual',window:1,text,unique:true,...(s.region && {region:s.region})}]) } catch(e) { invalid(path+'.target',e.message,'INVALID_STEP') }
   }
   const value=alias('value','text'), desired=alias('desired','on','checked')
@@ -445,12 +494,12 @@ export function compileMacro(spec,options={}) {
     } else validate(spec,macroSchema,'macro')
     if(spec.shot && steps.length===maxSteps) invalid('macro.shot','Trailing shot exceeds '+maxSteps+' steps')
     if(spec.shot) steps.push(compileStep({op:'shot',...spec.shot},steps.length))
-    if(steps.some(s=>s.op==='filePick' && commit(s.trigger))) invalid('macro.steps','Commit forbidden in file picker trigger')
-    if(spec.dismiss?.some(commit)) invalid('macro.dismiss','Commit forbidden in dismiss')
+    if(steps.some(s=>s.op==='filePick' && isCommitText(s.trigger))) invalid('macro.steps','Commit forbidden in file picker trigger')
+    if(spec.dismiss?.some(isCommitText)) invalid('macro.dismiss','Commit forbidden in dismiss')
     if(spec.autoStart!=null && options.autoStart!=null && spec.autoStart!==options.autoStart)
       invalid('macro.autoStart','Conflicting autoStart options')
     spec.verify?.forEach((s,i)=>validateCheck(s,'macro.verify['+i+']'))
-    if(jitHit(spec.steps) && !commitsGuarded([...steps,...(spec.verify??[]).map(()=>({op:'assert'}))]))
+    if(jitHit(spec.steps) && !commitsGuarded([...steps,...(spec.verify??[]).map(v=>({op:'assert',...v}))]))
       invalid('macro.steps','A replayed commit needs an expected assertion value','JIT_UNGUARDED_COMMIT',
         'Record the workflow with an assert step next to each commit, or pass verify with the replay.')
     const pattern=titlePattern(spec.titlePattern,'macro')
@@ -523,7 +572,7 @@ function score(c,s,eligible,win) {
   if(s.op==='select' && !['combobox','button','splitbutton','menuitem','listitem','menu'].includes(role(c.type))) return 0
   if(!s.target) return 1
   const a=norm(titleOf(c)), b=norm(s.target), inferred=!norm(c.name)
-  if(inferred && commit(s.target)) return 0
+  if(inferred && isCommitText(s.target)) return 0
   if(a===b && !c.truncated) return 1
   if(s.exact || !a || inferred) return 0
   const words=t=>new Set(t.match(/[\p{L}\p{N}]+/gu))
@@ -614,7 +663,7 @@ function toggleMatches(view,{c,s}) {
 // Only these steps may start from rows that the helper repeated. They use a row to
 // find a target, and native input checks that control again before it acts.
 const suggests=s=>s.op==='scroll' || s.op==='key' && !s.target && !s.control ||
-  ['click','hover'].includes(s.op) && ![s.target].flat().some(commit)
+  ['click','hover'].includes(s.op) && ![s.target].flat().some(isCommitText)
 const complete=(ui,eligible=live)=>!ui.partial && !ui.controls.some(c=>c.truncated || !eligible(c))
 const signature=ui=>JSON.stringify([ui.title,ui.controls.map(c=>[c.type,c.name,c.enabled,c.toggle,c.selected,c.value])])
 
@@ -653,8 +702,8 @@ function sameNumber(win,view,c,expected,actual) {
   return nativeView(win,view) && [expected,actual].every(t=>plain.test(t) && few(t) && redactCard('value',t)===t) && short(expected)===short(actual) &&
     !protectedValue(c) && !sensitiveField(c) && !/\b(?:code|card|expiry|zip|postal|phone|account|serial)\b/i.test(titleOf(c))
 }
-const namesCommit=view=>view.controls.some(c=>commit(c.name))
-const inputOps=new Set(['click','key','text','pasteText','setValue','selectItem','drag','stroke','scroll','activate','reflex','moveRel'])
+const namesCommit=view=>view.controls.some(c=>isCommitText(c.name))
+const inputOps=new Set(['click','hover','key','text','pasteText','setValue','selectItem','drag','stroke','scroll','activate','reflex','moveRel'])
 // A failure returns at most this many rows. An inspection returns up to 250.
 const failureLimit=48
 // The text went in unchanged: it is the whole value, or the old value with
@@ -695,7 +744,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
   }
   const replay=jitHit(spec?.steps)
   if(replay) out.jitHit={...replay}
-  let compiled,dismissals=0,dispatched=false
+  let compiled,dismissals=0,dispatched=false,visualDepended=false
   // One lock per input that was not read back: {id,window,pid,control,field,state,web}.
   // A web lock is strict everywhere. So is one from a caller that gives no scope.
   let locks=(Array.isArray(options.unverified) ? options.unverified : options.unverified===true ? [{web:true}] : [])
@@ -730,6 +779,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
   // The helper stops at 60 windows. A full list cannot show that a window is new.
   const windowIds=list=>Array.isArray(list) && list.length<60 ? new Set(list.map(w=>w.window)) : undefined
   const followable=s=>!!s && !switchesOwner(s) && s.op!=='filePick'
+  const mayFollow=s=>followable(s) && (!framed(s) || !!lastFrame && lastFrame.window!==owner?.window)
   const unlist=()=>{ baseline=undefined; listed=false }
   async function listWindows() {
     if(listed || !follows || !owner.pid || !nativeApp(owner)) return
@@ -747,48 +797,64 @@ export async function executeMacro(controller, session, spec, options = {}) {
     ui=undefined
     bindings.clear()
     aliases.length=0
-    for(const k of ['shot','png','clipboardCopied']) delete out[k]
+    for(const k of ['shot','marks','png','clipboardCopied']) delete out[k]
   }
   function guard() {
     if(out.stopped) throw Error('Stopped: '+out.stopped)
     signal.throwIfAborted()
     requireThat(now()<deadline,'Macro deadline exceeded')
   }
-  async function send(actions,observation=false) {
+  async function send(actions,observation=false,packet) {
     guard()
-    const mutating=actions.some(a=>!['windows','state','ui','value','settle','wait','pageText','ocr','watch','findVisual'].includes(a.op))
+    const mutating=actions.some(a=>!['windows','state','ui','value','settle','wait','pageText','ocr','watch','findVisual','peek'].includes(a.op))
     const input=!!owner && actions.some(a=>inputOps.has(a.op))
     if(input) {
       await listWindows()
+      guard()
       justListed=undefined
     }
     const previous=dispatched
     if(mutating) dispatched=true
-    const r=await (options.runBatch?options.runBatch(actions):controller.run(session,actions))
+    if(packet) packet.sent=true
+    const r=await (options.runBatch?options.runBatch(actions,Math.max(1,Math.floor(deadline-now()))):controller.run(session,actions))
+    // Save this exact receipt before a stop, reset or expired deadline can
+    // throw, or any recovery observation can replace the native evidence.
+    if(packet) packet.receipt=r
+    requireThat(r,'Missing native receipt')
     if(mutating && noDispatch(r)) dispatched=previous
     else if(input) {
       owner.acted=true
       owner.opening={baseline}
     }
     const image=r.shot?.frame ? r.shot : [r.findVisual,...Array.isArray(r.results)?r.results:[]].findLast(x=>x?.frame && x.width)
-    if(image) lastFrame={frame:image.frame,width:image.width,height:image.height,window:image.window??actions[0].window}
+    if(image && (r.shot || image.frame!==lastFrame?.frame)) {
+      lastFrame={frame:image.frame,width:image.width,height:image.height,window:image.window??actions[0].window,
+        ...(Array.isArray(image.marks) && {marks:image.marks})}
+      if(image.frame!==out.shot?.frame) delete out.marks
+    }
     const recovering=resetPending
-    if(r.stopped) out.stopped=r.stopped
+    if(r.stopped) {
+      out.stopped=r.stopped
+      if(!packet) for(const k of ['completed','attempted','uncertain']) if(r[k]!==undefined) out[k]=r[k]
+    }
     if(dispatchRisk(r)) writeBarrier++
-    if(r.displayReset) {
+    const reset=r.displayReset || r.peek?.displayReset
+    if(reset) {
       invalidate()
+      lastFrame=undefined
       writeBarrier++
       resetPending=true
       out.displayReset=true
       out.displayRecovered=false
     }
     guard()
-    if(r.displayReset && !observation) {
+    if(reset && (packet || actions.some(a=>a.op==='peek'))) throw resetError(r)
+    if(reset && !observation) {
       if(recovering || !r.displayRecovered || !owner?.pid || actions[0].window!==owner.window) throw resetError(r)
       await scan(owner,false,true)
       // An old frame, value or bound control is never usable as proof, even
       // after a successful broad observation. Do not repeat the request.
-      if(['shot','value','ui','state','focus','findVisual'].includes(actions[0].op)) throw resetError(r)
+      if(['shot','ocr','value','ui','state','focus','findVisual'].includes(actions[0].op)) throw resetError(r)
     }
     return r
   }
@@ -948,12 +1014,12 @@ export async function executeMacro(controller, session, spec, options = {}) {
       await delay(Math.min(gap,end-now()),undefined,{signal})
     }
   }
-  async function settle(profile,win=owner,until=Infinity) {
+  async function settle(profile,win=owner,until=Infinity,fresh=false) {
     const {quietMs,gapMs}=profiles[profile]
     const timeoutMs=Math.min(profiles[profile].timeoutMs,Math.max(1,Math.floor(until-now())))
     let r
     try {
-      r=await native({op:'settle',window:win.window,quietMs,ms:timeoutMs,limit:500,...scanOptions(win)})
+      r=await native({op:'settle',window:win.window,quietMs,ms:timeoutMs,limit:500,...scanOptions(win,bypassMirror || fresh && supportsFresh)})
     } catch(e) {
       guard()
       if(!/Window focus or popup changed|Popup changed/.test(e.message)) throw e
@@ -1085,7 +1151,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
   function popupEnter() {
     if(!owner.parent) return
     requireThat(owner.acted,'A popup opened. Act on it by name before Enter.')
-    requireThat(!cut(ui) && !namesCommit(ui) && !commit(ui.title),'Commit requires an exact UIA label. Click it by name in this popup.')
+    requireThat(!cut(ui) && !namesCommit(ui) && !isCommitText(ui.title),'Commit requires an exact UIA label. Click it by name in this popup.')
   }
   // Every Enter passes here right before it is sent. The checks can look at the window once
   // more, which clears dirty and expires the IDs. So set dirty after this, and send the key
@@ -1196,7 +1262,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       throw Error('Missing unique exact UIA target')
     }
     if(s.op==='extract') s={...s,exact:true}
-    if(s.op==='click' && commit(s.target)) s={...s,exact:true}
+    if(s.op==='click' && isCommitText(s.target)) s={...s,exact:true}
     const pool=poolFor(s)
     // Repeated or cut rows never prove that a target is missing or ambiguous.
     if(weak() && candidates(pool,s).length!==1) {
@@ -1244,9 +1310,9 @@ export async function executeMacro(controller, session, spec, options = {}) {
     let hit
     if(ties.length===1) { out.uiaDirectHits++; hit=ties[0].c }
     else if(s.visual) return
-    else if(ties.length>1 && !insertion(s) && s.op!=='extract' && !(s.op==='click' && ties.some(t=>commit(t.c.name)))) hit=await ground(s,ties)
+    else if(ties.length>1 && !insertion(s) && s.op!=='extract' && !(s.op==='click' && ties.some(t=>isCommitText(t.c.name)))) hit=await ground(s,ties)
     if(hit) {
-      if(ties.length===1 && !commit(hit.name) && key && playbook && s.verify!==false && !hit.truncated && !hit.sensitive && !hit.isSensitive && !hit.protected)
+      if(ties.length===1 && !isCommitText(hit.name) && key && playbook && s.verify!==false && !hit.truncated && !hit.sensitive && !hit.isSensitive && !hit.protected)
         aliases.push([key,s.target,hit.name,s.role])
       return report(s,hit)
     }
@@ -1254,6 +1320,8 @@ export async function executeMacro(controller, session, spec, options = {}) {
       if(!ties.length && (s.op==='fill' || insertion(s)) && pool.some(c=>live(c) && !secret(c) &&
         (!s.target || norm(c.name)===norm(s.target)) && !editable(c,owner)))
         throw Object.assign(Error('EDITOR_UNSUPPORTED: target is not a verified writable editor'),{code:'EDITOR_UNSUPPORTED'})
+      if(!ties.length && (owner.scope??spec.scope??'page')==='page' && !nativeApp(owner))
+        out.hint='scope:"page" walks only the web document and skips browser tabs/toolbar; retry with scope:"window" for browser chrome.'
       throw Error((ties.length?'Ambiguous':'Missing')+' UIA target '+(s.target??s.control))
     }
   }
@@ -1314,7 +1382,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
   // that was searched. A miss or an ambiguous match sends no input.
   async function visualFallback(s) {
     const {window}=owner
-    requireThat(!commit(s.target),'Commit requires an exact UIA label')
+    requireThat(!isCommitText(s.target),'Commit requires an exact UIA label')
     await gate(true)
     const r=await run({op:'findVisual',window,text:s.target,unique:true})
     const hit=r.results?.[0]??r.findVisual, seen=Array.isArray(hit?.candidates)?hit.candidates:[]
@@ -1339,16 +1407,113 @@ export async function executeMacro(controller, session, spec, options = {}) {
     return frame
   }
   // The button goes down at the first point and up at the last, so those two lines decide what it can press.
-  async function clearEnds(frame,...rows) {
+  async function guardFrame(frame) {
     const guarded=await gate(true) || await inPopup()
     requireThat(lastFrame?.frame!==frame || !lastFrame.window || lastFrame.window===owner.window,'The frame belongs to another window. Take a new shot of this one')
-    if(guarded) for(const y of new Set(rows)) await confirmPoint(frame,y)
+    return guarded
   }
-  async function stroke(s) {
-    const frame=frameOf(s,'A stroke')
-    await clearEnds(frame,s.points[0][1],s.points.at(-1)[1])
+  async function clearEnds(frame,...rows) {
+    for(const y of new Set(rows)) await confirmPoint(frame,y)
+  }
+  function drawAction(s,frame) {
+    const common={window:owner.window,frame,...(s.button && {button:s.button}),...(s.ms && {ms:s.ms}),
+      ...(s.gapMs!==undefined && {gapMs:s.gapMs})}
+    if(s.points) return {op:'stroke',...common,points:s.points}
+    return {op:'drag',...common,x:s.x,y:s.y,toX:s.x+(s.dx??0),toY:s.y+(s.dy??0)}
+  }
+  // Only a completed prefix counts. A drag produces no result row. Ink has
+  // one source step, even when its native packet contains many brush paths.
+  async function drawPacket(actions,ink=false,prior=0,total=actions.length) {
+    const packet={}
     dirty=true
-    await run({op:'stroke',window:owner.window,frame,points:s.points,...(s.button && {button:s.button}),...(s.ms && {ms:s.ms})})
+    try {
+      const r=await send(actions,false,packet)
+      checked(r,actions.length)
+      requireThat(!r.attempted,'Uncertain drawing input')
+      if(ink) out.inkCompleted=prior+actions.length
+    } catch(e) {
+      if(!packet.sent) throw e
+      const r=packet.receipt
+      const known=Number.isInteger(r?.completed) && r.completed>=0 && r.completed<=actions.length
+      const n=known?r.completed:0
+      if(ink) {
+        if(prior+n===total) out.stepsExecuted++
+        out.inkCompleted=prior+n
+      } else {
+        out.stepsExecuted+=n
+        index+=Math.min(n,actions.length-1)
+      }
+      if(!known) {
+        out.phase='receipt'
+        out.unknownThrough=index+(ink?0:actions.length-1)
+      } else if(n===actions.length) out.phase='afterBatch'
+      // A native pre-press focus rejection leaves the next action untouched.
+      // Preserve the normal safe popup resume, never retry a dispatched path.
+      if(!ink && n>0 && n<actions.length && focusTransition.test(r.error) && noDispatch({...r,completed:0}))
+        dispatched=false
+      const response=known ? {...r,uncertain:r.attempted || r.uncertain} : {...r,completed:undefined,uncertain:true}
+      throw Object.assign(e,{drawPacket:true,response})
+    }
+  }
+  async function draw(s,steps) {
+    const ink=s.op==='ink', frame=frameOf(s,ink?'Ink':s.points?'A stroke':'A drag by x and y')
+    const same=framedIn(s,owner.window)
+    if(ink) requireThat(same,'Ink needs the current frame of this window')
+    const actions=ink ? compileInk(s,{w:lastFrame.width,h:lastFrame.height}).map(path=>drawAction(path,frame)) :
+      [drawAction(s,frame)]
+    const bounds=same?lastFrame:undefined
+    requireThat(inFrame(actions[0],bounds),'Gesture leaves the frame')
+    if(await guardFrame(frame)) {
+      // On a popup or with a scoped lock, inspect each path immediately
+      // before sending it. Earlier paths can change the next line.
+      for(const [i,a] of actions.entries()) {
+        const rows=a.points?[a.points[0][1],a.points.at(-1)[1]]:[a.y,a.toY]
+        await clearEnds(frame,...rows)
+        await drawPacket([a],ink,i,actions.length)
+      }
+      return
+    }
+    const eligible=t=>t && !t.when && !t.repeat && !t.optional && !t.role && t.exact===undefined && (t.button??'left')==='left' &&
+      (t.op==='stroke' || t.op==='drag' && t.x!==undefined) && (t.frame??(same?frame:undefined))===frame
+    // Legacy run adapters may still have an outstanding UIA view. Retire
+    // it with one input before switching to pure frame packets.
+    const canBatch=!legacy || options.runBatch || !ui
+    if(!ink && canBatch && !locks.length && !typed && !resetPending && (!lastFrame || same) && eligible(s)) {
+      let budget=Math.min(20000,deadline-now())-drawMs(actions[0])
+      for(let j=index+1;actions.length<maxActions && eligible(steps?.[j]);j++) {
+        // A final gesture that could open a followed popup needs its own
+        // windows baseline. Never take that baseline ahead of earlier input.
+        if(mayFollow(steps[j+1]) && owner.pid && nativeApp(owner)) break
+        const next=drawAction(steps[j],frame)
+        budget-=drawMs(next)
+        if(budget<0 || !inFrame(next,bounds)) break
+        actions.push(next)
+      }
+    }
+    await drawPacket(actions,ink)
+    if(!ink) {
+      index+=actions.length-1
+      out.stepsExecuted+=actions.length-1
+    }
+  }
+  async function marked(s) {
+    const frame=frameOf(s,'A numbered mark')
+    const box=framedIn(s,owner.window) && lastFrame.marks?.find(m=>m.id===s.mark)
+    requireThat(box,'Unknown or stale mark. Take a new shot with som:true')
+    const {window}=lastFrame
+    requireThat(s.op==='hover' || !isCommitText(box.label),'Commit requires an exact UIA label')
+    const {x,y}=markCenter(box)
+    const {when,double,dx,dy,...action}=s
+    if(double) action.count=2
+    if(s.op==='drag') {
+      action.toX=x+(dx??0)
+      action.toY=y+(dy??0)
+    }
+    if(action.op==='drag') requireThat(inFrame({...action,x,y},lastFrame),'Drag leaves the frame')
+    const guarded=await guardFrame(frame)
+    if(guarded || s.op==='click' && (locks.length || !hasLabel(box.label)))
+      await clearEnds(frame,y,action.toY??y)
+    await run({...action,window,frame})
   }
   // By label, both ends come from UIA rows or both from one OCR image. By x and y
   // they come from the latest frame. Nothing is sent until both ends are known.
@@ -1359,12 +1524,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       requireThat(from.x!==to.toX || from.y!==to.toY,'Drag needs two different points')
       dirty=true
       return run({op:'drag',window,...(frame && {frame}),x:from.x,y:from.y,...to,
-        ...(s.button && s.button!=='left' && {button:s.button}),...(s.ms && {ms:s.ms})})
-    }
-    if(s.x!==undefined) {
-      const frame=frameOf(s,'A drag by x and y'), to=by(s)
-      await clearEnds(frame,s.y,to.toY)
-      return move(s,to,frame)
+        ...(s.button && s.button!=='left' && {button:s.button}),...(s.ms && {ms:s.ms}),...(s.gapMs!==undefined && {gapMs:s.gapMs})})
     }
     const labels=[s.target,s.value].filter(t=>t!==undefined)
     const ends=[]
@@ -1375,7 +1535,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       ends.push(c)
     }
     if(ends.length===(s.value===undefined?1:2)) {
-      requireThat(!ends.some(c=>commit(c.name) || c.truncated),'A drag cannot commit')
+      requireThat(!ends.some(c=>isCommitText(c.name) || c.truncated),'A drag cannot commit')
       await gate(true)
       // Revealing the second end can scroll the first.
       const [from,to]=ends.map(c=>rebind(ui,c))
@@ -1529,7 +1689,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       if(s.op==='select') item.noRepair=true
       else if(s.op==='toggle') {
         item.ok=state(c)===s.desired
-        requireThat(!s.repeat || !commit(c.name),'Commit cannot be repeated')
+        requireThat(!s.repeat || !isCommitText(c.name),'Commit cannot be repeated')
         if(state(c)!==s.desired) {
           toggled=true
           item.c=await clickBatch(win,c,undefined,false,s.desired)
@@ -1547,9 +1707,9 @@ export async function executeMacro(controller, session, spec, options = {}) {
       const next=steps?.[index+1]
       if(next?.when || next?.repeat || next?.value?.includes?.('$'+'{') || next?.verify===false || s.enter || next?.enter ||
         !(['fill','toggle'].includes(next?.op) || grouped && next?.op==='select') || view!==ui) break
-      if(Array.isArray(next.target) || commit(next.target)) break
+      if(Array.isArray(next.target) || isCommitText(next.target)) break
       const hits=candidates(poolFor(next),next)
-      if(hits.length!==1 || commit(hits[0].c.name) || hits[0].score!==1 || used.has(hits[0].c.control)) break
+      if(hits.length!==1 || isCommitText(hits[0].c.name) || hits[0].score!==1 || used.has(hits[0].c.control)) break
       if(next.op==='select') {
         // Settle after a toggle first. A refused selection is retried from a fresh view.
         if(toggled) break
@@ -1661,7 +1821,11 @@ export async function executeMacro(controller, session, spec, options = {}) {
   }
   async function filePick(s) {
     const {window,pid}=owner, {files}=s
-    if(s.trigger) await clickBatch(owner,await choose({op:'click',target:s.trigger}))
+    if(s.trigger) {
+      const opener=await choose({op:'click',target:s.trigger})
+      requireThat(!isCommitText(opener.name),'Commit forbidden in file picker trigger')
+      await clickBatch(owner,opener)
+    }
     const timeout=s.ms??5000
     dirty=true
     function transient(e) {
@@ -1732,7 +1896,31 @@ export async function executeMacro(controller, session, spec, options = {}) {
     },timeout,'Open dialog did not close')
     await recoverOwner()
   }
+  async function visualCheck(v) {
+    guard()
+    // A negative condition can also decide which later steps run.
+    visualDepended=true
+    const {window}=owner, frame=lastFrame?.window===window ? lastFrame.frame : undefined
+    // No cloud settings, credentials or classifier callbacks come from the macro.
+    if(!owner.app && cloudDecideEnabled(options.env)) await refreshTitle(owner)
+    const answer=await evaluateVisualCheck({
+      run:action=>{
+        requireThat(!out.displayReset && owner.window===window,'Visual check lost its window')
+        return run(action)
+      },
+      window,frame,app:owner.app,ui,question:v.value,region:v.region,options:v.options,
+      timeoutMs:Math.max(1,Math.min(v.ms??1500,30000,Math.floor(deadline-now()))),
+      signal,env:options.env,decider:options.visualDecider
+    })
+    guard()
+    if(out.displayReset) throw resetError()
+    out.visual=answer
+    if(typeof answer.ok!=='boolean')
+      throw Object.assign(Error(answer.reason),{code:'VISUAL_UNAVAILABLE',visualCheck:true})
+    return answer.ok
+  }
   async function check(v,attempt) {
+    if(v.type==='visual') return visualCheck(v)
     const contains=t=>norm(t).includes(norm(v.value))
     const rows=ui.controls.filter(c=>live(c) && !secret(c))
     const matches=rows.filter(c=>norm(c.name)===norm(v.type==='fieldEquals'?v.name:v.value))
@@ -1767,7 +1955,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
         }
         const value=await read(ui,c)
         const equal=value!=='[redacted]' && (fieldMatches(v.value,value,v.format) || !v.format && sameNumber(owner,ui,c,v.value,value))
-        if(equal) prove(c,!v.control && !norm(c.name))
+        if(equal && attempt) prove(c,!v.control && !norm(c.name))
         return equal
       }
       case 'anyTextIncludes':
@@ -1787,13 +1975,13 @@ export async function executeMacro(controller, session, spec, options = {}) {
       const attempt={}
       try {
         if(!await check(v,attempt)) {
-          if(!v.ms) failures.push(safeCheck(v))
+          if(!v.ms || v.type==='visual') failures.push(safeCheck(v))
           else await poll(async end=>{ await scan(owner,true,false,end); return check(v,attempt) },v.ms,'Assertion timeout')
         }
       }
       catch(e) {
         guard()
-        if(attempt.scroll==='pending' || resetPending || e.code==='DISPLAY_RESET') throw e
+        if(v.type==='visual' || attempt.scroll==='pending' || resetPending || e.code==='DISPLAY_RESET') throw e
         failures.push({...safeCheck(v),reason:safeError(e.message)})
       }
     }
@@ -1976,7 +2164,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       return false
     }
     try {
-      requireThat(!commit(found.c.name),'Commit cannot be selected')
+      requireThat(!isCommitText(found.c.name),'Commit cannot be selected')
       await clickBatch(found.win,found.c)
     } catch(e) {
       guard()
@@ -2068,6 +2256,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     const rows=Object.entries(s.fields).map(([target,input],order)=>{
       const toggle=typeof input==='boolean'
       const value=toggle?input:substitute(input.value??input)
+      requireThat(!s.repeat || !hasLineBreak(value),'Multiline fill forbidden in repeat')
       const choices=[]
       const exact=ui.controls.filter(c=>clean(titleOf(c))===clean(target) && (toggle ?
         ['RadioButton','CheckBox'].includes(c.type) : field(c,owner)))
@@ -2085,7 +2274,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
         if(!norm(c.name) && name!==clean(target)) continue
         const weight=Math.max(score({...c,name},{op,target:clean(target)},fresh,owner),
           usable(c)?synonym(meanings.get(c),wanted):0)
-        if(weight<0.6 || !clean(target) || !name || toggle && commit(c.name) && (s.repeat || norm(c.name)!==norm(target))) continue
+        if(weight<0.6 || !clean(target) || !name || toggle && isCommitText(c.name) && (s.repeat || norm(c.name)!==norm(target))) continue
         choices.push({c,weight,step:{op,target:titleOf(c),role:c.type,exact:true,reported:true,
           ...(toggle?{desired:value}:op==='select'?{option:value}:{value,format:input.format})}})
       }
@@ -2120,7 +2309,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       if(step.op==='fill') compileStep(step,index)
       if(step.op==='select') {
         validate(step.option,optionLabel,'option')
-        requireThat(!commit(step.target) && !commit(step.option),'Commit cannot be selected')
+        requireThat(!isCommitText(step.target) && !isCommitText(step.option),'Commit cannot be selected')
       }
       requireThat(candidates(ui.controls,step,fresh).length===1,'Ambiguous form binding')
     })
@@ -2282,13 +2471,21 @@ export async function executeMacro(controller, session, spec, options = {}) {
   let closeRequested=false
   async function step(s,steps,grouped=false) {
     const {window}=owner
+    if(s.op==='ink') out.inkCompleted=0
+    if(visualDepended) requireThat(!opaquePress(s),'A visual check cannot authorize an opaque press')
     if(s.op==='shot') {
       const {x,y,w,h,png,max=png?undefined:1024,copyToClipboard}=s
       ui=undefined
       const r=await run({op:'shot',...(x===undefined ? {window,crop:s.crop??'client'} : {x,y,w,h}),
-        ...(max && {max}),...(png && {png}),...(copyToClipboard && {copyToClipboard}),...(s.grid && {grid:true}),...(s.marks && {marks:true}),...(s.quality && {quality:s.quality})})
+        ...(max && {max}),...(png && {png}),...(copyToClipboard && {copyToClipboard}),...(s.grid && {grid:true}),...(s.marks && {marks:true}),...(s.som && {som:true}),...(s.quality && {quality:s.quality})})
       requireThat(r.shot,'Missing screenshot')
       out.shot=r.shot
+      if(s.som) {
+        const {marks,...shot}=r.shot
+        requireThat(Array.isArray(marks),'Missing numbered marks')
+        out.marks=marks
+        out.shot=shot
+      }
       for(const key of ['png','clipboardCopied']) {
         const value=r[key]??r.results?.find(row=>row?.[key]!=null)?.[key]??r.shot[key]
         if(value===undefined) delete out[key]
@@ -2297,11 +2494,12 @@ export async function executeMacro(controller, session, spec, options = {}) {
       return
     }
     if(pixel(s)) {
-      if(s.op==='drag' || s.op==='stroke') {
-        const sent=await (s.op==='drag' ? drag(s) : stroke(s))
+      if(s.mark || s.op==='drag' || s.op==='stroke' || s.op==='ink') {
+        await (s.mark ? marked(s) : draw(s,steps))
+        if(s.op==='ink') delete out.inkCompleted
         ui=undefined
         dirty=false
-        return sent
+        return
       }
       const {when,repeat,...action}=panel(s) ? panelRead(s,window) : s
       if(s.op==='key') {
@@ -2315,7 +2513,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       requireThat(!action.window || action.window===window,'Window mismatch')
       // Neither can be checked for a commit, so any lock on this process blocks both.
       if(['activate','reflex'].includes(s.op)) requireThat(!locks.some(l=>l.web || near(l)) && (!locks.length || nativeApp(owner)),'Unverified prior fill')
-      if(s.op==='click' && (await gate(true) || await inPopup())) await confirmPoint(s.frame,s.y)
+      if(s.op==='click' && await guardFrame(s.frame)) await confirmPoint(s.frame,s.y)
       const result=await send([action])
       if(s.op==='activate' && (result.needsForeground || result.results?.[0]?.activated===false)) {
         // Only the caller may choose to take the foreground. Never fall back here.
@@ -2372,7 +2570,9 @@ export async function executeMacro(controller, session, spec, options = {}) {
       },s.ms??4000,'Wait condition not met',s.optional)
     }
     if(s.op==='filePick' && !s.trigger && owner.pid) return filePick(s)
-    if(!ui || dirty || weak() && !suggests(s)) await scan(owner,true,false,deadline,!dirty && suggests(s))
+    const localProof=visualDepended && s.op==='assert' && !usesVisual(s)
+    if(localProof) await scan()
+    else if(!ui || dirty || weak() && !suggests(s)) await scan(owner,true,false,deadline,!dirty && suggests(s))
     if(s.op==='fillForm') return fillForm(s)
     if(s.op==='navigate') return navigate(s)
 
@@ -2392,7 +2592,11 @@ export async function executeMacro(controller, session, spec, options = {}) {
       requireThat(result?.ok===true,result?.error || result?.outcome || 'Local subgoal failed')
       return
     }
-    if(s.op==='assert') return verify([s])
+    if(s.op==='assert') {
+      await verify([s])
+      if(localProof && !weak()) visualDepended=false
+      return
+    }
     if(s.op==='drag') return drag(s)
     if(s.op==='filePick') return filePick(s)
     if(s.op==='scroll') {
@@ -2434,14 +2638,18 @@ export async function executeMacro(controller, session, spec, options = {}) {
       closeRequested=norm(s.keys)==='alt+f4'
       return
     }
-    if(s.visual && (commit(s.target) || commit(s.visual) || commitBlocked())) throw Error('Commit requires an exact UIA label')
+    if(s.visual && (isCommitText(s.target) || isCommitText(s.visual) || commitBlocked())) throw Error('Commit requires an exact UIA label')
     let c=await choose(s)
     if(!c) return s.visual ? visualClick(s) : s.visualFallback && unlisted(s) ? visualFallback(s) : false
-    if(['click','toggle','key'].includes(s.op) && (commit(c.name) || [s.target].flat().some(commit))) {
-      requireThat(!s.repeat && !c.truncated && !s.double && !(s.count>1) && !s.hold &&
+    const pressControl=['click','toggle','key'].includes(s.op)
+    if(pressControl && visualDepended)
+      requireThat(!c.truncated && hasLabel(c.name),'A visual check cannot authorize an opaque press')
+    if(pressControl && (isCommitText(c.name) || [s.target].flat().some(isCommitText))) {
+      requireThat(!s.repeat && (s.when?.check??s.when)?.type!=='visual' && !c.truncated && !s.double && !(s.count>1) && !s.hold &&
         [s.target].flat().some(t=>t && norm(t)===norm(c.name)),
         'Commit requires exact label, verified fills and no repeat')
       requireThat(!commitBlocked(),'Commit blocked by unverified input. Verify with assert fieldEquals before committing.')
+      requireThat(!visualDepended,'A visual check cannot authorize a commit. Verify with a local assertion first.')
     }
     if(s.enter) c=await clearEnter(c) // Before anything is written. form() asks again after it.
     switch(s.op) {
@@ -2461,7 +2669,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
         return
       }
       case 'select':
-        requireThat(!commit(c.name) && !commit(s.option),'Commit cannot be selected')
+        requireThat(!isCommitText(c.name) && !isCommitText(s.option),'Commit cannot be selected')
         {
           const item=note({c})
           const done=await select(s,c)
@@ -2529,11 +2737,11 @@ export async function executeMacro(controller, session, spec, options = {}) {
       unlist()
       // Pixels of a frame of this window never continue in a popup. So a burst of strokes needs
       // no list. The last one takes a fresh list if a step comes next that could.
-      follows=followable(steps[index+1]) && (!framed(steps[index+1]) || !!lastFrame && lastFrame.window!==owner?.window)
+      follows=mayFollow(steps[index+1])
       closeRequested=false
       if(s.when || s.repeat) {
         requireThat(owner,'A guarded step needs an existing window')
-        if(!ui || dirty || weak()) await scan()
+        if(s.repeat || (s.when?.check??s.when)?.type==='visual' || !ui || dirty || weak()) await scan()
         if(s.when && !await check(s.when.check??s.when)) continue
         if(s.repeat && await check(s.repeat.until)) continue
       }
@@ -2552,30 +2760,35 @@ export async function executeMacro(controller, session, spec, options = {}) {
           if(s.op==='fill') compileStep(current,index)
         }
         for(let n=1;;n++) {
+          guard()
           let done
           try { done=await step(current,s.repeat?undefined:steps) }
           catch(e) {
+            if(e.drawPacket || s.mark || s.op==='ink' || e.visualCheck) throw e
             // Nothing was sent. The step may belong to a popup, or to its parent again.
             const moved=!dispatched && !s.repeat && (await leavePopup(e) || await enterPopup(s))
             if(!moved) {
               if(dismissals>=2 || !spec.dismiss || !['click','fill','toggle','hover'].includes(s.op) ||
                 !(/^Missing .*UIA target/.test(e.message) || /covered/i.test(e.message) && e.response && noDispatch(e.response))) throw e
               const dismiss=await choose({op:'click',target:spec.dismiss,optional:true,exact:true},false)
-              if(!dismiss) throw e
+              if(!dismiss || isCommitText(dismiss.name)) throw e
               dismissals++
               await clickBatch(owner,dismiss)
               await settle('click')
             }
             if(!moved || s.op!=='wait') done=await step(current,moved?steps:undefined)
           }
-          if(dispatched) lastInput=s
+          if(dispatched) lastInput=steps[index]
           if(done!==false) out.stepsExecuted++
           else aliases.length=previous
           if(!s.repeat) break
-          if(!ui || dirty) await settle('click')
-          else await scan() // The step sent nothing, but the page may have changed.
+          if(!ui || dirty) {
+            await settle('click',owner,deadline,true)
+            if(weak()) await scan()
+          } else await scan() // The step sent nothing, but the page may have changed.
+          guard()
           if(await check(s.repeat.until)) break
-          requireThat(n<s.repeat.max,'Repeat exhausted')
+          requireThat(n<(s.repeat.times??s.repeat.max),'Repeat exhausted')
         }
       }
       const next=steps[index+1]
@@ -2620,7 +2833,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       for(const w of open.length ? open : [wrote.at(-1)??{}]) if(!w.lock) hold('unproven',w.c,w.shared)
     }
     if(index!=null && bindingIndex==null && out.stepsExecuted && !dispatched && !signal?.aborted && !resetPending && !out.stopped && !out.displayReset &&
-      !e.response?.uncertain && !compiled.steps[index].repeat && index<(spec.steps?.length??0) &&
+      !visualDepended && !e.visualCheck && !e.response?.uncertain && !compiled.steps[index].repeat && index<(spec.steps?.length??0) &&
       !(compiled.steps[index].op==='local' && lastInput)) {
       out.resumeId=crypto.randomUUID()
       Object.defineProperty(out,'remainingSteps',{value:spec.steps.slice(index)})
@@ -2756,7 +2969,7 @@ function claimLabels(rows) {
       continue
     }
     const label=c.name.trim().replace(/\s*[:*]+$/,'')
-    if(!label || commit(label)) continue
+    if(!label || isCommitText(label)) continue
     for(const {d,dx} of claim) {
       if(rows.some(e=>['CheckBox','RadioButton'].includes(e.type) && usable(e) && rowDistance(e,d)<Infinity && position(d)[0]-position(e)[0]<dx)) doubted.add(d)
       else if(unnamed(d) && usable(d)) named.push({c,d,label})
@@ -2842,8 +3055,12 @@ export function formatDenseMacroResult(result) {
   if(result.shot?.frame) header.push('frame='+number(result.shot.frame))
   const lines=[header.join(' ')]
   if(result.error) lines.push('! '+quote(redactCard('error',result.error)))
-  for(const k of ['instruction','hint','code','attempted','uncertain','displayReset','windowClosed','popup','png','clipboardCopied',
-    'unverified','jitHit','jit','watch','ocr','activate','reflex','findVisual','pageText','candidates','errors','failedChecks','remaining','localSteps']) {
+  for(const mark of result.marks??[]) {
+    const {x,y}=markCenter(mark)
+    lines.push('@mark '+number(mark.id)+' '+quote(redactCard('label',mark.label??mark.kind))+' '+number(x)+','+number(y))
+  }
+  for(const k of ['instruction','hint','code','phase','completed','unknownThrough','attempted','uncertain','displayReset','windowClosed','popup','png','clipboardCopied',
+    'inkCompleted','unverified','jitHit','jit','watch','ocr','activate','reflex','findVisual','visual','pageText','candidates','errors','failedChecks','remaining','localSteps']) {
     if(result[k]!=null && (!Array.isArray(result[k]) || result[k].length)) lines.push(k+' '+escape(JSON.stringify(result[k])))
   }
   for(const b of result.bound??[]) lines.push('~ '+number(b.step)+' '+quote(b.requested)+' '+quote(b.actual)+(b.source?' source='+quote(b.source):''))

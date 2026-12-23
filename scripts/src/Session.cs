@@ -109,6 +109,8 @@ namespace Slop
             Interlocked.Exchange(ref stopAt, Clock.ElapsedMilliseconds);
             Cancel.Set();
             Accessibility.OnStop();
+            // Never make the emergency hook wait for an in-flight capture.
+            ThreadPool.QueueUserWorkItem(delegate { DxgiCapture.Clear(); });
         }
 
         static void CheckHeartbeat(long now, string source)
@@ -155,6 +157,7 @@ namespace Slop
                 if (epoch != Volatile.Read(ref batchEpoch))
                 {
                     Capture.ClearForDisplayReset();
+                    Som.Clear();
                     Desktop.ClearForDisplayReset();
                     Objective.ClearForDisplayReset();
                     Live.ClearForDisplayReset();
@@ -369,7 +372,11 @@ namespace Slop
             finally
             {
                 try { Input.ReleaseHeld(); }
-                finally { try { Input.EndHighResTimer(); } finally { Dirty.Stop(); } }
+                finally
+                {
+                    try { Input.EndHighResTimer(); }
+                    finally { try { Dirty.Stop(); } finally { DxgiCapture.Clear(); } }
+                }
             }
         }
 
@@ -435,6 +442,37 @@ namespace Slop
 
         const int MaxStrokePoints=64;
 
+        static bool DrawingAction(string op) { return op=="stroke" || op=="drag"; }
+
+        static Som.Target ResolveMark(Map a)
+        {
+            if(Live.Active || a.ContainsKey("liveFrame"))
+                throw new ArgumentException("Use a snapshot frame for a numbered mark.");
+            if(a.ContainsKey("control") || a.ContainsKey("x") || a.ContainsKey("y") ||
+               a.ContainsKey("popup") || a.ContainsKey("editOnly") || a.ContainsKey("allowOffscreen"))
+                throw new ArgumentException("Use a mark with a frame and no coordinates, control or popup.");
+            var mark=Som.Resolve(Opt.Num(a,"frame",1,int.MaxValue),Opt.Num(a,"mark",1,200));
+            if(mark==null)
+                throw new ArgumentException("Unknown, stale or ownerless mark. Take a new window shot with som:true.");
+            if(a.ContainsKey("window") && Desktop.Window(a)!=mark.Window.Handle)
+                throw new ArgumentException("The frame belongs to another window. Inspect the intended window.");
+            a["window"]=mark.Window.Handle.ToInt32();
+            a["x"]=mark.Center.X;
+            a["y"]=mark.Center.Y;
+            return mark;
+        }
+
+        // Reuse one coordinate map for the samples between gesture vertices.
+        static Action<Point> PathCheck(Desktop.WindowIdentity target)
+        {
+            var spot=new Map();
+            return delegate(Point p) {
+                Check();
+                spot["x"]=p.X; spot["y"]=p.Y;
+                Desktop.CheckPoint(spot,target.Handle);
+            };
+        }
+
         // One press through 2 to 64 points, in the coordinates of drag: image
         // pixels with a frame, physical screen pixels without one.
         static object Stroke(Map a,Action onDispatch)
@@ -467,13 +505,7 @@ namespace Slop
             }
             if(!a.ContainsKey("window")) throw new ArgumentException("A stroke needs a window or a window frame.");
             var target=new Desktop.WindowIdentity(a);
-            var spot=new Map();
-            // Cheap enough for every step of the way between two samples.
-            Action<Point> clear=delegate(Point p) {
-                Check();
-                spot["x"]=p.X; spot["y"]=p.Y;
-                Desktop.CheckPoint(spot,target.Handle);
-            };
+            var clear=PathCheck(target);
             Input.Stroke(points,button,ms,delegate(Point p) {
                 Check();
                 if(a.ContainsKey("taskPid")) Desktop.RequireTaskOwner(a);
@@ -502,7 +534,7 @@ namespace Slop
             {
                 AwaitDisplay();
                 var actions = Parser.Deserialize<Map[]>((string)data);
-                if (actions == null || actions.Length < 1 || actions.Length > 32) throw new Exception("Send 1 to 32 actions.");
+                if (actions == null || actions.Length < 1 || actions.Length > 64) throw new Exception("Send 1 to 64 actions.");
                 actionCount = actions.Length;
                 int unique = 0;
                 for (int i = 0; i < actions.Length; i++)
@@ -513,6 +545,9 @@ namespace Slop
                     Desktop.RetireClosedWindows();
                     Map a = actions[i];
                     string op = Opt.Str(a, "op");
+                    if(op=="hover") a["op"]=op="move";
+                    string nextOp=i+1<actions.Length ? Opt.Str(actions[i+1],"op") : null;
+                    int gapMs=DrawingAction(op) ? Opt.Num(a,"gapMs",0,200,DrawingAction(nextOp) ? 12 : 0) : 0;
                     background=(op=="setValue" || op=="scrollIntoView" || op=="activate" || op=="selectItem") &&
                         a.ContainsKey("background") && Equals(a["background"],true);
                     // Focus, placement and launches note no dispatch. Drop every
@@ -539,7 +574,7 @@ namespace Slop
                     Desktop.WindowIdentity? verified=null;
                     if(a.ContainsKey("taskPid")) verified=background ? Desktop.RequireBackgroundOwner(a) : Desktop.RequireTaskOwner(a);
                     if(a.ContainsKey("sourceFrame")) Capture.RequireFrame(a);
-                    if(i+1<actions.Length && Opt.Str(actions[i+1],"op")=="see")
+                    if(nextOp=="see")
                     {
                         if(i+2!=actions.Length || (op!="click" && op!="key" && op!="text" && op!="pasteText" && op!="scroll" && op!="drag" && op!="stroke" && op!="use") ||
                             Desktop.Window(a)!=Desktop.Window(actions[i+1]))
@@ -600,6 +635,7 @@ namespace Slop
                                    Desktop.ActivePopup(requested)==blocker && Desktop.Foreground()==blocker)
                                 {
                                     var view=new Map{{"window",blocker.ToInt32()},{"crop","client"}};
+                                    if(Opt.Flag(actions[i+1],"som")) view["som"]=true;
                                     shot=Capture.Take(view,true,results);
                                 }
                                 i=actions.Length;
@@ -661,11 +697,17 @@ namespace Slop
                             break;
                         case "ocr": results.Add(Capture.Text(a,changed)); break;
                         case "peek":
-                            if(preview!=null || i==actions.Length-1) throw new Exception("Use one intermediate peek before another action.");
+                            if(preview!=null) throw new Exception("Use one peek per batch.");
                             preview=Preview.Begin(a,changed);
                             break;
                         case "shot":
                             if (i != actions.Length - 1) throw new Exception("Put shot last.");
+                            if(Opt.Flag(a,"som"))
+                            {
+                                if(Live.Active) throw new ArgumentException("Use a snapshot frame for numbered marks.");
+                                if(Opt.Flag(a,"grid") || Opt.Flag(a,"marks") || a.ContainsKey("boxes"))
+                                    throw new ArgumentException("Use som separately from grid, marks and boxes.");
+                            }
                             shot = Capture.Take(a,changed,results,settled,verified,onDispatch); break;
                         case "wait":
                             string title = Opt.Str(a,"title","");
@@ -736,11 +778,16 @@ namespace Slop
                                 (op=="click" || op=="text" || (op=="key" &&
                                     (Opt.Str(a,"keys")=="ctrl+home" || Opt.Str(a,"keys")=="ctrl+shift+end")));
                             if(bounded) Objective.InputGuard(a,true);
+                            Som.Target mark=null;
+                            if(a.ContainsKey("mark") && (op=="click" || op=="move" || op=="drag")) mark=ResolveMark(a);
+                            bool framedDrag=op=="drag" && (a.ContainsKey("frame") || a.ContainsKey("sourceFrame") || a.ContainsKey("liveFrame"));
                             if (guarded) Desktop.ResolveControl(a,target);
                             Live.Bind(a);
                             if (!keyboard && op!="moveRel")
                             {
                                 Capture.Translate(a);
+                                if(mark!=null && !mark.Contains((int)a["x"],(int)a["y"]))
+                                    throw new ArgumentException("Mark too small at this scale. Take a larger som shot.");
                                 // Snapshot points inherit the captured owner even
                                 // when the caller supplied only frame, x and y.
                                 if(target==IntPtr.Zero && a.ContainsKey("window")) target=Desktop.Window(a);
@@ -748,6 +795,14 @@ namespace Slop
                                     popup=Desktop.OwnedPopup(a,target);
                                 else if (target != IntPtr.Zero) Desktop.CheckPoint(a, target);
                             }
+                            Desktop.WindowIdentity? pointerWindow=null;
+                            if(mark!=null) pointerWindow=mark.Window;
+                            else if(framedDrag)
+                            {
+                                if(target==IntPtr.Zero) throw new ArgumentException("A framed drag needs a window or a window frame.");
+                                pointerWindow=new Desktop.WindowIdentity(a);
+                            }
+                            var destination=op=="drag" && target!=IntPtr.Zero ? new Map{{"x",a["toX"]},{"y",a["toY"]}} : null;
                             bool verifyControl = guarded && (op=="click" || op=="move");
                             // Apply the same writable-document proof as typed text.
                             Map focusAction=a;
@@ -770,8 +825,9 @@ namespace Slop
                                     throw new Exception("Focus changed.");
                                 if(!keyboard && op!="moveRel" && popup==IntPtr.Zero && target!=IntPtr.Zero)
                                 {
+                                    if(pointerWindow.HasValue) Desktop.RequireActive(pointerWindow.Value);
                                     Desktop.CheckPoint(a,target);
-                                    if(op=="drag") Desktop.CheckPoint(new Map{{"x",a["toX"]},{"y",a["toY"]}},target);
+                                    if(destination!=null) Desktop.CheckPoint(destination,target);
                                 }
                                 if (keyboard && guarded)
                                 {
@@ -791,7 +847,7 @@ namespace Slop
                                 FileDrop.PasteText(a,inputGuard,overlay.IsStopPoint,onDispatch);
                                 break;
                             }
-                            Input.Run(a,inputGuard,overlay.IsStopPoint, verifyControl || (Live.Active && op!="move") ? (Action)delegate {
+                            Input.Run(a,inputGuard,overlay.IsStopPoint, verifyControl || ((mark!=null || Live.Active) && op!="move") ? (Action)delegate {
                                 if(verifyControl)
                                 {
                                     hovered=true;
@@ -802,6 +858,7 @@ namespace Slop
                                 }
                                 Live.Guard(a,true);
                                 if(bounded) Objective.InputGuard(a,true);
+                                if(mark!=null) mark.Verify();
                             } : null, delegate {
                                 if(attempted) return;
                                 Check();
@@ -817,13 +874,14 @@ namespace Slop
                                 }
                                 onDispatch();
                                 unstarted=false;
-                            });
+                            },framedDrag ? PathCheck(pointerWindow.Value) : null);
                             if(bounded && op=="key" && a.ContainsKey("ack"))
                                 Send(new {confirmed="enter",window=target.ToInt64()});
                             break;
                         default: throw new Exception("Unknown operation: " + op);
                     }
-                    Check();
+                    // A cancelled wait or read can return without finishing.
+                    if(!attempted) Check();
                     if(op=="activate" && response.ContainsKey("needsForeground"))
                     {
                         // Nothing was sent. Never count this action as completed or
@@ -831,12 +889,17 @@ namespace Slop
                         response["skipped"]="No background pattern for this control. Focus the window and click it instead. Remaining actions skipped.";
                         break;
                     }
+                    // A successful gesture has released its buttons. A stop in
+                    // the following dwell belongs after this completed action.
+                    attempted=false;
+                    completed++;
+                    finalClick = completed == actionCount && op == "click";
+                    if(gapMs>0) Input.ReleaseGap(gapMs,Cancel);
+                    Check();
                     if (op == "mark" || op == "watch" || op == "ocr" || op=="peek") changed = false;
                     else if (op != "windows" && op != "wait" && op != "ui" && op != "until" &&
                              op != "pageText" && op != "value" && op != "settle" && op != "findVisual" &&
                              op != "state" && op != "observe" && op != "remember") changed = true;
-                    completed++;
-                    finalClick = completed == actionCount && op == "click";
                 }
             }
             catch (Exception e) {
@@ -864,10 +927,10 @@ namespace Slop
             ReportDisplayReset(response, completed == actionCount && (finalClick || readOnly));
             if (reason != null)
             {
-                if (attempted)
+                if (attempted || completed > 0)
                 {
                     response["stopped"] = reason;
-                    response["attempted"] = response["uncertain"] = true;
+                    if (attempted) response["attempted"] = response["uncertain"] = true;
                     try { Send(response); } catch (IOException) {}
                 }
                 Interlocked.Exchange(ref batchStarted,-1);

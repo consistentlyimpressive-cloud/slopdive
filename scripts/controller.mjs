@@ -6,7 +6,6 @@ import {compileTask,runTask,localModel} from './task.mjs'
 import {compileHybrid,runHybrid} from './hybrid.mjs'
 import {compileWorkflow,rebindMovedClick,runWorkflow} from './workflow.mjs'
 import * as macroMod from './macro.mjs'
-import {isCommit} from './workflow-jit.mjs'
 import * as jitMod from './workflow-jit.mjs'
 import {createWorkflowMemory} from './workflow-memory.mjs'
 import {buildWebSurface,createSurfaceTracker,privateField,redactCodes} from './web-surface.mjs'
@@ -18,7 +17,7 @@ import { setTimeout as pause } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { lstatSync, statSync } from 'node:fs'
 import { win32 } from 'node:path'
-import { compactControls, expandBatch, sequences } from './sequences.mjs'
+import { compactControls, expandBatch as expandSequences, sequences } from './sequences.mjs'
 import { runPlan, decision, compile, chord, destructiveKey, titleHint } from './plan.mjs'
 import { LiveFeed, liveOptions } from './live.mjs'
 import { compileFlow, executeFlow } from './flow.mjs'
@@ -90,15 +89,15 @@ const operations = {
   see:'window ms max',
   state:'window title', until:'window title ms any', observe:'window mode interval x y w h version after ms settle',
   remember:'window target control frame x y', use:'window target button count modifiers',
-  look:'window title pid max limit locate', ui: 'window title limit control exact scope includeText allowOffscreen fresh', controls:'window allowOffscreen', shot: 'window display frame x y w h max crop pad control png copyToClipboard grid marks quality',
+  look:'window title pid max limit locate', ui: 'window title limit control exact scope includeText allowOffscreen fresh', controls:'window allowOffscreen', shot: 'window display frame x y w h max crop pad control png copyToClipboard grid marks som quality',
   scrollIntoView:'window control background allowOffscreen', selectItem:'window control option exact allowOffscreen background',
   value:'window control', setValue:'window control text acceptedValues allowOffscreen background', settle:'window quietMs ms scope limit includeText fresh',
   mark: 'window display x y w h frame control crop pad', ocr:'window display x y w h max frame control crop pad title language limit uncovered fresh',
   watch:'frame output ms settle crop pad language title limit max', wait: 'title ms window x y w h settle',
   picker: 'window keys title files ms settle multi', filePick: 'window pid path ms', menu: 'window frame x y title ms',
-  peek:'window max',
-  move: 'x y window frame control', click: 'x y window frame button count modifiers control editOnly popup hold allowOffscreen',
-  drag: 'x y toX toY window frame button modifiers ms', stroke:'points window frame button ms', scroll: 'x y window frame modifiers dx dy',
+  peek:'window max frame region strict',
+  hover:'window frame mark', move: 'x y window frame control mark', click: 'x y window frame mark button count modifiers control editOnly popup hold allowOffscreen',
+  drag: 'x y toX toY window frame mark button modifiers ms gapMs', stroke:'points window frame button ms gapMs', scroll: 'x y window frame modifiers dx dy',
   key: 'window keys control title hold', text: 'window text control', pasteText: 'window text control'
 }
 const numeric = 'window display limit x y w h max frame control count ms toX toY dx dy pad settle interval version after pid'.split(' ')
@@ -113,8 +112,8 @@ const required = {
   value:'window control', setValue:'window control text', settle:'window',
   scrollIntoView:'window control', selectItem:'window control option',
   launch: 'app', open:'app', see:'window', focus: 'window', place: 'window', ui: 'window', move: 'x y', click: 'x y',
-  picker: 'window keys title files', filePick: 'window pid path', menu: 'window x y title', peek:'window',
-  drag: 'x y toX toY', stroke:'points', scroll: 'x y', key: 'window keys', text: 'window text', pasteText: 'window text'
+  picker: 'window keys title files', filePick: 'window pid path', menu: 'window x y title',
+  hover:'frame mark', drag: 'x y toX toY', stroke:'points', scroll: 'x y', key: 'window keys', text: 'window text', pasteText: 'window text'
 }
 export const actionSchema = {
   type: 'object', additionalProperties: false, required: ['op'],
@@ -123,6 +122,7 @@ export const actionSchema = {
     scope:{type:'string',enum:['page','window'],description:'For ui and settle, use page to exclude browser toolbars or window for the entire window.'},
     includeText:{type:'boolean',description:'For ui/settle, also include offscreen readable Text nodes in document order for zero-screenshot page reading.'},
     fresh:{type:'boolean',description:'For ui/settle, walk the live UI tree. For ocr, read live pixels.'},
+    strict:{type:'boolean',description:'For peek, require the requested region to be fully visible.'},
     icon:{type:'string',description:'findVisual. A name saved by remember with frame, x and y in this session.'},
     labels:{type:'array',maxItems:20,items:{type:'string'},description:'findVisual. Locate several labels in one OCR pass and return the lines of the region. Use [] for the lines alone.'},
     quietMs:{type:'integer',minimum:0,maximum:60000,description:'For settle, how long the UI must remain unchanged in milliseconds. Defaults to 40.'},
@@ -137,6 +137,7 @@ export const actionSchema = {
     language:{type:'string',description:'Local OCR language, e.g. en-US or ar-SA.'},
     exact:{type:'boolean'},
     option:{type:'string',minLength:1,maxLength:320,description:'Option label for native selectItem.'},
+    som:{type:'boolean'}, mark:{type:'integer',minimum:1,maximum:200}, gapMs:{type:'integer',minimum:0,maximum:200},
     grid:{type:'boolean',description:'For shot, draw a light pixel-coordinate grid onto the returned JPEG for zero-UIA visual grounding.'},
     any:{type:'boolean',description:'Until only. Several exact enabled matches satisfy the wait. Match steps still need one.'},
     multi:{type:'boolean',description:'Picker only. Submit 2–10 files from one folder in a single verified multi-select dialog.'},
@@ -174,9 +175,17 @@ const ranges = {
   frame:[1,2147483647],control:[1,2147483647],window:[0,2147483647],display:[0,2147483647],
   pid:[1,2147483647],version:[1,2147483647],after:[1,2147483647],interval:[40,500],quietMs:[0,60000]
 }
+export const maxActions=64
+// The sequence helper expands at most 32 independent items per call. Validate
+// the entire expansion before sending a single packet, including both halves.
+function expandBatch(actions,displays) {
+  if(!Array.isArray(actions) || actions.length>maxActions) throw Error('Expected up to 64 actions.')
+  if(actions.length<=32) return expandSequences(actions,displays)
+  return [...expandSequences(actions.slice(0,32),displays),...expandSequences(actions.slice(32),displays)]
+}
 export function validate(actions, starting=false) {
-  if (!Array.isArray(actions) || actions.length > 32 || (!starting && !actions.length))
-    throw Error('Pass 1 to 32 actions to run.')
+  if (!Array.isArray(actions) || actions.length > maxActions || (!starting && !actions.length))
+    throw Error('Pass 1 to 64 actions to run.')
   if (JSON.stringify(actions).length > 240000) throw Error('Batch too large.')
   let lookup = false, peeked=false
   for (const [i,a] of actions.entries()) {
@@ -202,7 +211,8 @@ export function validate(actions, starting=false) {
       if (a.ms!==undefined && a.ms<150) throw Error('Use a see deadline of 150–5000 ms.')
     }
     if (op==='peek') {
-      if (peeked || i===actions.length-1 || a.max>1440) throw Error('Use one intermediate peek up to 1440px. Use shot last.')
+      if (peeked || a.max>1440) throw Error('Use one peek up to 1440px.')
+      if(a.window===undefined && a.frame===undefined) throw Error('Use peek with a window or frame.')
       peeked=true
     }
     const fields = operations[op].split(' ')
@@ -245,7 +255,7 @@ export function validate(actions, starting=false) {
       if (a.mode==='check') keys.push('version')
       if (a.mode==='wait' && (a.settle??100)>=(a.ms??2000)) throw Error('Settle must be shorter than the observation deadline.')
     }
-    if (op==='reflex' || op==='findVisual') {
+    if (op==='reflex' || op==='findVisual' || op==='peek') {
       if(a.color!==undefined && !/^(?:#[a-f0-9]{6}|blue|red|green|yellow|cyan|orange|purple|white)$/i.test(a.color))
         throw Error('Expected a named color or #RRGGBB.')
       if(op==='reflex' && !a.color) keys.push('frame','x','y')
@@ -282,6 +292,11 @@ export function validate(actions, starting=false) {
     if (op==='selectItem' && a.option!==undefined && (!a.option.trim() || a.option.length>actionSchema.properties.option.maxLength))
       throw Error('Use an option label of 1 to 320 characters.')
     const capture = ['shot','mark','ocr'].includes(op)
+    if(a.mark!==undefined) {
+      if(!a.frame || ['x','y','control','popup','editOnly','allowOffscreen'].some(k=>k in a))
+        throw Error('Use mark with a frame and no coordinates or control.')
+      keys=op==='drag'?['toX','toY']:[]
+    }
     if (a.control !== undefined && !capture) {
       if (a.control <= 0 || a.title !== undefined || a.limit !== undefined ||
           a.frame !== undefined || a.x !== undefined || a.y !== undefined || (a.exact!==undefined && op!=='selectItem'))
@@ -292,6 +307,7 @@ export function validate(actions, starting=false) {
     if (a.popup && (a.window===undefined || a.control || (a.count??1)!==1 || a.modifiers || (a.button??'left')!=='left'))
       throw Error('A popup click requires its parent window and a single left click at observed coordinates.')
     if (capture) {
+      if(a.som && (a.grid || a.marks)) throw Error('Use som separately from grid and marks.')
       if (a.uncovered && (a.window===undefined || a.crop!=='client'))
         throw Error('Uncovered OCR requires a foreground client crop.')
       if (a.png && (starting || a.window===undefined || a.crop!=='client'))
@@ -370,10 +386,10 @@ function bindRunWindows(batch,shot) {
   for (const [i,a] of batch.entries()) {
     if (!a || typeof a!=='object') continue
     if (shot?.window && a.frame && a.frame===shot.frame &&
-        ['move','click','scroll','drag','stroke','menu','focus','remember'].includes(a.op)) {
+        ['move','hover','click','scroll','drag','stroke','menu','focus','remember'].includes(a.op)) {
       if ('window' in a && a.window!==shot.window)
         throw Error('The frame belongs to another window. Inspect the intended window.')
-      if (!('window' in a) && !a.popup && ['move','click','scroll','drag','stroke'].includes(a.op))
+      if (!('window' in a) && !a.popup && ['move','hover','click','scroll','drag','stroke'].includes(a.op))
         batch[i]={...a,window:shot.window}
     }
     const prev=batch[i-1]
@@ -407,7 +423,7 @@ function bindRunWindows(batch,shot) {
 function snapshotFeedback(actions,total=actions.length) {
   const last=actions.at(-1)
   if (['see','shot'].includes(last?.op) || (last?.op==='watch' && (!last.output || last.output==='shot'))) return
-  if (!last?.window || !feedbackInputs.includes(last.op) || total>=32)
+  if (!last?.window || !feedbackInputs.includes(last.op) || total>=maxActions)
     throw Error('End this snapshot batch with shot or see, or omit feedback.')
   actions.push({op:'see',window:last.window})
   validate(actions,false)
@@ -542,6 +558,8 @@ function recordJit(spec,jit,result) {
     return {recorded:false}
   try {
     const checks=(spec.verify??[]).map(check=>({op:'assert',...check}))
+    if([...spec.steps??[],...checks].some(s=>s.op==='ink' || s.mark || s.type==='visual' || s.when || s.repeat))
+      return {recorded:false}
     jitStore('loadJitStore')
     const meta={...jitMeta(spec,jit),verified:true}
     const entry=jitMod.recordVerifiedMacro?.(meta,[...(spec.steps??[]),...checks])
@@ -740,10 +758,15 @@ export class Controller {
   }
 
   async run(session,actions,plan,options={}) {
-    // Native settle deadlines can exceed the default 25-second job timeout.
+    // Settle deadlines and a packet of gestures can exceed the normal job
+    // timeout. A macro always has a tighter absolute upper bound.
     if (options.timeoutMs===undefined && Array.isArray(actions)) {
-      const settleMs=actions.reduce((sum,a)=>sum+(['settle','activate','reflex','stroke'].includes(a?.op) && Number.isInteger(a.ms)?a.ms:0),0)
-      if (settleMs>0) options={...options,timeoutMs:25000+settleMs}
+      let budget=25000
+      for(const a of actions) {
+        if(a?.op==='stroke' || a?.op==='drag') budget+=(a.ms??(a.op==='drag'?200:250))+(a.gapMs??12)
+        else if(['settle','activate','reflex'].includes(a?.op) && Number.isInteger(a.ms)) budget+=a.ms
+      }
+      options={...options,timeoutMs:Math.min(budget,options[macroBatch]??Infinity)}
     }
     return this.#submit(session,'run',options,s=>{
       if (plan!==undefined && actions!==undefined) throw Error('Choose actions or plan.')
@@ -1045,6 +1068,8 @@ export class Controller {
     s.macroRemainder=undefined
     this.#enter(s)
     let result
+    const cancel=()=>{ if(s===this.#child && !s.stopping) void this.stop(session,true) }
+    options.signal?.addEventListener('abort',cancel,{once:true})
     try {
       const signal=options.signal ? AbortSignal.any([options.signal,s.cancel.signal]) : s.cancel.signal
       const runLocalSubgoal=async ({window,goal,vision,maxTurns,files,signal:localSignal=signal})=>{
@@ -1056,7 +1081,7 @@ export class Controller {
           error:res.error,stopped:res.stopped}
       }
       result=await macroMod.executeMacro(this,session,spec,{...options,signal,runLocalSubgoal,
-        runBatch:actions=>this.run(session,actions,undefined,{[macroBatch]:true}),
+        runBatch:(actions,remaining)=>this.run(session,actions,undefined,{[macroBatch]:remaining}),
         deferDense:true,lastFrame:s.lastShot,unverified:s.macroUnverified || saved?.unverified || options.unverified})
       // The locks say which window, process and field each unverified input belongs to.
       const locks=result.unverified ? result.locks??[{web:true}] : []
@@ -1078,6 +1103,7 @@ export class Controller {
     } catch(err) {
       result={ok:false,verified:false,error:err.message}
     } finally {
+      options.signal?.removeEventListener('abort',cancel)
       s.macroRunning=false
       this.#leave(s,result)
     }
@@ -1727,7 +1753,7 @@ export class Controller {
     }
     if (result.shot && !result.displayReset && !result.task?.captured) {
       const {frame,width,height,window}=result.shot
-      s.lastShot={frame,width,height,window}
+      s.lastShot={frame,width,height,window,...(Array.isArray(result.shot.marks) && {marks:structuredClone(result.shot.marks)})}
       s.usedObjectiveFrame=undefined
       s.reviewFrame=undefined
     }
@@ -1760,6 +1786,7 @@ export class Controller {
         const {window,frame}=s.feed.latest
         actions=actions.map(a=>{
           if (a.window!==undefined && a.window!==window) throw Error('Live window mismatch.')
+          if (a.som || a.mark) throw Error('Numbered marks require a snapshot session.')
           if (a.op==='shot' && a.grid) throw Error('Detach with live stream:false before requesting a grid shot.')
           if (a.op==='see' || (a.op==='shot' && !a.png && !a.copyToClipboard && !a.control && !a.w && a.display===undefined)) {
             view=true
@@ -1842,6 +1869,7 @@ export class Controller {
     const ack=a?.token && (a.op==='picker' && a.files.length===1 ? 'picker' :
       a.op==='key' && /(?:^|\+)(?:enter|return)$/i.test(a.keys) ? 'enter' : undefined)
     const line=JSON.stringify(ack?[{...a,ack:true}]:actions)+'\n'
+    if(line.length>262144) return {completed:0,error:'Batch too large.'}
     if (s!==this.#child || s.stopping) return s.exit.promise
     const pending = s.pending = deferred()
     if(ack) Object.assign(pending,{ack,window:a.window})
@@ -1860,7 +1888,7 @@ export class Controller {
     if(views.length && actions.some(a=>['ui','settle','until'].includes(a.op) && a.control===undefined)) s.commitControls=new Set()
     for(const view of views) {
       for(const c of view.controls) if(c.control) {
-        if(c.truncated || isCommit(c.name)) (s.commitControls??=new Set()).add(c.control)
+        if(c.truncated || jitMod.isCommitText(c.name)) (s.commitControls??=new Set()).add(c.control)
         // Native value/setValue replies carry the session control ID without its label.
         if(privateField(c.name)) (s.privateControls??=new Set()).add(c.control)
       }
@@ -1929,8 +1957,8 @@ export class Controller {
     },jobTimeout)
     job.result=(async()=>{
       const result=await execute()
-      if(kind==='objective') return result
-      if (s.stopping || result.stopped) return s.exit.promise
+      // Keep the batch reply intact until review can merge it with the stop.
+      if(kind==='objective' || s.stopping || result.stopped) return result
       if (kind!=='draw' && feedback && s.feed.latest && !result.error && !result.skipped)
         await this.#delta(s,result,job.after,feedback)
       job.frame=s.feed.latest?.frame
@@ -1986,19 +2014,6 @@ export class Controller {
       }
       return r
     }
-    if (s.stopping || r.stopped || this.#child!==s) return s.exit.promise
-    if (collected!==undefined) r.overlapMs=Math.max(0,Math.round(Math.min(job.ended,collected)-job.started))
-    if (s.feed.latest && !r.error && (collected!==undefined || job.options.verify)) {
-      const sync=await this.#wire(s,[{op:'sync',after:job.frame,ms:0}])
-      if (s.stopping || sync.stopped) return s.exit.promise
-      if (sync.error) r.error=sync.error
-    }
-    const revision=r.drawing?.frame??r.delta?.frame??job.frame
-    if (s.feed.latest && !r.error && revision!==s.feed.latest.frame)
-      r.skipped='View changed after execution. Inspect the latest full image.'
-    const full=!!(r.error || r.skipped || r.delta?.full || job.options.feedback==='full')
-    if (full || job.options.feedback==='summary') delete r.preview
-    if (!full && (r.drawing || r.delta)) s.reviewFrame=revision
     if(job.kind==='run' && !job.options[macroBatch]) {
       for(const view of [r,...(Array.isArray(r.results)?r.results:[])]) {
         const controls=(view?.ui??view)?.controls
@@ -2008,6 +2023,29 @@ export class Controller {
       }
       if(r.error) r.error=macroMod.redactCard('error',r.error)
     }
+    const stoppedReceipt=async()=>{
+      // Escape can arrive separately after the last confirmed input. Keep
+      // dispatch evidence, never unrelated screenshots or other payloads.
+      const end=await s.exit.promise
+      if(job.kind!=='run') return end
+      const receipt={}
+      for(const k of ['completed','attempted','uncertain','results','displayReset','displayRecovered','windowClosed'])
+        if(r[k]!==undefined) receipt[k]=r[k]
+      return {...receipt,...end}
+    }
+    if (s.stopping || r.stopped || this.#child!==s) return stoppedReceipt()
+    if (collected!==undefined) r.overlapMs=Math.max(0,Math.round(Math.min(job.ended,collected)-job.started))
+    if (s.feed.latest && !r.error && (collected!==undefined || job.options.verify)) {
+      const sync=await this.#wire(s,[{op:'sync',after:job.frame,ms:0}])
+      if (s.stopping || sync.stopped) return stoppedReceipt()
+      if (sync.error) r.error=sync.error
+    }
+    const revision=r.drawing?.frame??r.delta?.frame??job.frame
+    if (s.feed.latest && !r.error && revision!==s.feed.latest.frame)
+      r.skipped='View changed after execution. Inspect the latest full image.'
+    const full=!!(r.error || r.skipped || r.delta?.full || job.options.feedback==='full')
+    if (full || job.options.feedback==='summary') delete r.preview
+    if (!full && (r.drawing || r.delta)) s.reviewFrame=revision
     return this.#present(s,r,1,full)
   }
 

@@ -116,6 +116,7 @@ namespace Slop
         internal static void ClearForDisplayReset()
         {
             mark=null;
+            DxgiCapture.Clear();
             FrameBuffer.Clear();
             ClearSnapshot();
         }
@@ -204,6 +205,7 @@ namespace Slop
             internal readonly Rectangle? ClientBounds;
             public readonly int Pid;
             internal readonly string LookTitle;
+            internal bool PeekUnobstructed;
             bool expired, clientExpired;
             public Region(Map a, bool changed,Desktop.WindowIdentity? verified=null)
             {
@@ -241,6 +243,7 @@ namespace Slop
                 ClientBounds=original.ClientBounds;
                 LookTitle=original.LookTitle;
                 Box=cropped;
+                PeekUnobstructed=original.PeekUnobstructed && original.Box.Contains(cropped);
             }
             internal void CheckClient()
             {
@@ -265,22 +268,40 @@ namespace Slop
                 CheckClient();
                 CheckTitle();
             }
+            // Only a verified foreground client can supply retained peek pixels.
+            // An ordinary shot may still show a covered or non-client window.
+            bool ClearForPeek()
+            {
+                return Target!=IntPtr.Zero && (long)Box.Width*Box.Height<=10000000 &&
+                    Desktop.Foreground()==Target && (ClientBounds ?? Desktop.Client(Target)).Contains(Box) &&
+                    Desktop.CoveringWindow(Target,Box,true)==IntPtr.Zero;
+            }
             public void Copy(Bitmap image,bool uncovered=false)
             {
                 Check();
                 if(uncovered) CheckUncovered(this);
+                bool clear=!Live.Active && ClearForPeek();
                 using (var g = Graphics.FromImage(image))
                     g.CopyFromScreen(Box.Location,Point.Empty,Box.Size,CopyPixelOperation.SourceCopy);
                 Check();
                 if(uncovered) CheckUncovered(this);
+                PeekUnobstructed=clear && ClearForPeek();
             }
             internal void Copy(FrameBuffer buffer,bool uncovered=false)
             {
+                Acquire(buffer,uncovered,uncovered,0);
+            }
+            internal void Acquire(FrameBuffer buffer,bool uncovered,bool forceGdi,long after,bool forFrame=false)
+            {
+                Session.CheckDisplay();
                 Check();
                 if(uncovered) CheckUncovered(this);
-                buffer.Copy(Box);
+                bool clear=forFrame && (uncovered || ClearForPeek());
+                buffer.Acquire(Box,forceGdi || uncovered,after);
+                Session.CheckDisplay();
                 Check();
                 if(uncovered) CheckUncovered(this);
+                PeekUnobstructed=clear && (uncovered || ClearForPeek());
             }
             public Bitmap Buffer() { return new Bitmap(Box.Width,Box.Height,PixelFormat.Format24bppRgb); }
         }
@@ -335,20 +356,47 @@ namespace Slop
             }
 
             Surface surface;
+            DxgiCapture.Lease lease;
+            readonly Size size;
             readonly bool sample;
-            internal Bitmap Image { get { return surface.Image; } }
-            internal IntPtr Handle { get { return surface.Handle; } }
+            bool disposed;
+            internal Bitmap Image { get { return lease!=null ? lease.Image : Gdi.Image; } }
+            internal DxgiCapture.Stamp Version { get { return lease==null ? null : lease.Version; } }
+            internal IntPtr Handle { get { return Gdi.Handle; } }
             internal FrameBuffer(Size size,bool sample=false)
             {
+                this.size=size;
                 this.sample=sample;
-                surface=sample ? Interlocked.Exchange(ref preview,null) : Interlocked.Exchange(ref idle,null);
-                if(surface!=null && surface.Size==size) return;
-                if(surface!=null) surface.Dispose();
-                surface=new Surface(size);
+            }
+            Surface Gdi
+            {
+                get
+                {
+                    if(disposed) throw new ObjectDisposedException("FrameBuffer");
+                    if(surface==null)
+                    {
+                        surface=sample ? Interlocked.Exchange(ref preview,null) : Interlocked.Exchange(ref idle,null);
+                        if(surface!=null && surface.Size!=size) { surface.Dispose(); surface=null; }
+                        if(surface==null) surface=new Surface(size);
+                    }
+                    return surface;
+                }
             }
 
             internal void Copy(Rectangle box)
             {
+                Acquire(box,false,0);
+            }
+            internal void Acquire(Rectangle box,bool forceGdi,long after)
+            {
+                if(disposed) throw new ObjectDisposedException("FrameBuffer");
+                if(lease!=null) { lease.Dispose(); lease=null; }
+                if(!sample && !forceGdi && box.Size==size)
+                {
+                    lease=DxgiCapture.TryAcquire(box,after);
+                    if(lease!=null) return;
+                }
+                if(!sample) DxgiCapture.Fence();
                 IntPtr screen=GetDC(IntPtr.Zero);
                 if(screen==IntPtr.Zero) throw new ExternalException("Cannot acquire the screen.");
                 try { Blit(screen,box); }
@@ -356,6 +404,7 @@ namespace Slop
             }
             internal void Blit(IntPtr from,Rectangle box)
             {
+                if(lease!=null) { lease.Dispose(); lease=null; }
                 IntPtr dc=CreateCompatibleDC(from),old=IntPtr.Zero;
                 if(dc==IntPtr.Zero) throw new ExternalException("Cannot initialize screen capture.");
                 try
@@ -376,12 +425,26 @@ namespace Slop
             }
             internal byte[] Sample()
             {
-                var pixels=new byte[surface.Stride*surface.Size.Height];
-                Marshal.Copy(surface.Bits,pixels,0,pixels.Length);
+                int stride=(size.Width*3+3)&~3;
+                var pixels=new byte[checked(stride*size.Height)];
+                if(lease==null) Marshal.Copy(Gdi.Bits,pixels,0,pixels.Length);
+                else
+                {
+                    var image=lease.Image;
+                    var bits=image.LockBits(new Rectangle(Point.Empty,size),ImageLockMode.ReadOnly,PixelFormat.Format24bppRgb);
+                    try
+                    {
+                        for(int y=0;y<size.Height;y++)
+                            Marshal.Copy(bits.Scan0+y*bits.Stride,pixels,y*stride,size.Width*3);
+                    }
+                    finally { image.UnlockBits(bits); }
+                }
                 return pixels;
             }
             public void Dispose()
             {
+                disposed=true;
+                using(Interlocked.Exchange(ref lease,null)) { }
                 var value=Interlocked.Exchange(ref surface,null);
                 if(value==null) return;
                 // Keep at most one idle frame of <=30 MB plus one tiny probe.
@@ -428,17 +491,20 @@ namespace Slop
         {
             public readonly Region Area;
             public readonly Changes Grid;
-            public Baseline(Region a,Changes grid) { Area=a; Grid=grid; }
+            // A watch can sample Area again without replacing this frame.
+            public readonly bool PeekUnobstructed;
+            public Baseline(Region a,Changes grid) { Area=a; Grid=grid; PeekUnobstructed=a.PeekUnobstructed; }
         }
         static Baseline mark,snapshot;
 
         public static void Mark(Map a,bool changed)
         {
             mark=null;
+            long after=changed ? Stopwatch.GetTimestamp() : 0;
             var area=new Region(a,changed);
             using (var buffer=new FrameBuffer(area.Box.Size))
             {
-                area.Copy(buffer);
+                area.Acquire(buffer,false,false,after);
                 mark=new Baseline(area,new Changes(buffer.Image,area.Box.Location));
             }
         }
@@ -452,7 +518,7 @@ namespace Slop
                 throw new Exception("Owned popup "+popup+" is active. Inspect the dialog before continuing.");
             var cover=Desktop.CoveringWindow(area.Target,area.Box,screenshot);
             if(cover!=IntPtr.Zero)
-                throw new Exception("Client covered by window "+cover+". Inspect the obstruction before retrying.");
+                throw new Exception("Client covered by window "+Desktop.DescribeCoveringWindow(cover)+". Inspect the obstruction before retrying.");
         }
         // A frame can still map coordinates after input, but its pixels can
         // only answer an ordinary read made before the next dispatch.
@@ -464,24 +530,28 @@ namespace Slop
         public static object Text(Map a,bool changed)
         {
             bool guard=Opt.Flag(a,"uncovered"),fresh=Opt.Flag(a,"fresh");
-            bool live=NeedsLiveText(a,changed,guard || fresh);
-            var area=new Region(a,live);
-            bool ofWindow=a.ContainsKey("frame") && area.Target!=IntPtr.Zero,retained=ofWindow && !live;
+            bool forceLive=NeedsLiveText(a,changed,guard || fresh);
+            long after=forceLive ? Stopwatch.GetTimestamp() : 0;
+            var area=new Region(a,forceLive);
+            bool retained=a.ContainsKey("frame") && area.Target!=IntPtr.Zero && !forceLive;
             // Retained pixels answer only for the foreground window. So do fresh
             // ones, or another window's text could pass for that of the frame.
             Action front=delegate {
-                if(fresh && ofWindow && Desktop.Foreground()!=area.Target)
+                if(fresh && area.Target!=IntPtr.Zero && Desktop.Foreground()!=area.Target)
                     throw new Exception("The captured window is no longer in front. Take a new shot.");
             };
             front();
             using (var buffer=retained ? null : new FrameBuffer(area.Box.Size))
             using (var image=retained ? Desktop.CopyFrame(frame,area.Target,area.Box) : null)
             {
-                if(!retained) area.Copy(buffer,guard);
+                if(!retained) area.Acquire(buffer,guard,guard || fresh,after);
                 front();
                 // Remembered text always belongs to these very pixels. A guarded
                 // or fresh read still never relies on it.
-                var result=ReadText.Read(image ?? buffer.Image,area.Box,a,bypassCache:guard || fresh);
+                var result=!forceLive && !retained && buffer.Version!=null
+                    ? ReadText.ReadDesktop(buffer.Image,area,a,buffer.Version)
+                    : ReadText.Read(image ?? buffer.Image,area.Box,a,bypassCache:guard || fresh);
+                Session.CheckDisplay();
                 area.Check();
                 front();
                 if(guard) CheckUncovered(area);
@@ -523,17 +593,42 @@ namespace Slop
 
         // Search region in screen pixels, clamped to the client. Coordinates
         // belong to the supplied frame, or to the client without one.
-        static Rectangle SearchRegion(Map a,Region area,bool latest)
+        static Rectangle SearchRegion(Map a,Region area,bool latest,out Rectangle requested,bool exact=false)
         {
             if(a.ContainsKey("frame") && !latest)
                 throw new Exception("Stale screenshot. Omit frame, or use the latest one for this region.");
             var box=RegionBox(a);
             var size=latest ? pixels : area.Box.Size;
             int x=Math.Min(size.Width,Opt.Num(box,"x",0,int.MaxValue)),y=Math.Min(size.Height,Opt.Num(box,"y",0,int.MaxValue));
-            int w=Math.Min(size.Width-x,Opt.Num(box,"w",1,int.MaxValue)),h=Math.Min(size.Height-y,Opt.Num(box,"h",1,int.MaxValue));
+            int w=Math.Min(size.Width-x,Opt.Num(box,"w",1,exact ? size.Width-x : int.MaxValue));
+            int h=Math.Min(size.Height-y,Opt.Num(box,"h",1,exact ? size.Height-y : int.MaxValue));
             if(w<=0 || h<=0) throw new Exception("Empty search region.");
+            requested=new Rectangle(x,y,w,h);
             if(!latest) return new Rectangle(area.Box.X+x,area.Box.Y+y,w,h);
             return Rectangle.Intersect(area.Box,Area(new Map{{"frame",frame},{"x",x},{"y",y},{"w",w},{"h",h}},area));
+        }
+
+        // Keep the caller's coordinate mapping even if input means that the
+        // preview must re-read this crop from the screen.
+        internal static bool CanReusePeek(int id)
+        {
+            return id==frame && snapshot!=null && snapshot.PeekUnobstructed && Desktop.HasUntouchedFrame(id);
+        }
+        internal static Region PeekArea(Map a,bool strict,out Rectangle requested)
+        {
+            bool framed=a.ContainsKey("frame");
+            if(framed)
+            {
+                RequireFrame(a);
+                if(owner==IntPtr.Zero)
+                    throw new Exception("Peek needs a retained foreground window frame.");
+            }
+            var area=framed ? snapshot.Area : ClientRegion(Desktop.Window(a));
+            requested=new Rectangle(Point.Empty,framed ? pixels : area.Box.Size);
+            if(!a.ContainsKey("region")) return area;
+            var box=SearchRegion(a,area,framed,out requested,strict);
+            if(box.Width<=0 || box.Height<=0) throw new Exception("Empty preview region.");
+            return new Region(area,box);
         }
 
         // Capture the client and publish it as a 1:1 frame without encoding an
@@ -542,9 +637,12 @@ namespace Slop
         {
             DwmFlush();
             Session.CheckDisplay();
+            // Passive lookup permits a click-through display HUD on both
+            // sides of the read. Explicit uncovered evidence stays strict.
             VerifyLive(area);
             area.Copy(buffer);
             VerifyLive(area);
+            area.PeekUnobstructed=true; // VerifyLive checked the full client on both sides.
             var full=buffer.Image;
             // There is no JPEG for a later refresh to compare with.
             Publish(area,full,new Changes(full,area.Box.Location),full.Size,new byte[0]);
@@ -601,7 +699,8 @@ namespace Slop
                 area=new Region(new Map{{"window",area.Target.ToInt32()},{"crop","client"},{"lookTitle",snapshot.Area.LookTitle}},false);
             var crop=latest ? Rectangle.Intersect(source,area.Box) : area.Box;
             var view=reuse ? crop : area.Box;
-            var scan=a.ContainsKey("region") ? SearchRegion(a,area,latest) : crop;
+            Rectangle requested;
+            var scan=a.ContainsKey("region") ? SearchRegion(a,area,latest,out requested) : crop;
             if(scan.Width<=0 || scan.Height<=0) throw new Exception("Empty search region.");
             // Reject bad options before a new frame replaces the caller's.
             string name=null;
@@ -628,7 +727,9 @@ namespace Slop
             using(var copy=reuse ? Desktop.CopyFrame(frame,area.Target,part) : Observe(area,part,buffer))
             {
                 var image=copy ?? buffer.Image;
-                if(ocr) matches=ReadText.Find(image,scan,texts,rows);
+                if(ocr) matches=!reuse && buffer.Version!=null
+                    ? ReadText.FindDesktop(image,area,scan,texts,rows,buffer.Version)
+                    : ReadText.Find(image,scan,texts,rows);
                 else if(icon) spots=Desktop.FindPatch(name,area,image,view,scan);
                 else spots=FindColor(image,scan,rule);
             }
@@ -773,14 +874,15 @@ namespace Slop
             bool inspected=false;
             bool waitForText=output=="ocr" && Opt.Str(a,"title","").Length!=0;
             var clock=Stopwatch.StartNew();
+            long after=Stopwatch.GetTimestamp();
             DwmFlush();
             using (var buffer=new FrameBuffer(region.Box.Size))
             {
-                var current=buffer.Image;
-                var poll=new Changes.Poll(current.Size,region.Box.Location);
+                var poll=new Changes.Poll(region.Box.Size,region.Box.Location);
                 while (true)
                 {
-                    region.Copy(buffer);
+                    region.Acquire(buffer,false,false,after,forFrame:output=="shot");
+                    var current=buffer.Image;
                     var next=poll.Sample(current);
                     var diff=baseline.Grid.Diff(next);
                     if (diff.IsEmpty) previous=null;
@@ -890,13 +992,14 @@ namespace Slop
         {
             if(quiet<=0) return null;
             var clock=Stopwatch.StartNew();
+            long after=Stopwatch.GetTimestamp();
             var area=new Region(new Map{{"window",host.ToInt32()},{"crop","client"}},true);
             Changes previous=null;
             long since=0;
             var buffer=new FrameBuffer(area.Box.Size);
             try
             {
-                var poll=new Changes.Poll(buffer.Image.Size,area.Box.Location);
+                var poll=new Changes.Poll(area.Box.Size,area.Box.Location);
                 while(true)
                 {
                     area.Check();
@@ -904,7 +1007,7 @@ namespace Slop
                     long captured=0;
                     if(!Desktop.IsSettling(host,area.Pid))
                     {
-                        area.Copy(buffer);
+                        area.Acquire(buffer,false,false,after,forFrame:beforeShot);
                         captured=Stopwatch.GetTimestamp();
                         next=poll.Sample(buffer.Image);
                         if(Desktop.IsSettling(host,area.Pid)) next=null;
@@ -1052,6 +1155,7 @@ namespace Slop
                     return Encode(a,settled.Area,settled.Buffer.Image,false,settled.Grid,showGrid,settled.Buffer);
                 settled.Dispose();
             }
+            long after=changed ? Stopwatch.GetTimestamp() : 0;
             var area=new Region(a,changed,verified);
             var client=area;
             if(save && copy && (a.ContainsKey("control") || a.ContainsKey("x")))
@@ -1064,9 +1168,9 @@ namespace Slop
             }
             using (var buffer=new FrameBuffer(area.Box.Size))
             {
-                var full=buffer.Image;
                 if(save) RequireForeground(client);
-                area.Copy(buffer,evidence);
+                area.Acquire(buffer,evidence,save || copy || evidence,after,forFrame:true);
+                var full=buffer.Image;
                 if(save || copy)
                 {
                     var result=new Map{{"width",full.Width},{"height",full.Height}};
@@ -1346,6 +1450,7 @@ namespace Slop
 
         static object Encode(Map a,Region area,Bitmap full,bool refresh,Changes grid=null,bool showGrid=false,FrameBuffer buffer=null)
         {
+            if(Opt.Flag(a,"som")) return EncodeSom(a,area,full,refresh,grid,buffer);
             Rectangle r=area.Box;
             int max = Opt.Num(a,"max",128,4096,refresh ? Math.Max(pixels.Width,pixels.Height) : 1440);
             double scale = Math.Min(1, max / (double)Math.Max(r.Width,r.Height));

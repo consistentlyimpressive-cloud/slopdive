@@ -257,9 +257,21 @@ namespace Slop
         [System.Runtime.InteropServices.DllImport("user32.dll",EntryPoint="GetWindowLongW")]
         static extern uint ExtendedStyle(IntPtr h,int index);
 
+        // A layered window with LWA_ALPHA == 0 draws zero pixels on screen and
+        // cannot visually obscure anything underneath it.
+        static bool ZeroAlphaOverlay(IntPtr h)
+        {
+            const uint layered=0x80000;
+            if((ExtendedStyle(h,-20)&layered)==0) return false;
+            uint key,flags;
+            byte alpha;
+            return GetLayeredWindowAttributes(h,out key,out alpha,out flags) && (flags&2)!=0 && alpha==0;
+        }
+
         // Some performance overlays keep a click-through tool window covering an
         // entire monitor even with their HUD off. Such windows can still draw
-        // pixels, so exclude them only for passive sampling and visible screenshots.
+        // pixels, so exclude them only for passive sampling, visible screenshots
+        // and non-commit visual lookups.
         static bool DisplayOverlay(IntPtr h,Rect r)
         {
             const uint flags=0x80000 | 0x20 | 0x80; // LAYERED, TRANSPARENT, TOOLWINDOW
@@ -267,6 +279,32 @@ namespace Slop
             var screen=System.Windows.Forms.Screen.FromHandle(h).Bounds;
             return Math.Abs(r.left-screen.Left)<=2 && Math.Abs(r.top-screen.Top)<=2 &&
                    Math.Abs(r.right-screen.Right)<=2 && Math.Abs(r.bottom-screen.Bottom)<=2;
+        }
+
+        // Non-secret metadata for an obstructing window so operators can tell a
+        // dialog, overlay, shell taskbar or other app apart without guessing.
+        internal static string DescribeCoveringWindow(IntPtr h)
+        {
+            string id=h.ToInt64().ToString();
+            try
+            {
+                var parts=new System.Collections.Generic.List<string>(5);
+                int pid;
+                if(GetWindowThreadProcessId(h,out pid)!=0 && pid>0)
+                {
+                    try { using(var p=Process.GetProcessById(pid)) if(!string.IsNullOrEmpty(p.ProcessName)) parts.Add("app=\""+p.ProcessName+"\""); }
+                    catch { }
+                }
+                string cls=WClass(h);
+                if(!string.IsNullOrEmpty(cls)) parts.Add("class=\""+cls+"\"");
+                Rect r;
+                if(GetWindowRect(h,out r)) parts.Add("bounds="+r.left+","+r.top+","+(r.right-r.left)+","+(r.bottom-r.top));
+                uint ex=ExtendedStyle(h,-20);
+                if((ex&0x8)!=0) parts.Add("topmost");
+                if((ex&0x20)!=0) parts.Add("clickThrough");
+                return parts.Count>0 ? id+" ("+string.Join(", ",parts)+")" : id;
+            }
+            catch { return id; }
         }
 
         // Foreground alone does not exclude topmost windows or non-activating menus.
@@ -278,7 +316,7 @@ namespace Slop
                 Rect r;
                 if (h != host && (!IsWindowVisible(h) || IsIconic(h) || !GetWindowRect(h,out r) ||
                     !area.IntersectsWith(Rectangle.FromLTRB(r.left,r.top,r.right,r.bottom)) || !Visible(h) ||
-                    (passive && DisplayOverlay(h,r))))
+                    ZeroAlphaOverlay(h) || (passive && DisplayOverlay(h,r))))
                     return true;
                 found = h;
                 return false;

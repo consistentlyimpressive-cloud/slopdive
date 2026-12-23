@@ -13,7 +13,7 @@ using Map = System.Collections.Generic.Dictionary<string,object>;
 namespace Slop
 {
     // The engine lives only in the armed helper. Pixels go directly into WinRT memory.
-    internal static class ReadText
+    internal static partial class ReadText
     {
         static OcrEngine engine;
         static OcrEngine[] team;
@@ -45,11 +45,19 @@ namespace Slop
         public static Reading Read(Bitmap image, Rectangle bounds, Map a, bool exact=false,long deadline=long.MaxValue,
                                    bool bypassCache=false)
         {
+            return ReadCore(image,bounds,a,exact,deadline,bypassCache,null);
+        }
+        internal static Reading ReadDesktop(Bitmap image,Capture.Region area,Map a,DxgiCapture.Stamp version)
+        {
+            return ReadCore(image,area.Box,a,false,long.MaxValue,false,new Observation(area,area.Box,version));
+        }
+        static Reading ReadCore(Bitmap image,Rectangle bounds,Map a,bool exact,long deadline,bool bypassCache,Observation live)
+        {
             var reader = Engine(Opt.Str(a,"language","auto"));
             string match = Opt.Str(a,"title","");
             int limit = Opt.Num(a,"limit",1,200,60);
             int w,h;
-            var recognized = Recognize(image,reader,Opt.Num(a,"max",128,4096,4096),deadline,bypassCache,out w,out h);
+            var recognized = RecognizeCore(image,reader,Opt.Num(a,"max",128,4096,4096),deadline,bypassCache,live,out w,out h);
             var lines = new List<object>();
             bool more = false;
             foreach (var line in recognized)
@@ -88,8 +96,18 @@ namespace Slop
         internal static List<Capture.Spot>[] Find(Bitmap image,Rectangle bounds,string[] texts,List<Capture.Spot> rows=null,
                                                    bool bypassCache=false)
         {
+            return FindCore(image,bounds,texts,rows,bypassCache,null);
+        }
+        internal static List<Capture.Spot>[] FindDesktop(Bitmap image,Capture.Region area,Rectangle bounds,string[] texts,
+                                                       List<Capture.Spot> rows,DxgiCapture.Stamp version)
+        {
+            return FindCore(image,bounds,texts,rows,false,new Observation(area,bounds,version));
+        }
+        static List<Capture.Spot>[] FindCore(Bitmap image,Rectangle bounds,string[] texts,List<Capture.Spot> rows,
+                                            bool bypassCache,Observation live)
+        {
             int w,h;
-            var recognized=Recognize(image,Engine("auto"),int.MaxValue,long.MaxValue,bypassCache,out w,out h);
+            var recognized=RecognizeCore(image,Engine("auto"),int.MaxValue,long.MaxValue,bypassCache,live,out w,out h);
             var lines=recognized.Select(line=>
                 line.Words.Where(word=>word.BoundingRect.Width>0 && word.BoundingRect.Height>0).ToArray()).ToArray();
             var names=lines.Select(line=>line.Select(word=>word.Text).ToArray()).ToArray();
@@ -541,6 +559,55 @@ namespace Slop
             }
         }
         const int KeepMs=15000,Keep=48; // At least four full frames with their tiles.
+        // Only observations tied to a live, immutable duplication lease can
+        // bypass the hash. Keep tile-local lines before Stack/Merge edits.
+        sealed class Observation
+        {
+            internal readonly DxgiCapture.Stamp Version;
+            readonly Capture.Region area;
+            readonly Rectangle bounds;
+            readonly long dispatch=Session.Dispatches;
+            readonly long time=Session.UiTime;
+            internal string Language;
+            internal Size Scale;
+            internal List<Line> Lines;
+            internal Dictionary<Rectangle,List<Line>> Tiles=new Dictionary<Rectangle,List<Line>>();
+            internal Observation(Capture.Region area,Rectangle bounds,DxgiCapture.Stamp version)
+            {
+                this.area=area; this.bounds=bounds; Version=version;
+            }
+            internal bool Matches(Observation other)
+            {
+                return dispatch==other.dispatch && bounds==other.bounds && area.Target==other.area.Target &&
+                    area.Pid==other.area.Pid && area.Bounds==other.area.Bounds && area.ClientBounds==other.area.ClientBounds &&
+                    area.LookTitle==other.area.LookTitle && Language==other.Language && Scale==other.Scale;
+            }
+            internal bool Dirty(Observation previous,Rectangle tile)
+            {
+                tile.Offset(bounds.Location);
+                return Version.ChangedSince(previous.Version,tile);
+            }
+            internal Observation Previous()
+            {
+                lock(recent)
+                {
+                    recent.RemoveAll(o=>time-o.time>KeepMs);
+                    return recent.FindLast(Matches);
+                }
+            }
+            internal List<Line> Save(List<Line> lines)
+            {
+                Lines=lines;
+                lock(recent)
+                {
+                    recent.RemoveAll(Matches);
+                    if(recent.Count>=4) recent.RemoveAt(0);
+                    recent.Add(this);
+                }
+                return lines;
+            }
+        }
+        static readonly List<Observation> recent=new List<Observation>();
         static readonly List<Known> known=new List<Known>();
         static List<Line> Recall(Known key)
         {
@@ -600,7 +667,8 @@ namespace Slop
         }
 
         // Read each box of the image. Unchanged tiles come from memory.
-        static List<Line>[] Tiles(Bitmap image,Rectangle[] boxes,OcrEngine reader,long deadline,bool bypass)
+        static List<Line>[] Tiles(Bitmap image,Rectangle[] boxes,OcrEngine reader,long deadline,bool bypass,
+                                  Observation current,Observation previous)
         {
             var result=new List<Line>[boxes.Length];
             if(boxes.Length==0) return result;
@@ -612,6 +680,10 @@ namespace Slop
             long time=Session.UiTime;
             using(var view=new View(image)) Raster.Each(boxes.Length,i=>
             {
+                // Coordinates include Pad/Lap and any repair regions. A moved
+                // seam cannot reuse a tile with a different origin or extent.
+                if(previous!=null && !current.Dirty(previous,boxes[i]) &&
+                    previous.Tiles.TryGetValue(boxes[i],out result[i])) return;
                 var key=keys[i]=new Known {Width=boxes[i].Width,Height=boxes[i].Height,Bytes=view.Bytes,Language=tag,Time=time};
                 view.Print(boxes[i],out key.One,out key.Two);
                 if(!bypass) result[i]=Recall(key);
@@ -625,7 +697,11 @@ namespace Slop
                     Work(worker,missing.Where((_,k)=>k%readers.Length==first).ToArray(),boxes,pixels,result,deadline)))),deadline);
                 foreach(int i in missing) { keys[i].Lines=result[i]; Remember(keys[i]); }
             }
-            for(int i=0;i<boxes.Length;i++) result[i]=At(result[i],boxes[i].Location);
+            for(int i=0;i<boxes.Length;i++)
+            {
+                if(current!=null && current.Tiles.Count<Keep) current.Tiles[boxes[i]]=result[i];
+                result[i]=At(result[i],boxes[i].Location);
+            }
             return result;
         }
         static async Task Work(OcrEngine reader,int[] mine,Rectangle[] boxes,byte[][] pixels,List<Line>[] result,long deadline)
@@ -669,6 +745,11 @@ namespace Slop
 
         static List<Line> Recognize(Bitmap image,OcrEngine reader,int max,long deadline,bool bypass,out int w,out int h)
         {
+            return RecognizeCore(image,reader,max,deadline,bypass,null,out w,out h);
+        }
+        static List<Line> RecognizeCore(Bitmap image,OcrEngine reader,int max,long deadline,bool bypass,Observation current,
+                                        out int w,out int h)
+        {
             int limit=(int)OcrEngine.MaxImageDimension;
             double longest=Math.Max(image.Width,image.Height),ratio=Math.Min(1,max/longest);
             Size grid;
@@ -683,17 +764,34 @@ namespace Slop
                 ratio=Math.Min(ratio,limit/longest);
             }
             if (w < 16 || h < 16) throw new Exception("OCR region too small. Increase the crop padding.");
+            Observation previous=null;
+            if(current!=null)
+            {
+                Session.Check();
+                current.Language=reader.RecognizerLanguage.LanguageTag;
+                current.Scale=new Size(w,h);
+                previous=current.Previous();
+                // Read and Find only filter the final merged lines. Reapply
+                // each request's title, labels and limit to that immutable set.
+                if(previous!=null && !current.Dirty(previous,new Rectangle(Point.Empty,image.Size)))
+                {
+                    current.Tiles=previous.Tiles;
+                    return current.Save(previous.Lines);
+                }
+                // Scaling and sharpening spread damage beyond the source box.
+                if(w!=image.Width || h!=image.Height) previous=null;
+            }
             // One tile covers a small image by itself and is remembered as a tile.
             bool split=grid.Width*grid.Height>1;
-            var frame=split || w!=image.Width ? Frame(image,w,reader.RecognizerLanguage.LanguageTag) : null;
+            var frame=previous==null && (split || w!=image.Width) ? Frame(image,w,reader.RecognizerLanguage.LanguageTag) : null;
             var same=frame==null || bypass ? null : Recall(frame);
-            if(same!=null) return At(same,Point.Empty);
+            if(same!=null) return current==null ? At(same,Point.Empty) : current.Save(same);
             using(var small=w==image.Width && h==image.Height ? null : Capture.Shrink(image,w,h))
             {
                 var source=small ?? image;
                 bool rtl=reader.RecognizerLanguage.LayoutDirection==LanguageLayoutDirection.Rtl;
-                Func<Rectangle[],List<Line>[]> read=some=>Tiles(source,some,reader,deadline,bypass);
-                if(!split) return Finish(read(new[]{new Rectangle(0,0,w,h)})[0],frame);
+                Func<Rectangle[],List<Line>[]> read=some=>Tiles(source,some,reader,deadline,bypass,current,previous);
+                if(!split) return Finish(read(new[]{new Rectangle(0,0,w,h)})[0],frame,current);
 
                 // Cut between columns of the layout, then between the lines of
                 // each column, so almost no text crosses a cut.
@@ -735,15 +833,18 @@ namespace Slop
                     all=c==0 ? column : Merge(all,column,xs[c],Pad,rtl,new Rectangle(0,0,right,h),read);
                 }
                 if(Session.UiTime>=deadline) throw new TimeoutException("OCR deadline reached.");
-                return Finish(all.OrderBy(l=>l.Top).ThenBy(l=>rtl ? -l.Right : l.Left).ToList(),frame);
+                return Finish(all.OrderBy(l=>l.Top).ThenBy(l=>rtl ? -l.Right : l.Left).ToList(),frame,current);
             }
         }
-        static List<Line> Finish(List<Line> lines,Known frame)
+        static List<Line> Finish(List<Line> lines,Known frame,Observation current)
         {
-            if(frame==null) return lines;
-            frame.Lines=lines;
-            Remember(frame);
-            return At(lines,Point.Empty);
+            if(frame!=null)
+            {
+                frame.Lines=lines;
+                Remember(frame);
+            }
+            if(current!=null) return current.Save(lines);
+            return frame==null ? lines : At(lines,Point.Empty);
         }
 
         static void WaitTiles(Task pending,long deadline)

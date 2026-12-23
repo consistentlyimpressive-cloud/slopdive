@@ -12,7 +12,7 @@ import { workflowSchema } from './workflow.mjs'
 import { routineFields } from './routines.mjs'
 
 const control = new Controller()
-const VERSION='5.4.0'
+const VERSION='6.0.0'
 const macroExample='{"command":"macro","keepSession":true,"macro":{"window":10,"scope":"window","steps":[]}}'
 const legacyTool = {
   name:'desktop_legacy',
@@ -59,7 +59,7 @@ Only take screenshots when needed. Keep max at 768–1024 (default 1024), never 
       session:{type:'string',description:'Active session from start, open or a retained macro or workflow. Optional for macro, workflow and lookup. Required on objective, live, flow, draw, collect, run and stop.'},
       finish:{type:'boolean',description:'Release control after this foreground request or collection. New macros and workflows release by default. Use false to start and retain a session on the first batch, then true with that session on the last batch.'},
       keepSession:{type:'boolean',description:'Macro only. Set true to retain the session like finish:false. An explicit finish takes precedence.'},
-      actions:{type:'array',maxItems:32,items:actionSchema,description:'Up to 32 expanded actions. Start observes only. Use click + look only from a matching look or snapshot open. After shot, click without look. Put shot or image watch last. Once is for center by exact title. Keyboard requires foreground window.'}
+      actions:{type:'array',maxItems:64,items:actionSchema,description:'Up to 64 expanded actions. Start observes only. Use click + look only from a matching look or snapshot open. After shot, click without look. Put shot or image watch last. Once is for center by exact title. Keyboard requires foreground window.'}
     }
   }
 }
@@ -68,48 +68,51 @@ Only take screenshots when needed. Keep max at 768–1024 (default 1024), never 
 const variants=macroSchema.properties.steps.items.oneOf
 const opNames=variants.map(v=>v.properties.op.enum[0])
 const fieldsOf=op=>variants.find(v=>v.properties.op.enum[0]===op)?.properties??{}
+const int={type:'integer'}, bool={type:'boolean'}, str={type:'string'}
+const region={type:'array',items:int}, options={type:'array',items:{anyOf:[str,{type:'object'}]}}
 const stepSchema={type:'object',required:['op'],properties:{
-  op:{type:'string',enum:opNames},target:{description:'UIA label or ordered exact alternatives.',anyOf:[{type:'string'},{type:'array',items:{type:'string'}}]},
+  op:{type:'string',enum:opNames},target:{anyOf:[{type:'string'},{type:'array',items:{type:'string'}}]},
   role:{type:'string'},exact:{type:'boolean'},optional:{type:'boolean'},control:{type:'integer'},
   fields:{type:'object',description:'fillForm maps labels to text, {value,format} or bool.'},
-  type:{type:'string',description:'assert takes a verify type, value and name for fieldEquals/textNear.'},
-  value:{type:'string'},name:{type:'string'},ms:{type:'integer'},keys:{type:'string'},hold:actionSchema.properties.hold,
+  type:str,
+  value:{type:'string'},name:{type:'string'},ms:{type:'integer'},keys:{type:'string'},hold:int,
   app:{type:'string'},url:{type:'string'},newTab:{type:'boolean'},text:{type:'string'},option:{type:'string'},
   format:fieldsOf('fill').format,
   multiline:{type:'boolean'},desired:{type:'boolean'},enter:{type:'boolean'},verify:{type:'boolean'},
   button:actionSchema.properties.button,double:{type:'boolean'},dx:{type:'integer'},dy:{type:'integer'},
   direction:fieldsOf('scroll').direction,amount:{type:'integer'},
-  action:actionSchema.properties.action,find:{type:'string'},times:actionSchema.properties.times,
-  allowOffscreen:{type:'boolean'},unique:{type:'boolean'},tol:actionSchema.properties.tol,untilText:{type:'string'},
+  action:actionSchema.properties.action,find:{type:'string'},times:int,
+  allowOffscreen:{type:'boolean'},unique:{type:'boolean'},tol:int,untilText:{type:'string'},
   // Advertised only while the macro engine accepts them too.
   stableFrames:fieldsOf('reflex').stableFrames,
-  ...(fieldsOf('findVisual').icon && {icon:{type:'string',description:'findVisual takes text, color or icon.'}}),
-  ...(fieldsOf('click').visualFallback && {visualFallback:{type:'boolean',description:'If UIA has no match, use on-screen text. Never commits.'}}),
-  frame:{type:'integer'},points:{type:'array',items:{type:'array',items:{type:'integer'}},description:'stroke: one brush path of 2-64 [x,y] in frame.'},x:{type:'integer'},y:{type:'integer'},background:{type:'boolean'},
-  color:{type:'string'},region:{type:'array',items:{type:'integer'},description:'[x,y,w,h]'},
-  output:{type:'string',enum:['regions','shot','ocr','none']},when:{type:'object'},repeat:{type:'object'}
+  icon:str,
+  visualFallback:bool,
+  frame:{type:'integer'},points:{type:'array',items:{type:'array',items:{type:'integer'}},description:'stroke takes 2-64 [x,y].'},x:{type:'integer'},y:{type:'integer'},background:{type:'boolean'},
+  som:bool,mark:actionSchema.properties.mark,gapMs:actionSchema.properties.gapMs,
+  shapes:{type:'array',maxItems:32,items:{type:'object'},description:'ink uses kind ellipse, arc, bezier, rect, pill, poly, hatch or path.'},
+  color:str,region,options,
+  output:{type:'string',enum:['regions','shot','ocr','none']},when:{type:'object'},repeat:{type:'object',properties:{times:{type:'integer',minimum:1,maximum:25},until:{type:'object'}}}
 }}
 const checkSchema=macroSchema.properties.verify.items
-// The engine checks the exact ranges, so these four only say what they are.
+// The engine checks the full nested schemas, ranges and field combinations.
 const [shotFlag,{required:_,...shotSchema}]=macroSchema.properties.shot.anyOf
-const plainShot={...shotSchema,properties:{...shotSchema.properties,...Object.fromEntries(['x','y','w','h'].map(k=>[k,{type:'integer'}]))}}
+const plainShot={...shotSchema,properties:{...shotSchema.properties,...Object.fromEntries(['x','y','w','h','quality','max'].map(k=>[k,int]))}}
 const frontierMacroSchema={type:'object',additionalProperties:false,properties:{...macroSchema.properties,
-  verify:{type:'array',items:{...checkSchema,properties:{...checkSchema.properties,control:{type:'integer'}}}},
+  window:int,pid:int,ms:int,
+  verify:{type:'array',items:{...checkSchema,properties:{...checkSchema.properties,ms:int,control:int,name:str,region,options}}},
   shot:{anyOf:[shotFlag,plainShot]},
-  filter:{type:'string',description:'Substring or /pattern/i.'},
-  ...(macroSchema.properties.fresh && {fresh:{type:'boolean',description:'Bypass cached UI rows.'}}),
-  steps:{type:'array',maxItems:macroSchema.properties.steps.maxItems,items:stepSchema,description:'Omit to inspect. Commit by exact label after verified fills, never in repeat. Scroll direction or dx/dy, times 1-20.'}
+  filter:str,fresh:bool,
+  steps:{type:'array',maxItems:macroSchema.properties.steps.maxItems,items:stepSchema,description:'Omit to inspect. Commit by exact label after verified fills, never in repeat or via visual. Visual checks need a question in value and region [x,y,w,h].'}
 }}
 const recovery={format:{type:'string',enum:['dense','json']},resume:{type:'string',description:'Single-use ID with retained session. Omit macro.'},
   replace:{type:'object',required:['op'],description:'Replace failed step on resume.'},
-  jit:{description:'Learn verified steps. Replay with params and no steps.',
-    anyOf:[{type:'boolean'},{type:'object',properties:{name:{type:'string'},params:{type:'object'}}}]}}
+  jit:{description:'Learn verified steps. Replay with params and no steps.',anyOf:[{type:'boolean'},{type:'object',properties:{name:{type:'string'},params:{type:'object'}}}]}}
 Object.assign(legacyTool.inputSchema.properties,recovery)
 const envelopeFields=['session','finish','keepSession','finishOnSuccess','autoStart',...Object.keys(recovery)]
-const tool={name:'desktop',description:`SlopDive ${VERSION}. Use macro to inspect, act and verify. Dense rows by default. Sessions stay open until finish:true, stop or keepSession:false. Click a shot with frame,x,y. findVisual returns frame,x,y without an image. Never replay uncertain input.`,
+const tool={name:'desktop',description:`SlopDive ${VERSION}. Inspect, act and verify via macro. Dense by default. Use shot som:true then frame + mark for click, hover or drag. End with finish:true or stop. Never replay uncertain input.`,
   inputSchema:{type:'object',additionalProperties:false,required:['command'],properties:{
     command:{type:'string',enum:['macro','run','stop','status']},macro:frontierMacroSchema,
-    actions:{type:'array',maxItems:32,items:{type:'object',required:['op'],properties:{op:actionSchema.properties.op}}},
+    actions:{type:'array',maxItems:64,items:{type:'object',required:['op'],properties:{op:actionSchema.properties.op}}},
     session:{type:'string'},finish:{type:'boolean'},keepSession:{type:'boolean'},finishOnSuccess:{type:'boolean'},autoStart:{type:'boolean'},...recovery
   }}}
 

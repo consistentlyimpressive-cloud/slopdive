@@ -1,4 +1,4 @@
-﻿import assert from 'node:assert/strict'
+import assert from 'node:assert/strict'
 import test from 'node:test'
 import {Controller,validate,snapshot} from '../scripts/controller.mjs'
 import {macroSchema,executeMacro,compileMacro,redactCard} from '../scripts/macro.mjs'

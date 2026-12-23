@@ -20,6 +20,12 @@ namespace Slop
             readonly long refresh=RefreshTicks();
             long flushed,shown; // the last flush, and the newest frame when the last sample ended
             bool waits;         // a copy waits for a frame of its own here
+            DxgiCapture.Lease desktop;
+            long observed=Stopwatch.GetTimestamp();
+            long pendingFence;
+            DxgiCapture.Stamp empty;
+            Rectangle[] emptyHalo;
+            Point? emptyHotspot;
 
             internal ScreenDib(Rectangle r)
             {
@@ -44,8 +50,23 @@ namespace Slop
             }
             internal void Grab()
             {
+                // Confirmation after pointer motion always re-reads the entire
+                // ROI from the screen, even on a timeout or pointer-only update.
+                ReleaseDesktop();
+                empty=null;
                 Blit(rect.X,rect.Y,rect.Width,rect.Height);
                 Marshal.Copy(bits,data,0,data.Length);
+                observed=Stopwatch.GetTimestamp();
+            }
+            void ReleaseDesktop()
+            {
+                if(desktop!=null) { desktop.Dispose(); desktop=null; }
+            }
+            internal void AfterPress()
+            {
+                // Confirm samples before dispatch. Fence the next acquisition
+                // at the completed gesture, including the button release.
+                pendingFence=Stopwatch.GetTimestamp();
             }
             // When the newest frame was composed. Without that time, count whole
             // refreshes from the last flush, which returns just after a frame.
@@ -67,19 +88,64 @@ namespace Slop
             // before the copy began, or one composed during a copy that waits.
             // Whether copies wait shows after each flush: that copy has most of a
             // frame ahead of it. True only with such a proof.
-            internal bool Sample(bool soon,bool agree,Action guard)
+            // Null discards the entire observation, including a first vote
+            // at a new location, until a post-release composition is proven.
+            internal bool? Sample(bool soon,bool agree,Action guard)
             {
-                bool flush=!soon || refresh==0 || (agree && !waits),next=flush && Flush();
+                bool wasDesktop=desktop!=null;
+                ReleaseDesktop();
+                guard();
+                // Only a strictly later desktop presentation counts. Damage
+                // outside the ROI still represents one new observation, never
+                // multiple votes for accumulated or pointer-only frames.
+                desktop=DxgiCapture.TryAcquire(rect,Math.Max(observed,pendingFence));
+                if(desktop!=null)
+                {
+                    observed=desktop.Version.Present;
+                    guard();
+                    pendingFence=0;
+                    return true;
+                }
+                // A static target can still be verified across DWM refreshes.
+                // Start a fresh timing baseline when switching back to GDI.
+                bool flush=pendingFence!=0 || wasDesktop || !soon || refresh==0 || (agree && !waits),next=flush && Flush();
+                if(pendingFence!=0 && !next) return null;
                 guard();
                 long before=Newest(),began=Stopwatch.GetTimestamp();
                 Grab();
                 long after=Newest();
+                if(pendingFence!=0)
+                {
+                    guard();
+                    pendingFence=0;
+                }
                 if(flush) waits=after>before && Stopwatch.GetTimestamp()-began>=refresh/2;
                 else next=before>shown || (waits && after>shown);
                 shown=after;
                 if(flush || next || !agree) return next;
                 waits=false;
                 return Sample(false,true,guard);
+            }
+            internal Blob? Locate(ColorRule rule,bool unique,Point? hotspot)
+            {
+                var halo=Session.HaloBounds;
+                if(desktop!=null)
+                {
+                    // Only reuse a negative scan. A positive candidate must
+                    // earn every stability vote with another full search.
+                    if(empty!=null && halo==emptyHalo && hotspot==emptyHotspot &&
+                       !desktop.Version.ChangedSince(empty,rect))
+                    {
+                        empty=desktop.Version;
+                        return null;
+                    }
+                    desktop.CopyTo(data); // Find mutates only this scratch copy.
+                }
+                var result=rule.Find(data,rect,-1,unique,hotspot);
+                empty=result.HasValue || desktop==null ? null : desktop.Version;
+                emptyHalo=halo;
+                emptyHotspot=hotspot;
+                return result;
             }
             // A trail may briefly obscure the point. Start every attempt with
             // a new scan, including the rest of the region for possible rivals.
@@ -101,10 +167,12 @@ namespace Slop
             // top-down DIB until the next blit and must be disposed before it.
             internal Bitmap View()
             {
+                if(desktop!=null) return (Bitmap)desktop.Image.Clone();
                 return new Bitmap(rect.Width,rect.Height,rect.Width*4,PixelFormat.Format32bppRgb,bits);
             }
             public void Dispose()
             {
+                ReleaseDesktop();
                 if(old!=IntPtr.Zero && old!=(IntPtr)(-1)) SelectObject(dc,old);
                 // Even a failed restore must deselect the bitmap before deletion.
                 if(dc!=IntPtr.Zero) DeleteDC(dc);
@@ -445,10 +513,11 @@ namespace Slop
                 while(clock.ElapsedMilliseconds<ms)
                 {
                     // Copy every frame only while the next target is due.
-                    bool next=dib.Sample(stable>0 || (hits.Count>0 && clock.ElapsedMilliseconds-lastHit<500),stable>0,guard);
+                    bool? next=dib.Sample(stable>0 || (hits.Count>0 && clock.ElapsedMilliseconds-lastHit<500),stable>0,guard);
+                    if(!next.HasValue) continue;
                     Point cursor;
                     Point? hotspot=Overlay.Recordable && !unique && GetCursorPos(out cursor) ? cursor : (Point?)null;
-                    var b=rule.Find(dib.data,scan,-1,unique,hotspot);
+                    var b=dib.Locate(rule,unique,hotspot);
                     if(unique && rule.Ambiguous) throw new Exception("Multiple comparable targets. Narrow the region.");
                     long now=clock.ElapsedMilliseconds;
                     if(now>=ms) break;
@@ -469,7 +538,7 @@ namespace Slop
                         using(var buffer=full ? null : new FrameBuffer(area.Box.Size))
                         using(var image=full ? dib.View() : null)
                         {
-                            if(!full) area.Copy(buffer);
+                            if(!full) area.Acquire(buffer,false,true,0);
                             try
                             {
                                 if(ReadText.Read(image ?? buffer.Image,area.Box,query,deadline:deadline).lines.Count>0)
@@ -488,9 +557,10 @@ namespace Slop
                     // Count the first frame at a different location immediately.
                     // Anchor agreement to that frame so slowly drifting blobs reset.
                     if(!confirming) { candidate=b.Value; stable=0; }
-                    else if(!next) continue; // perhaps the same frame again
+                    else if(!next.Value) continue; // perhaps the same frame again
                     if(++stable<stableFrames) continue;
                     Press(a,area,guarded,b.Value,rule,dib,clock,ms,report,stop,onDispatch);
+                    dib.AfterPress();
                     lastHit=clock.ElapsedMilliseconds;
                     hits.Add(new {x=b.Value.X,y=b.Value.Y,ms=lastHit});
                     report["count"]=hits.Count;

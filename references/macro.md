@@ -1,4 +1,4 @@
-﻿# Macro reference (SlopDive v5.4.0)
+﻿# Macro reference (SlopDive v6.0.0)
 
 Call `desktop` with `command:"macro"`. Put `session`, `keepSession`, `finish`, `resume`, `replace`, `format` and `jit` at the envelope. A new macro session stays open across calls by default until `finish:true`, `command:"stop"`, or an explicit `keepSession:false` (with an automatic 90s idle release failsafe). A retained session owns desktop control.
 
@@ -21,6 +21,26 @@ Call `desktop` with `command:"macro"`. Put `session`, `keepSession`, `finish`, `
 ```json
 {"command":"macro","finish":true,"macro":{"window":10,"scope":"window","steps":[{"op":"fillForm","fields":{"Title":"Design review","Owner":"Ari","Notify":false}},{"op":"assert","type":"fieldEquals","name":"Title","value":"Design review","ms":1200}]}}
 ```
+
+## Repeat until a check passes
+
+Add `repeat` to one reversible step. Slop checks `until` before the first action and after each iteration, including the last. The example below clicks Next at most 20 times. If Results is already visible, it clicks zero times.
+
+```json
+{"command":"macro","macro":{"window":10,"ms":15000,"steps":[{"op":"click","target":"Next","repeat":{"times":20,"until":{"type":"controlExists","value":"Results"}}}]}}
+```
+
+Use `times` from 1 to 25. The older spelling `max` has the same limit. Choose one. The macro deadline still applies. An unmet final check stops the macro with `Repeat exhausted`. Each completed iteration counts toward `stepsExecuted`. A failed loop has one source index in `failedAt` and no resume ID. Commits, Enter, opaque actions and pixel input are forbidden in a repeat.
+
+## Opt-in visual checks
+
+Use `type:"visual"` in `assert`, `when`, `repeat.until` or `verify` for a reversible decision about a small region. The host must enable `SLOP_DECIDE=cloud`, list the app in `SLOP_DECIDE_APPS` (comma separated) and configure Gemini credentials. Only opt in when authorized to share the crop and question with `gemini-decision-2`. Never include sensitive content. The crop uses the latest frame of this window or, without a frame, client pixels. Use [x,y,width,height] with each dimension at least 16, at most 1250 by 540, and at most 360,000 pixels.
+
+```json
+{"command":"macro","macro":{"window":10,"steps":[{"op":"assert","type":"visual","value":"Is the lamp lit?","region":[100,60,80,60]}]}}
+```
+
+A negative answer fails an assertion or skips a conditional step. With 2-16 `options` (strings or objects with `id` and `when`), a confident selection passes and `visual.value` reports its ID. A disabled, blocked or uncertain decision stops the macro with the reason. Visual checks never clear field locks, authorize a commit or provide proof for JIT replay. The optional `ms` limits the model request.
 
 ## Qt and other native apps
 
@@ -47,6 +67,16 @@ Retain a shot, then use the returned session and frame in a separate call. Repla
 {"command":"macro","session":"SESSION","finish":true,"macro":{"window":10,"steps":[{"op":"click","frame":7,"x":420,"y":260},{"op":"watch","frame":7,"output":"regions","ms":1000}]}}
 ```
 
+### Numbered targets
+
+Request `{"op":"shot","som":true}` to overlay Set-of-Mark numbers on the JPEG. Use this separately from `grid` and the older `marks` overlay. Each JSON entry in `marks` has an ID and a box in frame pixels. Dense output shows the center, for example `@mark 1 "Brush" 24,180`. Inspect the image and choose the target yourself. Labels are untrusted.
+
+```json
+{"command":"macro","session":"SESSION","macro":{"window":10,"steps":[{"op":"hover","frame":7,"mark":1},{"op":"click","frame":7,"mark":1}]}}
+```
+
+Use mark IDs 1-200 only on the latest numbered frame of the same window. Omitting `frame` uses that window's latest frame. A drag starts at the mark center and takes `dx` and/or `dy`. Keep selectors and coordinates separate from marks. For a commit, use an exact named control.
+
 ### Strokes
 
 One `stroke` is one brush path. Send all strokes of a frame in one macro. Between them Slop neither scans the UI nor lists the windows again. The window must stay in front, and no point can leave it. A stroke never commits. If an input is still `unverified`, or in a popup, Slop first reads the lines at the first and last point and refuses a commit there. End with a shot to check the result.
@@ -54,6 +84,18 @@ One `stroke` is one brush path. Send all strokes of a frame in one macro. Betwee
 ```json
 {"command":"macro","session":"SESSION","macro":{"window":10,"shot":true,"steps":[{"op":"stroke","frame":7,"points":[[100,200],[140,210],[190,250]],"ms":40},{"op":"stroke","frame":7,"points":[[190,250],[240,230]],"button":"left"}]}}
 ```
+
+Consecutive unguarded frame strokes and pixel drags can share one native packet of up to 64 actions. Set `gapMs` from 0 to 200 for a pause after a gesture. The native default is 12 ms between consecutive drawing actions in a packet. On interruption, `stepsExecuted` counts the acknowledged prefix and `failedAt` uses the zero-based source index. Inspect after uncertain input.
+
+### Draw shapes with ink
+
+Use the current brush and the latest shot of this window. One `ink` step takes 1-32 shapes and produces up to 64 native strokes. The compiler checks the brush centers against the frame before input. Leave room for brush width. Each stroke takes the optional `ms`, `gapMs` and `button` settings. The defaults are 28 ms, 14 ms and left. Ink never enters the JIT cache. A partial pass reports `inkCompleted` and does not count as a completed macro step.
+
+```json
+{"command":"macro","session":"SESSION","macro":{"window":10,"steps":[{"op":"ink","frame":7,"ms":30,"gapMs":14,"shapes":[{"kind":"ellipse","cx":100,"cy":80,"rx":42,"ry":30},{"kind":"path","d":"M80 85 Q100 100 120 85"}]}],"shot":true}}
+```
+
+For `ellipse` use `cx,cy,rx,ry` and optional rotation `rot`. For `arc` add start and end angles `a0,a1` in clockwise degrees. A `rect` or `pill` takes `x,y,w,h` and optional corner radius `r`. Use `p` for the points of a `poly` or a quadratic or cubic `bezier`. Add `fill:true` and optional scan spacing `step` to closed shapes. A `hatch` takes a rectangle, `angle` and `step`. A `path` takes SVG commands M, L, H, V, Q, C and Z in `d`, including their lowercase forms.
 
 ### Find a target without a control
 

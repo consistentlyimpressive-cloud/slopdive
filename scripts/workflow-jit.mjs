@@ -10,7 +10,9 @@ export const maxSteps=64
 const fromDisk=new Set() // IDs loaded from a store and not verified again in this process.
 const digest=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex')
 const volatile=new Set(['verified','ok','params','values','timestamp','promoteAfter'])
-const key=meta=>digest(Object.entries(meta).filter(([k])=>!volatile.has(k)).sort())
+// Start cold when the classification of a locked step changes.
+const storeVersion=2
+const key=meta=>digest([storeVersion,Object.entries(meta).filter(([k])=>!volatile.has(k)).sort()])
 function remember(id,entry) {
   cache.set(id,entry)
   if(cache.size<=capacity) return
@@ -18,23 +20,33 @@ function remember(id,entry) {
   cache.delete(oldest)
   fromDisk.delete(oldest)
 }
-const commit=/\b(?:place[\s-]+(?:an?[\s-]+)?order|buy|purchase|pay|confirm[\s-]+order|send|delete|remove|purge|transfer|submit|checkout|check[\s-]+out|publish|withdraw|donate|charge|authorize|erase|destroy|uninstall|post|share)\b|\u{1f5d1}/iu
-export const isCommit=name=>commit.test(String(name??'').normalize('NFKC').replace(/\p{Cf}/gu,''))
+const commit=/\b(?:place[\s-]*(?:an?[\s-]*)?order|confirm[\s-]*(?:order|pay(?:ment)?)|buy|purchase|pay|send|delete|remove|purge|transfer|submit|check[\s-]*out|publish|withdraw|donate|charge|authorize|erase|destroy|uninstall|post|share)(?:now)?\b|\u{1f5d1}/iu
 // OCR confuses 1, l, i and I, reads O as 0, and can lose or add a space. Compare
 // such text in one blurred spelling, so "De1ete" and "PlaceOrder" stay commits.
-const blur=name=>String(name??'').normalize('NFKC').replace(/\p{Cf}/gu,'').toLowerCase().replace(/[1i|]/g,'l').replace(/0/g,'o')
+const blur=text=>text.toLowerCase().replace(/[1i|]/g,'l').replace(/0/g,'o')
 const blurred=new RegExp(commit.source.replaceAll('i','l'),'iu')
-const joined=new RegExp('^(?:'+blurred.source.replaceAll('\\b','').replaceAll('[\\s-]+','')+')$|place(?:an?)?order|conflrmorder','iu')
-export const isCommitText=name=>isCommit(name) || blurred.test(blur(name)) || joined.test(blur(name).replace(/[\s-]+/g,''))
+const joined=new RegExp('^(?:'+blurred.source.replaceAll('\\b','')+')$|place(?:an?)?order|conflrmorder','iu')
+export function isCommitText(name) {
+  const text=String(name??'').normalize('NFKC').replace(/\p{Cf}/gu,'').replace(/[_\p{Pd}]/gu,'-')
+  if(commit.test(text)) return true
+  const words=text.replace(/([a-z0-9])([A-Z])/g,'$1 $2').replace(/([A-Z])([A-Z][a-z])/g,'$1 $2')
+  const folded=blur(text)
+  return blurred.test(folded) || words!==text && blurred.test(blur(words)) || joined.test(folded.replace(/[\s-]+/g,''))
+}
+// Keep the original public name as an alias.
+export {isCommitText as isCommit}
 // Reading a commit label is safe. Only a click can commit.
 const reads=new Set(['assert','waitFor'])
+// A visual check, or a step that waits on one, rests on a model's reading of
+// pixels. It never proves a commit and never becomes part of a replay.
+export const usesVisual=s=>[s,s?.when?.check??s?.when,s?.repeat?.until].some(c=>c?.type==='visual')
 // Every commit needs an assertion between itself and a neighbouring commit. Its
 // value is always a parameter, so the caller states the expected result.
 export function commitsGuarded(steps) {
   let asserted=false,pending=false
   for(const s of steps) {
-    if(s.op==='assert') { asserted=true; pending=false }
-    else if(s.op==='click' && [s.target??s.name].flat().some(isCommit)) {
+    if(s.op==='assert') { if(!usesVisual(s)) { asserted=true; pending=false } }
+    else if(s.op==='click' && [s.target??s.name].flat().some(isCommitText)) {
       if(pending) return false
       pending=!asserted
       asserted=false
@@ -80,7 +92,7 @@ export function recordVerifiedMacro(meta,steps,bound=[],{promoteAfter=meta?.prom
   // Provider names, automation IDs and landmarks can echo form values.
   const values=new Set(), entered=new Set()
   for(const s of steps) {
-    if(!s || typeof s!=='object') return null
+    if(!s || typeof s!=='object' || usesVisual(s)) return null
     for(const v of [s.value,s.text,s.option,s.url,...Object.values(s.fields??{})]) {
       const raw=v?.value??v
       if(typeof raw!=='string' || !raw) continue
@@ -117,7 +129,7 @@ export function recordVerifiedMacro(meta,steps,bound=[],{promoteAfter=meta?.prom
     const hit=s.op==='fillForm'?{}:hits[0]??{}
     const name=s.target??s.name
     if(name!=null && !safeLabel(name)) return null
-    const locked=!reads.has(s.op) && (isCommit(name) || isCommit(hit.actual))
+    const locked=!reads.has(s.op) && (isCommitText(name) || isCommitText(hit.actual))
     if(locked && (s.op!=='click' || s.visualFallback || !name || hit.actual!=null && hit.actual!==name)) return null
     const role=s.role??(s.op==='assert'?undefined:s.type)
     if(role!=null && (typeof role!=='string' || !rolePattern.test(role))) return null
@@ -147,10 +159,10 @@ export function recordVerifiedMacro(meta,steps,bound=[],{promoteAfter=meta?.prom
     if(s.op==='fillForm') {
       if(!s.fields || Array.isArray(s.fields) || !Object.keys(s.fields).length) return null
       for(const [field,v] of Object.entries(s.fields)) {
-        if(!safeLabel(field) || isCommit(field) || v?.format!=null && !formats.has(v.format) ||
+        if(!safeLabel(field) || isCommitText(field) || v?.format!=null && !formats.has(v.format) ||
           !['boolean','string'].includes(typeof (v?.value??v))) return null
         const row=hits.find(h=>h.requested===field)
-        if(row && (isCommit(row.actual) || echoes(row.actual))) return null
+        if(row && (isCommitText(row.actual) || echoes(row.actual))) return null
         const selector=row && Object.fromEntries([['type',row.type],['name',fingerprint(row,'actual')],
           ['automationId',fingerprint(row,'automationId')],['landmark',fingerprint(row,'landmark')]].filter(([,v])=>v))
         slots.push(slot(i,field,field,{format:v?.format,boolean:typeof v==='boolean',...(selector && {selector})}))
@@ -187,7 +199,7 @@ function resolve(step,selector,locked,controls) {
   // automation ID can recover a renamed non-commit control.
   const hits=!locked && !exact.length && selector.automationId ?
     pool.filter(c=>same(c,'automationId',selector.automationId)) : matches
-  if(hits.length!==1 || locked && exact.length!==1 || !locked && isCommit(hits[0].name))
+  if(hits.length!==1 || locked && exact.length!==1 || !locked && isCommitText(hits[0].name))
     throw Error('Unsafe workflow binding')
   return hits[0]
 }
@@ -213,7 +225,7 @@ export function instantiateCompiledMacro(entry,params={}) {
     }
     // The control that waitFor expects need not exist yet.
     if(step.target && step.op!=='waitFor' && params.controls!==undefined) {
-      const hit=resolve(step,selector,locked || isCommit(step.target),params.controls)
+      const hit=resolve(step,selector,locked || isCommitText(step.target),params.controls)
       result.target=hit.name
       if(hit.control) result.control=hit.control
     }
@@ -243,10 +255,10 @@ function validStep(row) {
     !optional(s.ms,x=>Number.isSafeInteger(x) && x>0 && x<=300000) || (s.op==='assert'?!checks.has(s.type) || s.target!==undefined:s.type!==undefined || s.name!==undefined) ||
     !optional(name,staticLabel) || (s.op==='waitFor'?!optional(s.exact,x=>x===true):(s.target!==undefined) !== (s.exact===true)) ||
     ['click','fill','toggle','select','waitFor'].includes(s.op) && !s.target) return false
-  if(row.locked!==(!reads.has(s.op) && isCommit(name)) || row.locked && (s.op!=='click' || s.visualFallback)) return false
+  if(row.locked!==(!reads.has(s.op) && isCommitText(name)) || row.locked && (s.op!=='click' || s.visualFallback)) return false
   return (form?slots.length>0 && slots.length<=40:slots.length===Number(!!field)) && slots.every(x=>
     only(x,'field','key','format','boolean','selector') && isBoolean(x.boolean) && optional(x.key,staticLabel) && optional(x.format,f=>formats.has(f)) &&
-    optional(x.selector,validSelector) && (form?staticLabel(x.field) && !isCommit(x.field):x.field===field && x.boolean===(s.op==='toggle')))
+    optional(x.selector,validSelector) && (form?staticLabel(x.field) && !isCommitText(x.field):x.field===field && x.boolean===(s.op==='toggle')))
 }
 const validEntry=e=>only(e,'template','runs','promoted') && isBoolean(e.promoted) && Number.isSafeInteger(e.runs) && e.runs>0 &&
   Array.isArray(e.template) && e.template.length>0 && e.template.length<=maxSteps && e.template.every(validStep) && commitsGuarded(e.template.map(row=>row.step))
@@ -265,7 +277,7 @@ export function loadJitStore(path) {
     const info=storeFile(path)
     if(!info || info.size>maxStoreBytes) return 0
     const data=JSON.parse(readFileSync(path,'utf8'))
-    if(data?.version!==1 || !Array.isArray(data.entries)) return 0
+    if(data?.version!==storeVersion || !Array.isArray(data.entries)) return 0
     const newer=([id,entry])=>{
       const known=cache.get(id)
       return !known || entry.runs>known.runs && digest(entry.template)===digest(known.template)
@@ -299,7 +311,7 @@ export function saveJitStore(path,meta) {
     storeFile(path)
     mkdirSync(dirname(path),{recursive:true,mode:0o700})
     temp=path+'.'+randomUUID()+'.tmp'
-    writeFileSync(temp,'{"version":1,"entries":['+rows.join(',')+']}',{flag:'wx',mode:0o600})
+    writeFileSync(temp,'{"version":'+storeVersion+',"entries":['+rows.join(',')+']}',{flag:'wx',mode:0o600})
     renameSync(temp,path)
     return !meta || kept.has(key(meta))
   } catch {

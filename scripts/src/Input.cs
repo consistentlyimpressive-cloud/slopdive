@@ -459,18 +459,28 @@ namespace Slop
 
             internal static void Sleep(double ms)
             {
+                Sleep(ms,null);
+            }
+
+            internal static void Sleep(double ms, WaitHandle cancel)
+            {
                 PreciseTimer timer = current ?? (current = new PreciseTimer());
                 long due = -(long)(ms * 10000);
                 if (due >= 0) return;
                 // Windows before 10.0.17134 has no such timer.
                 if (timer.SafeWaitHandle.IsInvalid || !SetWaitableTimer(timer.SafeWaitHandle, ref due, 0, IntPtr.Zero, IntPtr.Zero, false))
-                    Thread.Sleep(Math.Max(1, (int)ms));
+                {
+                    int delay=Math.Max(1,(int)ms);
+                    if(cancel==null) Thread.Sleep(delay);
+                    else cancel.WaitOne(delay);
+                }
+                else if(cancel!=null) WaitAny(new WaitHandle[]{cancel,timer},(int)ms+50);
                 else timer.WaitOne((int)ms + 50);
             }
         }
 
         // Always runs the check after the last wait, right before the caller sends.
-        private static void WaitUntil(Stopwatch clock, double ms, Action check)
+        private static void WaitUntil(Stopwatch clock, double ms, Action check, WaitHandle cancel=null)
         {
             while (true)
             {
@@ -478,9 +488,14 @@ namespace Slop
                 double remaining = ms - clock.Elapsed.TotalMilliseconds;
                 if (remaining <= 0) return;
                 // Wake a little early and spin the rest, never more than about a millisecond.
-                if (remaining > 1.2) PreciseTimer.Sleep(Math.Min(remaining - .7, 8));
+                if (remaining > 1.2) PreciseTimer.Sleep(Math.Min(remaining - .7, 8),cancel);
                 else while (clock.Elapsed.TotalMilliseconds < ms) Thread.SpinWait(40);
             }
+        }
+
+        internal static void ReleaseGap(int ms, WaitHandle cancel)
+        {
+            WaitUntil(Stopwatch.StartNew(),ms,Session.Check,cancel);
         }
 
         private static void VerifyCursor(int x, int y, Action check)
@@ -525,7 +540,7 @@ namespace Slop
         {
             var samples=new Sample[path.Length];
             for(int i=0;i<path.Length;i++) samples[i]=new Sample {Spot=path[i],At=i*8};
-            Trace(samples,"left",delegate { check(); },null,isStopPoint,null);
+            Trace(samples,new List<Event>{Press("left")},delegate { check(); },null,isStopPoint,null);
         }
 
         // One press along a polyline in ms. The guard receives the pixel that
@@ -534,9 +549,7 @@ namespace Slop
         internal static void Stroke(System.Drawing.Point[] points,string button,int ms,Action<System.Drawing.Point> guard,
             Action<System.Drawing.Point> clear,Func<int,int,bool> isStopPoint,Action dispatching)
         {
-            var path=Plan(points,ms);
-            foreach(var sample in path) guard(sample.Spot);
-            Trace(path,button,guard,clear,isStopPoint,dispatching);
+            Trace(Plan(points,ms),new List<Event>{Press(button)},guard,clear,isStopPoint,dispatching);
         }
 
         // Samples are spaced in time, so a fast stroke can cross a whole window
@@ -560,7 +573,7 @@ namespace Slop
 
         // Constant speed over the whole length. Every vertex is a sample of its
         // own, so a fast stroke never cuts a corner. Others are 8 ms apart at most.
-        private static Sample[] Plan(System.Drawing.Point[] points,int ms)
+        private static Sample[] Plan(System.Drawing.Point[] points,int ms,bool corners=true)
         {
             int last=points.Length-1;
             var length=new double[points.Length];
@@ -574,12 +587,12 @@ namespace Slop
             {
                 // Equal points are a dab. Hold it for the whole time.
                 double from=length[last]==0 ? (double)ms*(i-1)/last : ms*length[i-1]/length[last];
-                double to=length[last]==0 ? (double)ms*i/last : ms*length[i]/length[last];
+                double to=i==last ? ms : length[last]==0 ? (double)ms*i/last : ms*length[i]/length[last];
                 int steps=Math.Max(1,(int)Math.Ceiling((to-from)/8));
                 for(int j=1;j<=steps;j++)
                 {
                     double u=(double)j/steps;
-                    samples.Add(new Sample {At=from+(to-from)*u,Corner=j==steps,Spot=new System.Drawing.Point(
+                    samples.Add(new Sample {At=from+(to-from)*u,Corner=corners && j==steps,Spot=new System.Drawing.Point(
                         points[i-1].X+(int)Math.Round(((double)points[i].X-points[i-1].X)*u),
                         points[i-1].Y+(int)Math.Round(((double)points[i].Y-points[i-1].Y)*u))});
                 }
@@ -587,10 +600,9 @@ namespace Slop
             return samples.ToArray();
         }
 
-        private static void Trace(Sample[] path,string button,Action<System.Drawing.Point> guard,
-            Action<System.Drawing.Point> clear,Func<int,int,bool> isStopPoint,Action dispatching)
+        private static void Trace(Sample[] path,List<Event> down,Action<System.Drawing.Point> guard,
+            Action<System.Drawing.Point> clear,Func<int,int,bool> isStopPoint,Action dispatching,Action beforePress=null)
         {
-            var down=new List<Event>{Press(button)};
             int next=0;
             Action check=delegate { guard(path[next].Spot); };
             check();
@@ -600,6 +612,8 @@ namespace Slop
             var moves=new Event[path.Length];
             for(int i=0;i<path.Length;i++)
             {
+                if(clear!=null) guard(path[i].Spot);
+                else if((i&63)==0) check();
                 moves[i]=desktop.Move(path[i].Spot.X,path[i].Spot.Y);
                 // Windows merges queued moves. A slow canvas still needs every vertex.
                 if(path[i].Corner && i>0) moves[i].payload.mouse.flags|=MoveSeparately;
@@ -609,6 +623,11 @@ namespace Slop
             EnsureFree();
             Send(moves[0]);
             VerifyCursor(path[0].Spot.X,path[0].Spot.Y,check);
+            if(beforePress!=null)
+            {
+                beforePress();
+                VerifyCursor(path[0].Spot.X,path[0].Spot.Y,check);
+            }
             Gesture(down,check,delegate {
                 var clock=Stopwatch.StartNew();
                 for(next=1;next<path.Length;next++)
@@ -623,7 +642,7 @@ namespace Slop
         }
 
         internal static void Run(Dictionary<string, object> action, Action check, Func<int, int, bool> isStopPoint,
-            Action beforePress = null, Action dispatching = null)
+            Action beforePress = null, Action dispatching = null, Action<System.Drawing.Point> clear = null)
         {
             check();
             string op = Opt.Str(action, "op");
@@ -666,33 +685,30 @@ namespace Slop
 
             int x = Opt.Num(action, "x", Int32.MinValue, Int32.MaxValue);
             int y = Opt.Num(action, "y", Int32.MinValue, Int32.MaxValue);
+            var down = Chord(Opt.Str(action, "modifiers", ""), false);
+            if (op == "drag")
+            {
+                int tx = Opt.Num(action, "toX", Int32.MinValue, Int32.MaxValue);
+                int ty = Opt.Num(action, "toY", Int32.MinValue, Int32.MaxValue);
+                int duration = Opt.Num(action, "ms", 0, 20000, 200);
+                down.Add(Press(Opt.Str(action, "button", "left")));
+                // Use the stroke sweep and cursor checks. A drag retains its
+                // modifier chord and ordinary coalescible pointer moves.
+                var path=Plan(new[]{new System.Drawing.Point(x,y),new System.Drawing.Point(tx,ty)},duration,false);
+                Trace(path,down,delegate(System.Drawing.Point spot) {
+                    check();
+                    if(clear!=null) clear(spot);
+                },clear,isStopPoint,dispatching,beforePress);
+                return;
+            }
             var desktop = new Desktop(isStopPoint);
             Event origin = desktop.Move(x, y);
             if(op!="move") Slop.Desktop.CheckInputLevel(new System.Drawing.Point(x,y));
-            var down = Chord(Opt.Str(action, "modifiers", ""), false);
-            int count = 1, duration = 0;
-            Event[] path = null;
-            int dx = 0, dy = 0, tx = 0, ty = 0;
-            if (op == "click" || op == "drag")
+            int count = 1, dx = 0, dy = 0;
+            if (op == "click")
             {
                 down.Add(Press(Opt.Str(action, "button", "left")));
-                if (op == "click") count = Opt.Num(action, "count", 1, 3, 1);
-                else
-                {
-                    tx = Opt.Num(action, "toX", Int32.MinValue, Int32.MaxValue);
-                    ty = Opt.Num(action, "toY", Int32.MinValue, Int32.MaxValue);
-                    duration = Opt.Num(action, "ms", 0, 20000, 200);
-                    // Validate the entire sampled path before pressing anything.
-                    desktop.Move(tx, ty);
-                    int steps = Math.Max(1, (duration + 7) / 8);
-                    path = new Event[steps];
-                    for (int i = 1; i <= steps; ++i)
-                    {
-                        if ((i & 63) == 0) check();
-                        path[i - 1] = desktop.Move(x + (int)Math.Round((tx - x) * (double)i / steps),
-                                                     y + (int)Math.Round((ty - y) * (double)i / steps));
-                    }
-                }
+                count = Opt.Num(action, "count", 1, 3, 1);
             }
             else if (op == "scroll")
             {
@@ -720,20 +736,6 @@ namespace Slop
                     if (dx != 0) { VerifyCursor(x,y,check); Send(Pointer(0x1000, 120 * dx), dispatching); }
                 };
                 if (down.Count == 0) scroll(); else Gesture(down, check, scroll, dispatching);
-                return;
-            }
-            if (op == "drag")
-            {
-                Gesture(down, check, delegate
-                {
-                    var clock = Stopwatch.StartNew();
-                    for (int i = 0; i < path.Length; ++i)
-                    {
-                        WaitUntil(clock, (double)duration * (i + 1) / path.Length, check);
-                        Send(path[i]);
-                    }
-                    VerifyCursor(tx,ty,check);
-                }, dispatching);
                 return;
             }
             for (int i = 0; i < count; ++i)

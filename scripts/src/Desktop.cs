@@ -1564,6 +1564,7 @@ namespace Slop
             var result=new Map {{"window",h.ToInt64()},{"controls",results},{"partial",timedOut || visibleCut || offscreenCut},
                 {"timedOut",timedOut},{"visibleCut",visibleCut},{"offscreenCut",offscreenCut}};
             if(changed) result["changed"]=true;
+            if(passwordMet) result["hasPassword"]=true;
             return result;
         }
     }
