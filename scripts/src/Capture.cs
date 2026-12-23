@@ -263,7 +263,9 @@ namespace Slop
             public void Check()
             {
                 Session.CheckDesktop();
-                if (Target!=IntPtr.Zero && (Desktop.ProcessOf(Target)!=Pid || Desktop.Bounds(Target)!=Bounds))
+                if (Target!=IntPtr.Zero && Desktop.ProcessOf(Target)!=Pid)
+                    throw new Exception("Window changed owner during capture. Refresh windows.");
+                if (Target!=IntPtr.Zero && Desktop.Bounds(Target)!=Bounds)
                     throw new Exception("Window moved during capture. Take a new shot.");
                 CheckClient();
                 CheckTitle();
@@ -291,17 +293,25 @@ namespace Slop
             {
                 Acquire(buffer,uncovered,uncovered,0);
             }
-            internal void Acquire(FrameBuffer buffer,bool uncovered,bool forceGdi,long after,bool forFrame=false)
+            internal void Acquire(FrameBuffer buffer,bool uncovered,bool forceGdi,long after,bool forFrame=false,Region settleTarget=null)
             {
                 Session.CheckDisplay();
                 Check();
                 if(uncovered) CheckUncovered(this);
                 bool clear=forFrame && (uncovered || ClearForPeek());
+                if(settleTarget!=null) CheckSettleTarget(settleTarget);
                 buffer.Acquire(Box,forceGdi || uncovered,after);
                 Session.CheckDisplay();
+                if(settleTarget!=null) CheckSettleTarget(settleTarget);
                 Check();
                 if(uncovered) CheckUncovered(this);
                 PeekUnobstructed=clear && (uncovered || ClearForPeek());
+            }
+            void CheckSettleTarget(Region original)
+            {
+                if(Target!=original.Target || Pid!=original.Pid)
+                    throw new Exception("The foreground window changed owner during settle. Refresh windows.");
+                if(Target!=IntPtr.Zero) RequireSettleView(Target,Pid,Box);
             }
             public Bitmap Buffer() { return new Bitmap(Box.Width,Box.Height,PixelFormat.Format24bppRgb); }
         }
@@ -1034,6 +1044,167 @@ namespace Slop
             throw new TimeoutException("Window did not settle. Inspect the current result before continuing.");
         }
 
+        // What a wait for calm pixels saw. An aborted wait proves nothing.
+        internal sealed class SettleResult
+        {
+            internal bool Settled,Changed;
+            internal long ElapsedMs;
+            internal int Changes;
+            internal string Source="dxgi",Aborted; // cancelled, display or window
+            internal Map Row()
+            {
+                return new Map{{"settled",Settled},{"changed",Changed},{"elapsedMs",ElapsedMs},{"changes",Changes},{"source",Source}};
+            }
+        }
+
+        // Unlike PNG export, a settled shot can be a frame crop or include
+        // non-client pixels. Guard exactly the pixels about to be read.
+        static void RequireSettleView(IntPtr window,int pid,Rectangle box)
+        {
+            if(Desktop.ProcessOf(window)!=pid || Desktop.Foreground()!=window || !Desktop.IsWindowEnabled(window))
+                throw new Exception("The foreground window or its owner changed during settle. Inspect the window.");
+            if(Desktop.ActivePopup(window)!=IntPtr.Zero || Desktop.CoveringWindow(window,box)!=IntPtr.Zero)
+                throw new Exception("The window was covered during settle. Inspect the obstruction before retrying.");
+            if(Desktop.Foreground()!=window || Desktop.ProcessOf(window)!=pid)
+                throw new Exception("The foreground window or its owner changed during settle. Inspect the window.");
+        }
+
+        // Return as soon as a client stops changing. Before its first change,
+        // allow minChangeMs for a reaction to begin. Read only: no input, focus,
+        // frame, mark or cached image depends on this wait.
+        internal static SettleResult WaitForSettle(IntPtr hwnd,int pid,int minChangeMs,int stableMs,int maxMs,
+                                                   Func<bool> isCancelled,Func<bool> isWindowAlive)
+        {
+            return WaitForSettle(delegate { return Desktop.Client(hwnd); },minChangeMs,stableMs,maxMs,isCancelled,isWindowAlive,
+                                 box=>RequireSettleView(hwnd,pid,box));
+        }
+        internal static SettleResult WaitForSettle(Func<Rectangle> view,int minChangeMs,int stableMs,int maxMs,
+                                                   Func<bool> isCancelled,Func<bool> isWindowAlive,Action<Rectangle> guard=null)
+        {
+            const int poll=16;
+            minChangeMs=Math.Max(0,Math.Min(3000,minChangeMs));
+            stableMs=Math.Max(40,Math.Min(1000,stableMs));
+            maxMs=Math.Max(100,Math.Min(15000,maxMs));
+            var clock=Stopwatch.StartNew();
+            var result=new SettleResult();
+            int display=Session.DisplayRevision;
+            var box=Rectangle.Empty;
+            FrameBuffer buffer=null;
+            int[] row=null;
+            // Calm counts from the last change, or from a sample that had
+            // nothing to compare with. Zero for seq means no DXGI baseline.
+            long calmFrom=0,seq=0;
+            ulong signature=0;
+            bool hashed=false;
+            try
+            {
+                while(true)
+                {
+                    if(isCancelled()) result.Aborted="cancelled";
+                    else if(display<0 || Session.DisplayRevision!=display) result.Aborted="display";
+                    else if(!isWindowAlive()) result.Aborted="window";
+                    if(result.Aborted!=null) break;
+
+                    // This sample vouches for calm only until just before it.
+                    long now=clock.ElapsedMilliseconds;
+                    Rectangle next;
+                    try { next=Rectangle.Intersect(SystemInformation.VirtualScreen,view()); }
+                    catch(Exception) { next=Rectangle.Empty; }
+                    if(next.Width<=0 || next.Height<=0) { result.Aborted="window"; break; }
+                    bool changed=!box.IsEmpty && next!=box,compared=false;
+                    if(next!=box)
+                    {
+                        box=next;
+                        seq=0;
+                        hashed=false;
+                        if(buffer!=null) { buffer.Dispose(); buffer=null; }
+                    }
+
+                    if(guard!=null) guard(box);
+                    bool hit=false,live=false,based=seq!=0;
+                    // Overlays in the image animate forever. Only the pixel
+                    // comparison can leave them out.
+                    if(!ShowsHalo(box)) DxgiCapture.ProbeChange(box,ref seq,out hit,out live);
+                    else seq=0;
+                    if(live && based) { compared=true; changed|=hit; }
+                    // Without DXGI, or once more while handing over to it, so
+                    // that no change can fall between the two sources.
+                    if(!live || hashed)
+                    {
+                        result.Source="gdi";
+                        try
+                        {
+                            if(buffer==null) buffer=new FrameBuffer(box.Size);
+                            buffer.Acquire(box,true,0);
+                            ulong value=Signature(buffer.Image,box,ref row);
+                            if(hashed) { compared=true; changed|=value!=signature; }
+                            signature=value;
+                            hashed=!live;
+                        }
+                        catch(ExternalException) { hashed=compared=false; }
+                    }
+
+                    if(guard!=null) guard(box);
+                    long after=clock.ElapsedMilliseconds;
+                    if(changed) result.Changes++;
+                    if(changed || !compared) calmFrom=after;
+                    long quiet=calmFrom+stableMs;
+                    if(result.Changes==0) quiet=Math.Max(quiet,minChangeMs);
+                    if(now>=quiet || after>=maxMs)
+                    {
+                        // A still view can also run out of time to react.
+                        result.Settled=now-calmFrom>=stableMs;
+                        break;
+                    }
+                    // Sleep until the next poll or verdict. Leave the display
+                    // some air after a slow GDI copy.
+                    long rest=Math.Max(poll/2,poll-(after-now));
+                    Thread.Sleep((int)Math.Max(1,Math.Min(rest,Math.Min(quiet,maxMs)-after)));
+                }
+            }
+            catch(OperationCanceledException) { result.Aborted="cancelled"; }
+            finally { if(buffer!=null) buffer.Dispose(); }
+            result.Changed=result.Changes>0;
+            result.ElapsedMs=clock.ElapsedMilliseconds;
+            return result;
+        }
+
+        static bool ShowsHalo(Rectangle box)
+        {
+            var halo=Session.HaloBounds;
+            if(halo!=null) foreach(var edge in halo) if(edge.IntersectsWith(box)) return true;
+            return false;
+        }
+
+        // Include every row, even a one-pixel progress bar between scan lines.
+        static ulong Signature(Bitmap image,Rectangle box,ref int[] row)
+        {
+            ulong hash=14695981039346656037UL;
+            var halo=Session.HaloBounds;
+            using(var raster=new Raster(image))
+            {
+                int size=raster.Bytes,bytes=box.Width*size,words=(bytes+3)/4;
+                if(row==null || row.Length<words) row=new int[words];
+                for(int y=0;y<box.Height;y++)
+                {
+                    Marshal.Copy(raster.Row(0,y),row,0,words);
+                    // Ignore stride padding and only the actual halo bytes.
+                    // A word can also contain a neighboring 24-bit pixel.
+                    row[words-1]&=unchecked((int)(uint.MaxValue>>((words*4-bytes)*8)));
+                    if(halo!=null) foreach(var edge in halo)
+                    {
+                        if(box.Y+y<edge.Top || box.Y+y>=edge.Bottom) continue;
+                        int from=Math.Max(0,edge.Left-box.X)*size,to=Math.Min(box.Width,edge.Right-box.X)*size;
+                        while(from<to && (from&3)!=0) Buffer.SetByte(row,from++,0);
+                        while(from<to && (to&3)!=0) Buffer.SetByte(row,--to,0);
+                        if(to>from) Array.Clear(row,from/4,(to-from)/4);
+                    }
+                    for(int i=0;i<words;i++) hash=unchecked((hash^(uint)row[i])*1099511628211UL);
+                }
+            }
+            return hash;
+        }
+
         static void RequireForeground(Region area)
         {
             area.Check();
@@ -1124,7 +1295,7 @@ namespace Slop
         }
 
         public static object Take(Map a, bool changed,List<object> results,Settled settled=null,Desktop.WindowIdentity? verified=null,
-                                  Action onDispatch=null)
+                                  Action onDispatch=null,Region settleTarget=null)
         {
             // Even a failed private lookup invalidates the old image.
             // Mark/Watch baselines are separate from coordinate frames.
@@ -1169,7 +1340,7 @@ namespace Slop
             using (var buffer=new FrameBuffer(area.Box.Size))
             {
                 if(save) RequireForeground(client);
-                area.Acquire(buffer,evidence,save || copy || evidence,after,forFrame:true);
+                area.Acquire(buffer,evidence,save || copy || evidence,after,forFrame:true,settleTarget:settleTarget);
                 var full=buffer.Image;
                 if(save || copy)
                 {

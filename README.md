@@ -1,6 +1,6 @@
-# SlopDive v6.0.0
+# SlopDive v6.1.0
 
-SlopDive gives Claude Code, Codex, Antigravity, T3 Code, Cursor, and other MCP assistants fast, reliable control of your Windows desktop. Ask your AI to fill out a form, move between apps, or check what changed, and watch it work.
+SlopDive gives Claude Code, Codex, Antigravity, T3 Code, Cursor, and other MCP assistants fast, reliable control of your Windows desktop — plus a zero-focus-hijack Chrome DevTools Protocol (CDP) lane for heavy web apps. Ask your AI to fill out a form, drive a React SPA, move between native apps, or check what changed, and watch it work.
 
 ![Boreal Veil’s glowing cursor trail and the Stop button at the top of the screen](assets/boreal-veil-showcase.png)
 
@@ -64,11 +64,19 @@ Measured live back-to-back on the exact same maximized `3440×1440` studio windo
 | **Full-frame WinRT OCR (unchanged repeat)** | `99.2 ms` | `26.0 ms` | **`21.8 ms`** | **4.5× faster** |
 | **Panel OCR (`420×900` inspector)** | `13.4 ms` | `6.4 ms` | **`6.2 ms`** | **2.2× faster** |
 
+### What's New in `v6.1.0`
+
+- **Chrome CDP Ghost Mode v2 (`backend: "cdp"`):** Zero-dependency Chromium DevTools Protocol backend (Chrome/Edge) with `1.0 ms` clicks, `1.1 ms` verified fills, `2.3 ms` custom React combobox portal selection, `MutationObserver` DOM settle, and **zero focus/mouse/clipboard hijack** (headless by default, or `headless: false` to watch it work live). Opt into `persistent: true` (`~/.slop/cdp-profile`, strictly isolated from your personal `User Data`) to keep logins across sessions. On an apples-to-apples 1,200-control Ads Campaign Builder SPA (`claude-sonnet-5-6` Low, 8/8 checks), `backend: "cdp"` finished in **49.3 s** with **0 screenshots** vs **77.9 s** and **13 screenshots** on Desktop Chrome (**−28.7 s / 36.8% faster**).
+- **DXGI Smart Auto-Settle (`waitStable` & `shot({ settle: true })`):** Uses DXGI dirty-rect pixel verification (`0.59 ms` median probe, Boreal Veil halo-masked) to capture the instant a UI finishes repainting (`~406–438 ms` on a 4-frame animation, `250 ms` on static screens) instead of blind `wait(1500–2500 ms)` sleeps.
+- **Native C# UIA Turbo (`CacheRequest` Batching):** Cuts cross-process COM round-trips on live desktop apps while keeping exact row parity — measured live on `fresh: true` scans: **Discord `2.19×` faster** (`616 → 281 ms`), **PhotoCraft `1.90×`** (`97 → 51 ms`), **T3 Code `1.79×`** (`253 → 141 ms`), and **Chrome Ads Manager `1.69×`** (`174 → 103 ms`), with `partial: false` preserved on Chrome, Resolve, and T3 Code.
+- **Reactive Macros (`until`, `branch`, `dismiss`) & Self-Healing Disk JIT v2:** Execute bounded loops, three-valued conditional branches (halting safely on uncertainty), one-shot non-commit popup dismissals, batched `visual` checks, and structural `automationId`-based JIT healing — all within the compact **5,998-character** MCP tool schema.
+- **Security Hardening:** Full 22-finding audit pass covering CDP document-generation locks, live pre-press commit verification, indirect URL/redirect scheme blocking, sensitive screenshot refusal, `fill({ enter: true })` commit guards, and reparse-point-safe JIT persistence.
+
 ### What's New in `v6.0.0`
 
 - **DXGI Desktop Duplication + Dirty-Rect OCR Cache:** Persistent GPU frame duplication with transition fences, dirty-tile OCR reuse, and atomic `strict: true` `peek` crops (`12.5 ms` median).
 - **Native Set-of-Mark (`som: true`):** Pure-C# detector paints collision-free numbered badges in `~2.5 ms` (`13.8 ms` total at `3440×1440`) with live pre-press pixel-patch verification (`0.05 ms`).
-- **64-Action Wire Coalescing, Procedural `ink` & Native `gapMs`:** Packs up to 64 strokes per wire packet, compiles 8 geometric shape primitives (`arc`, `ellipse`, `bezier`, `hatch`, `fill`, `svgPath`, `line`, `polyline`) in `0.02 ms`, and adds native post-release dwell (`gapMs`) to prevent bridged strokes. On an apples-to-apples PhotoCraft portrait benchmark (same reference, same model), `v6.0.0` finished in **89.99 s** vs **111.09 s** (`v5.4`) and **124.55 s** (`v5.2`, **27.7% faster**).
+- **64-Action Wire Coalescing, Procedural `ink` & Native `gapMs`:** Packs up to 64 strokes per wire packet, compiles 8 geometric shape primitives (`arc`, `ellipse`, `bezier`, `hatch`, `fill`, `svgPath`, `line`, `polyline`) in `0.02 ms`, and adds native post-release dwell (`gapMs`) to prevent bridged strokes. On apples-to-apples studio benchmarks (same model), `v6.0.0` finished a PhotoCraft portrait in **89.99 s** vs **124.55 s** (`v5.2`, **27.7% faster**) and a DaVinci Resolve Fusion motion-graphics build in **103.7 s** total (~**62 s** pure build) vs **170.0 s** (`v5.2`, **39.0% faster**).
 - **Bounded Reactive Loops (`repeat.until`) & Opt-In Cloud Visual Checks:** Run bounded loops locally without extra model round-trips, or opt into `SLOP_DECIDE=cloud` (`SLOP_DECIDE_APPS` allowlist) with single-capture OCR/password/secret filtering before any pixel leaves the PC.
 - **Multi-Monitor Obstruction & Edge Fixes:** Improved auto-hide taskbar edge trimming across monitor seams, `alpha == 0` ghost-window filtering, descriptive covering-window errors (`app`, `class`, `bounds`), and `scope:"page"` browser-chrome hints.
 

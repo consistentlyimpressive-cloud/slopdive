@@ -14,9 +14,12 @@ namespace Slop
     internal static class DxgiCapture
     {
         static readonly object gate=new object();
-        static readonly Dictionary<P,Output> outputs=new Dictionary<P,Output>();
-        static readonly Dictionary<P,long> retry=new Dictionary<P,long>();
-        static int revision;
+        // By monitor handle. A Dictionary would box every IntPtr it compares.
+        static readonly Dictionary<long,Output> outputs=new Dictionary<long,Output>();
+        static readonly Dictionary<long,long> retry=new Dictionary<long,long>();
+        static int revision,generation;
+        // Only this generation can own a pending open for a given monitor.
+        static readonly Dictionary<long,int> opening=new Dictionary<long,int>();
         static long dispatched,barrier;
         static P foreground;
         static int foregroundPid;
@@ -32,6 +35,8 @@ namespace Slop
                 foreach(var output in outputs.Values) output.Dispose();
                 outputs.Clear();
                 retry.Clear();
+                opening.Clear();
+                generation++;
                 barrier=0;
                 foreground=P.Zero;
                 foregroundPid=0;
@@ -45,8 +50,11 @@ namespace Slop
         internal sealed class History
         {
             const int Capacity=16;
+            static long origin;
             readonly Rectangle[][] damage=new Rectangle[Capacity][];
-            long sequence;
+            // Every history counts from its own range, so a sequence of a
+            // lost duplication reads as unknown damage in the next one.
+            long sequence=Interlocked.Add(ref origin,1L<<32);
             internal Stamp Advance(long present,Rectangle[] changed)
             {
                 lock(damage)
@@ -75,9 +83,14 @@ namespace Slop
             readonly History history;
             readonly long sequence;
             internal readonly long Present;
+            internal long Sequence { get { return sequence; } }
             internal Stamp(History history,long sequence,long present)
             {
                 this.history=history; this.sequence=sequence; Present=present;
+            }
+            internal bool ChangedSince(long before,Rectangle screen)
+            {
+                return before!=sequence && history.Changed(before,sequence,screen);
             }
             internal bool ChangedSince(Stamp before,Rectangle screen)
             {
@@ -195,6 +208,84 @@ namespace Slop
             return true;
         }
 
+        // Retire every output after a display change. Caller holds the gate.
+        static bool Usable(bool settings=true)
+        {
+            Session.Check();
+            int epoch=Session.DisplayRevision;
+            if(epoch!=revision) { Clear(); revision=epoch; }
+            if(epoch<0 || (settings && Environment.GetEnvironmentVariable("SLOP_NO_DXGI")=="1") || !Supported())
+            {
+                if(outputs.Count!=0 || opening.Count!=0) Clear();
+                return false;
+            }
+            return true;
+        }
+        // The one output that shows the whole box, or null. The monitor is
+        // known before anything can fail, so the caller can retire it.
+        static Output Find(Rectangle box,ref P found,bool open=true)
+        {
+            Rect rect=new Rect { l=box.Left,t=box.Top,r=box.Right,b=box.Bottom };
+            P monitor=MonitorFromRect(ref rect,0);
+            long until;
+            if(monitor==P.Zero || opening.ContainsKey((long)monitor) ||
+               (retry.TryGetValue((long)monitor,out until) && Session.UiTime<until)) return null;
+            found=monitor;
+            Output output;
+            outputs.TryGetValue((long)monitor,out output);
+            if(!open && (output==null || !output.Ready)) { Warm(monitor); return null; }
+            if(output==null) outputs.Add((long)monitor,output=new Output());
+            if(!output.Ready) output.Open(monitor);
+            return output.Bounds.Contains(box) ? output : null;
+        }
+        // Creating a device can take over 100 ms. Do so beside a watch and
+        // outside of the gate, which every GDI capture passes as well. Until
+        // then readers of that output use GDI, as it allows only one duplication.
+        static void Warm(P monitor)
+        {
+            long key=(long)monitor;
+            int current=generation;
+            opening.Add(key,current);
+            if(!ThreadPool.QueueUserWorkItem(delegate {
+                var output=new Output();
+                Exception failure=null;
+                try { output.Open(monitor); }
+                catch(Exception e) { failure=e; }
+                lock(gate)
+                {
+                    int owner;
+                    if(current==generation && opening.TryGetValue(key,out owner) && owner==current)
+                    {
+                        opening.Remove(key);
+                        if(failure==null) { Retire(monitor); outputs.Add(key,output); return; }
+                        Postpone(monitor,failure);
+                    }
+                }
+                // A stale worker owns only this private output, even on failure.
+                output.Dispose();
+            })) opening.Remove(key);
+        }
+        static void Retire(P monitor)
+        {
+            Output output;
+            if(!outputs.TryGetValue((long)monitor,out output)) return;
+            outputs.Remove((long)monitor);
+            output.Dispose();
+        }
+        static bool Recoverable(Exception e)
+        {
+            return e is ExternalException || e is NotSupportedException || e is DllNotFoundException ||
+                e is EntryPointNotFoundException || e is BadImageFormatException;
+        }
+
+        // For a watch, which leaves the desktop and display guards to its caller.
+        static void Postpone(P monitor,Exception e)
+        {
+            Retire(monitor);
+            retry[(long)monitor]=Session.UiTime+(e.HResult==AccessLost || e.HResult==AccessDenied ||
+                e.HResult==Disconnected ? 100 : 2000);
+        }
+
         // Caller owns desktop, foreground and geometry guards on both sides.
         // Spanning windows use one BitBlt: independent presents don't describe
         // a single instant across displays. A timeout can reuse only a seeded
@@ -204,34 +295,18 @@ namespace Slop
             if(box.Width<=0 || box.Height<=0) return null;
             lock(gate)
             {
-                Session.Check();
-                int epoch=Session.DisplayRevision;
-                if(epoch!=revision) { Clear(); revision=epoch; }
-                if(epoch<0 || Environment.GetEnvironmentVariable("SLOP_NO_DXGI")=="1" || !Supported())
-                {
-                    if(outputs.Count!=0) Clear();
-                    return null;
-                }
+                if(!Usable()) return null;
                 if(dispatched!=Session.Dispatches)
                 {
                     dispatched=Session.Dispatches;
                     barrier=Math.Max(barrier,after>0 ? after : Stopwatch.GetTimestamp());
                 }
                 if(!TrackTarget(box)) return null;
-                Rect rect=new Rect { l=box.Left,t=box.Top,r=box.Right,b=box.Bottom };
-                P monitor=MonitorFromRect(ref rect,0);
-                long until;
-                if(monitor==P.Zero || (retry.TryGetValue(monitor,out until) && Session.UiTime<until)) return null;
-                Output output;
-                if(!outputs.TryGetValue(monitor,out output))
-                {
-                    output=new Output();
-                    outputs.Add(monitor,output);
-                }
+                P monitor=P.Zero;
                 try
                 {
-                    if(!output.Ready) output.Open(monitor);
-                    if(!output.Bounds.Contains(box)) return null;
+                    var output=Find(box,ref monitor);
+                    if(output==null) return null;
                     // Many drivers send a pointer shape before the first
                     // desktop image. Release it before the bounded seed retry.
                     output.Poll();
@@ -242,18 +317,54 @@ namespace Slop
                 }
                 catch(Exception e)
                 {
-                    outputs.Remove(monitor);
-                    output.Dispose();
+                    Retire(monitor);
                     if(e.HResult==AccessDenied || e.HResult==Disconnected)
                         throw new InvalidOperationException("Desktop capture access changed. Inspect the desktop again.",e);
-                    if(!(e is ExternalException || e is NotSupportedException || e is DllNotFoundException ||
-                        e is EntryPointNotFoundException || e is BadImageFormatException)) throw;
+                    if(!Recoverable(e)) throw;
                     // Re-enumerate on the next stable request, including after
                     // DXGI_ERROR_ACCESS_LOST and device removal/reset.
-                    retry[monitor]=Session.UiTime+(e.HResult==AccessLost ? 100 : 2000);
+                    retry[(long)monitor]=Session.UiTime+(e.HResult==AccessLost ? 100 : 2000);
                     Session.CheckDesktop();
                     Session.CheckDisplay();
                     return null;
+                }
+            }
+        }
+
+        // Tell whether any pixel of screenArea changed since lastSeq. This never
+        // waits for a frame or a new device, hands out pixels or moves a barrier.
+        // Zero for lastSeq only takes a baseline. Without one output that shows
+        // the whole area, available is false, lastSeq returns to zero and the
+        // caller must compare pixels of its own.
+        internal static void ProbeChange(Rectangle screenArea,ref long lastSeq,out bool changed,out bool available)
+        {
+            long since=lastSeq;
+            changed=available=false;
+            lastSeq=0;
+            if(screenArea.Width<=0 || screenArea.Height<=0 ) return;
+            lock(gate)
+            {
+                if(!Usable(since==0)) return;
+                P monitor=P.Zero;
+                try
+                {
+                    var output=Find(screenArea,ref monitor,false);
+                    if(output==null) return;
+                    var before=output.Version;
+                    bool hit;
+                    output.Poll(screenArea,out hit);
+                    var version=output.Version;
+                    if(version==null) return; // No desktop image yet.
+                    available=true;
+                    // Use the exact pixel comparison for this present. Only
+                    // earlier presents consumed by another reader need the journal.
+                    changed=since!=0 && (hit || before==null || before.ChangedSince(since,screenArea));
+                    lastSeq=version.Sequence;
+                }
+                catch(Exception e)
+                {
+                    Postpone(monitor,e);
+                    if(!Recoverable(e)) throw;
                 }
             }
         }
@@ -308,6 +419,7 @@ namespace Slop
         delegate void CopyPart(P self,P to,int sub,int x,int y,int z,P from,int sourceSub,ref Box box);
         delegate int Map(P self,P resource,int sub,int read,int flags,out Mapping m);
         delegate void Unmap(P self,P resource,int sub);
+        [DllImport("msvcrt.dll",CallingConvention=CallingConvention.Cdecl)] static extern int memcmp(ref int a,P b,P bytes);
         [DllImport("dxgi.dll")] static extern int CreateDXGIFactory1(ref Guid id,out P factory);
         [DllImport("d3d11.dll")] static extern int D3D11CreateDevice(P adapter,int type,P sw,int flags,P levels,int count,int sdk,out P dev,out int level,out P ctx);
 
@@ -402,9 +514,21 @@ namespace Slop
 
             internal void Poll()
             {
+                bool ignored;
+                Poll(Rectangle.Empty,out ignored);
+            }
+
+            // A verified poll never waits and records only pixels that differ
+            // from the last image. DWM also reports damage below windows it
+            // leaves out of captures, so Slop's own moving border would keep a
+            // still window busy, as would repainting the same content.
+            internal void Poll(Rectangle screenArea,out bool hit)
+            {
+                hit=false;
+                bool verify=!screenArea.IsEmpty;
                 FrameInfo info;
                 P resource,texture=P.Zero;
-                int hr=acquire(duplication,Version==null ? 32 : 0,out info,out resource);
+                int hr=acquire(duplication,Version==null && !verify ? 32 : 0,out info,out resource);
                 if(hr==Timeout) return;
                 Check(hr);
                 try
@@ -422,21 +546,23 @@ namespace Slop
                     Rectangle[] damage=null;
                     if(!full)
                     {
-                        damage=new Rectangle[rects.Count];
+                        if(!verify) damage=new Rectangle[rects.Count];
                         long total=0;
                         for(int i=0;i<rects.Count;i++)
                         {
                             Rectangle r=rects[i];
                             total+=(long)r.Width*r.Height;
-                            damage[i]=ToScreen(r,Bounds,rotation);
+                            if(!verify) damage[i]=ToScreen(r,Bounds,rotation);
                         }
                         full=total>=(long)w*h/2;
                     }
+                    var before=verify && Version!=null ? Shadow : null;
                     if(Shadow==null || Volatile.Read(ref Shadow.Readers)!=0)
                     {
                         Shadow=new Surface(Bounds.Size);
                         full=true;
                     }
+                    var watch=verify ? WatchArea(screenArea,full) : Rectangle.Empty;
                     if(full) copy(context,stage,texture);
                     else foreach(var r in rects)
                     {
@@ -449,7 +575,8 @@ namespace Slop
                     {
                         if(m.data==P.Zero || m.pitch<w*4 || (long)m.pitch*h>int.MaxValue)
                             throw new NotSupportedException();
-                        if(full) Pull(m,new Rectangle(0,0,w,h));
+                        if(before!=null) damage=Altered(m,before.Pixels,full,watch,out hit);
+                        if(full && before!=Shadow) Pull(m,new Rectangle(0,0,w,h));
                         else foreach(var r in rects) Pull(m,r);
                     }
                     finally { unmap(context,stage,0); }
@@ -515,10 +642,88 @@ namespace Slop
                 return true;
             }
 
+            // A nonempty dirty list can still omit the client. Invert the
+            // display rotation and include the entire watched area, retaining
+            // all other damage for subsequent captures of this output.
+            Rectangle WatchArea(Rectangle screen,bool full)
+            {
+                screen.Offset(-Bounds.Left,-Bounds.Top);
+                int inverse=rotation==2 ? 4 : rotation==4 ? 2 : rotation;
+                var watch=ToScreen(screen,new Rectangle(0,0,w,h),inverse);
+                if(full) return watch;
+                for(int i=rects.Count-1;i>=0;i--)
+                {
+                    if(rects[i].Contains(watch)) return watch;
+                    if(watch.Contains(rects[i])) rects.RemoveAt(i);
+                }
+                rects.Add(watch);
+                return watch;
+            }
+
+            // Compare before updating the shadow. Keep only non-identical
+            // rectangles for readback, and only RGB damage for the journal.
+            Rectangle[] Altered(Mapping m,int[] old,bool full,Rectangle watch,out bool hit)
+            {
+                hit=false;
+                if(full)
+                {
+                    rects.Clear();
+                    rects.Add(new Rectangle(0,0,w,h));
+                }
+                var result=new Rectangle[rects.Count];
+                int count=0,copies=0;
+                for(int i=0;i<rects.Count;i++)
+                {
+                    var r=rects[i];
+                    bool identical;
+                    var part=Altered(m,old,r,out identical);
+                    if(!identical) rects[copies++]=r;
+                    if(part.IsEmpty) continue;
+                    result[count++]=ToScreen(part,Bounds,rotation);
+                    // Two changes outside the window can enclose it. When
+                    // the damage straddles an edge, check only the overlap.
+                    if(!hit && watch.IntersectsWith(part))
+                        hit=watch.Contains(part) || !Altered(m,old,Rectangle.Intersect(watch,part),out identical).IsEmpty;
+                }
+                rects.RemoveRange(copies,rects.Count-copies);
+                Array.Resize(ref result,count);
+                return result;
+            }
+            Rectangle Altered(Mapping m,int[] old,Rectangle r,out bool identical)
+            {
+                identical=true;
+                int left=r.Right,right=r.Left,top=r.Bottom,bottom=r.Top;
+                for(int y=r.Top;y<r.Bottom;y++)
+                {
+                    P row=m.data+y*m.pitch+r.Left*4;
+                    int step,at=Place(r.Left,y,out step);
+                    if(step==1 && memcmp(ref old[at],row,(P)(r.Width*4))==0) continue;
+                    identical=false;
+                    if(scratch==null) scratch=new int[w];
+                    Marshal.Copy(row,scratch,0,r.Width);
+                    // The fourth byte has no meaning.
+                    int a=0,b=r.Width-1;
+                    while(a<=b && ((scratch[a]^old[at+a*step])&0xffffff)==0) a++;
+                    if(a>b) continue;
+                    while(((scratch[b]^old[at+b*step])&0xffffff)==0) b--;
+                    left=Math.Min(left,r.Left+a); right=Math.Max(right,r.Left+b+1);
+                    top=Math.Min(top,y); bottom=y+1;
+                }
+                return right<=left ? Rectangle.Empty : Rectangle.FromLTRB(left,top,right,bottom);
+            }
+            // Where a surface pixel lands in the unrotated image, and the
+            // distance from there to its right-hand neighbor.
+            int Place(int x,int y,out int step)
+            {
+                int stride=Bounds.Width;
+                step=rotation==1 ? 1 : rotation==2 ? stride : rotation==3 ? -1 : -stride;
+                return rotation==1 ? y*stride+x : rotation==2 ? x*stride+h-1-y :
+                    rotation==3 ? (h-1-y)*stride+w-1-x : (w-1-x)*stride+y;
+            }
+
             void Pull(Mapping m,Rectangle r)
             {
                 var pixels=Shadow.Pixels;
-                int stride=Bounds.Width;
                 if(rotation==1 && m.pitch==w*4 && r.Width==w)
                 {
                     Marshal.Copy(m.data+r.Top*m.pitch,pixels,r.Top*w,r.Height*w);
@@ -531,9 +736,7 @@ namespace Slop
                     else
                     {
                         Marshal.Copy(row,scratch,0,r.Width);
-                        int dst=rotation==2 ? r.Left*stride+h-1-y :
-                            rotation==3 ? (h-1-y)*stride+w-1-r.Left : (w-1-r.Left)*stride+y;
-                        int step=rotation==2 ? stride : rotation==3 ? -1 : -stride;
+                        int step,dst=Place(r.Left,y,out step);
                         for(int i=0;i<r.Width;i++,dst+=step) pixels[dst]=scratch[i];
                     }
                 }

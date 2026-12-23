@@ -6,6 +6,7 @@ using System.Drawing;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Windows.Automation;
 using System.Windows.Automation.Text;
 using Map = System.Collections.Generic.Dictionary<string,object>;
@@ -360,7 +361,7 @@ namespace Slop
         // again. A new title usually means another tab or page. Any doubt drops
         // the entry, and the caller searches as before. The cache request must
         // include NativeWindowHandle.
-        static AutomationElement CachedPage(IntPtr h,int pid,CacheRequest cache)
+        static AutomationElement CachedPage(IntPtr h,int pid,CacheRequest cache,ScanReader reader=null)
         {
             PageRoot page;
             if(!pageRoots.TryGetValue(h,out page)) return null;
@@ -368,12 +369,17 @@ namespace Slop
             {
                 if(page.Pid==pid && page.Title==ReadTitle(h))
                 {
-                    var document=page.Document.GetUpdatedCache(cache);
-                    if(ScanInfo(document).ControlType==ControlType.Document && VisibleDocument(document) &&
-                       AttachedDocument(document,h)) return document;
+                    Func<AutomationElement> refresh=delegate {
+                        var document=page.Document.GetUpdatedCache(cache);
+                        return document.Cached.ControlType==ControlType.Document && VisibleDocument(document) &&
+                            AttachedDocument(document,h) ? document : null;
+                    };
+                    var current=reader==null ? refresh() : reader.Read(refresh);
+                    if(current!=null) return current;
                 }
             }
             catch(OperationCanceledException) { throw; }
+            catch(ScanTimeout) { throw; }
             catch(Exception) { } // the tab, renderer or provider is gone
             pageRoots.Remove(h);
             return null;
@@ -389,32 +395,49 @@ namespace Slop
 
         // Search inside the current window with the walk's cache active. In the
         // usual browser case, stop at the outer document before entering frames.
-        static AutomationElement PageDocument(AutomationElement root,IntPtr h,int pid)
+        static AutomationElement PageDocument(AutomationElement root,IntPtr h,int pid,ScanReader reader=null)
         {
             // Read the title first. If the tab changes during the search, the
             // next reuse sees a different title and searches again.
             string title=ReadTitle(h);
+            var result=reader==null ? FindDocument(root) : reader.Read(delegate {
+                using(reader.Element.Activate()) return FindDocument(root);
+            });
+            return result==null ? null : RememberPage(h,pid,title,result);
+        }
+
+        static AutomationElement FindDocument(AutomationElement root)
+        {
             var visible=new AndCondition(
                 new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Document),
                 new PropertyCondition(AutomationElement.IsOffscreenProperty,false));
             var first=root.FindFirst(TreeScope.Descendants,visible);
             if(first==null) return null;
-            if(VisibleDocument(first)) return RememberPage(h,pid,title,first);
+            if(VisibleDocument(first)) return first;
             // Some providers report hidden tabs as onscreen with zero size.
             Session.Check();
             foreach(AutomationElement document in root.FindAll(TreeScope.Descendants,visible))
-                if(VisibleDocument(document)) return RememberPage(h,pid,title,document);
+                if(VisibleDocument(document)) return document;
             return null;
         }
 
         // Keep private observations' existing explicit focused flag. Public
         // capability flags are sparse and never imply a page is an editor.
-        static void AddFieldValue(Observed item,Map row,bool scanning=false)
+        static bool AddFieldValue(Observed item,Map row,ScanReader reader=null)
         {
             if(!(bool)row["focused"]) row.Remove("focused");
             if(!(bool)row["enabled"]) row["disabled"]=true;
+            if(item.Type!=ControlType.Edit && item.Type!=ControlType.ComboBox && item.Type!=ControlType.Document) return true;
+            if(reader!=null) return reader.Read(()=>ReadFieldValue(item,row,true));
+            bool allowed=ReadFieldValue(item,row,false);
+            if(!allowed) passwordMet=true;
+            return allowed;
+        }
+
+        // This row stays private until the bounded provider call returns.
+        static bool ReadFieldValue(Observed item,Map row,bool scanning)
+        {
             var el=item.Element;
-            if(item.Type!=ControlType.Edit && item.Type!=ControlType.ComboBox && item.Type!=ControlType.Document) return;
             try
             {
                 int? handle=null;
@@ -429,10 +452,10 @@ namespace Slop
                 bool notepad=requiresProof && IsNotepadEditor(item);
                 if(requiresProof && !notepad)
                 {
-                    if(!TaskValueAllowed(el)) { passwordMet=true; return; }
+                    if(!TaskValueAllowed(el)) return false;
                     if(object.Equals(el.GetCurrentPropertyValue(ValuePattern.IsReadOnlyProperty,true),true))
                         row["readOnly"]=true;
-                    return;
+                    return true;
                 }
                 bool enabled=false;
                 bool? readOnly=null;
@@ -457,7 +480,7 @@ namespace Slop
                 bool writable=item.Type!=ControlType.ComboBox && (bool)row["enabled"] &&
                     (readOnly==false || (notepad && readOnly==null)) && (enabled || (notepad && el.Current.IsEnabled && !el.Current.IsOffscreen));
                 bool multiline=writable && MultilineEditor(item,el,walk);
-                if(!TaskValueAllowed(el)) { passwordMet=true; return; }
+                if(!TaskValueAllowed(el)) return false;
                 if(readOnly==true) row["readOnly"]=true;
                 if(writable) row["writable"]=true;
                 if(multiline) row["multiline"]=true;
@@ -467,6 +490,7 @@ namespace Slop
             catch(InvalidOperationException) { }
             catch(NotSupportedException) { }
             catch(COMException) { }
+            return true;
         }
 
         static void StoreFieldValue(Map row,string text)
@@ -747,6 +771,25 @@ namespace Slop
             }
         }
 
+        // Apply the workflow commit vocabulary to the provider's full label.
+        // Only classification folds lookalikes; equality uses the visible text.
+        const string CommitVerb=@"place[\s-]*(?:an?[\s-]*)?order|confirm[\s-]*(?:order|pay(?:ment)?)|check[\s-]*out|"+
+            "buy|purchase|pay|send|delete|remove|purge|transfer|submit|publish|withdraw|donate|charge|authorize|erase|destroy|uninstall|post|share";
+        static readonly Regex CommitOption=new Regex(@"(?<![a-z0-9])(?:"+CommitVerb.Replace("i","[il]")+@")(?:now)?(?![a-z0-9])");
+        static bool CommitLabel(string label)
+        {
+            if(label.Contains("\U0001F5D1")) return true;
+            var text=Regex.Replace(label.Normalize(NormalizationForm.FormKC),@"\p{Cf}","");
+            text=Regex.Replace(text,@"[_\p{Pd}]","-");
+            var words=Regex.Replace(text,@"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])"," ");
+            if(CommitOption.IsMatch(text.ToLowerInvariant())) return true;
+            string folded=FoldOption(text);
+            if(CommitOption.IsMatch(folded) || (words!=text && CommitOption.IsMatch(FoldOption(words)))) return true;
+            var joined=Regex.Replace(folded,@"[\s-]+","");
+            return CommitOption.IsMatch(joined) || Regex.IsMatch(joined,"place(?:an?)?order|conflrmorder");
+        }
+        static string FoldOption(string text) { return text.ToLowerInvariant().Replace('1','l').Replace('i','l').Replace('|','l').Replace('0','o'); }
+
         static AutomationElement FindOption(AutomationElement el,string option,bool exact,out string matchedName)
         {
             var cache=new CacheRequest {TreeScope=TreeScope.Element,AutomationElementMode=AutomationElementMode.Full,
@@ -777,6 +820,8 @@ namespace Slop
             if(match==null) throw new Exception("Option not found.");
             if(ambiguous) throw new Exception("Ambiguous option. Specify a unique label.");
             if(!enabled) throw new Exception("Option is disabled.");
+            if(!full && CommitLabel(matchedName))
+                throw new Exception("A commit option requires its exact visible label. Inspect ui.");
             return match;
         }
 
@@ -869,7 +914,11 @@ namespace Slop
                 CheckActive(target,combo,Flag(a,"background"));
                 Session.CheckDisplay();
                 if (onDispatch != null) onDispatch();
-                Bounded(delegate { ((SelectionItemPattern)raw).Select(); },1500);
+                Bounded(delegate {
+                    // The option may have been recycled while the worker started.
+                    if(match.Current.Name!=matchedName) throw new Exception("Option changed. Refresh ui.");
+                    ((SelectionItemPattern)raw).Select();
+                },1500);
                 selected=true;
                 return new {window=h.ToInt64(),control=a["control"],selected=matchedName};
             }
@@ -960,14 +1009,14 @@ namespace Slop
             bool recent=sinceTick>=0 && Dirty.Now-sinceTick<120;
             if(sinceTick<0) { sinceTick=Dirty.Now; sinceSeq=Dirty.Sequence; }
             int settleWalks=0;
-            Func<bool> expired=delegate {
+            Func<long> remaining=delegate {
                 long now=clock.ElapsedMilliseconds;
                 if(now>=nextCheck)
                 {
                     CheckActive(target);
                     nextCheck=now+10;
                 }
-                return now>=scanDeadline;
+                return scanDeadline-clock.ElapsedMilliseconds;
             };
             object state=null;
             Map ui=null;
@@ -1009,10 +1058,10 @@ namespace Slop
                     ? Capture.Probe(target.Handle,target.Pid) : null;
                 settleWalks++;
                 long started=clock.ElapsedMilliseconds;
-                if(includeText) scanDeadline=Math.Min(ms,started+ScanMilliseconds);
+                scanDeadline=Math.Min(ms,started+ScanMilliseconds);
                 walkedAt=Dirty.Now;
                 proof=view==null ? null : MirrorProof.Read(target.Handle,target.Pid);
-                ui=WalkUI(a,target.Handle,target.Pid,expired,null,null,ref bare,null,null,page,true,includeText);
+                ui=WalkUI(a,target.Handle,target.Pid,remaining,null,null,ref bare,null,null,page,true,includeText);
                 state=State(a,target);
                 CheckActive(target);
                 long now=clock.ElapsedMilliseconds;

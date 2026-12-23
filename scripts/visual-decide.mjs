@@ -12,9 +12,12 @@ export function cloudDecideEnabled(env=process.env) {
 }
 
 const basename=app=>typeof app==='string' ? app.trim().split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/,'').trim() : ''
+const relaxedMode=env=>env?.SLOP_DECIDE_STRICT==='0'
 export function appAllowedForCloud(app,env=process.env) {
+  const list=String(env?.SLOP_DECIDE_APPS??'').split(',').map(s=>s.trim()).filter(Boolean)
+  if(relaxedMode(env) && list.includes('*')) return true
   const name=basename(app)
-  return !!name && String(env?.SLOP_DECIDE_APPS??'').split(',').map(basename).includes(name)
+  return !!name && list.map(basename).includes(name)
 }
 
 // Look through invisible characters, other digit scripts and typographic dashes.
@@ -77,7 +80,7 @@ const rectOf=r=>{
   return [x,y,w,h].every(Number.isFinite) && w>0 && h>0 ? {x,y,w,h} : undefined
 }
 const overlaps=(a,b)=>a.x<b.x+b.w && b.x<a.x+a.w && a.y<b.y+b.h && b.y<a.y+a.h
-const contains=(a,b)=>b.x>=a.x-2 && b.y>=a.y-2 && b.x+b.w<=a.x+a.w+2 && b.y+b.h<=a.y+a.h+2
+const contains=(a,b,pad=0)=>b.x>=a.x-pad && b.y>=a.y-pad && b.x+b.w<=a.x+a.w+pad && b.y+b.h<=a.y+a.h+pad
 
 // A field can hold a secret under a label that is ordinary on a button.
 function isProtected(c) {
@@ -119,7 +122,7 @@ function screenOf({ocr},[x,y,w,h],scaled) {
   const at=rectOf(ocr.bounds)
   if(!at || at.x===x && at.y===y || at.x===0 && at.y===0) return
   if(scaled ? !sameShape(at,w,h) : (at.w!==w || at.h!==h)) return
-  return ocr.lines.map(line=>rectOf(line.bounds)).every(box=>!box || contains(at,box)) ? at : undefined
+  return ocr.lines.map(line=>rectOf(line.bounds)).every(box=>!box || contains(at,box,2)) ? at : undefined
 }
 
 // The native side reads and encodes one capture of exactly this region. Allow one
@@ -177,42 +180,48 @@ export async function evaluateVisualCheck({run,window,frame,app,ui,question,regi
       !literal(ask,320) || options!==undefined && !choices) return none('invalid-input')
     if(!Array.isArray(region) || region.length!==4 || !Array.from(region).every(n=>int(n,0)) ||
       region[2]<16 || region[3]<16 || !withinCloudCap(region[2],region[3])) return none('invalid-region')
-    if([ask,...(choices??[]).flatMap(o=>[o.when,String(o.id)])].some(sensitive) ||
-      choices?.some(o=>bareCode(o.when))) return none('sensitive-text')
+    const relaxed=relaxedMode(env)
+    if(!relaxed && ([ask,...(choices??[]).flatMap(o=>[o.when,String(o.id)])].some(sensitive) ||
+      choices?.some(o=>bareCode(o.when)))) return none('sensitive-text')
 
-    // A scan that is cut or late can miss the one field that matters.
-    if(!Array.isArray(ui?.controls) || ['error','partial','timedOut','visibleCut','changed','stale','truncated'].some(k=>ui[k]) ||
-      ui.window!==undefined && ui.window!==window || !Array.from(ui.controls).every(c=>c && typeof c==='object')) return none('ui-unavailable')
     const [x,y,w,h]=region, place=[x,y,w,h]
-    const guarded=ui.controls.filter(c=>c.offscreen!==true && isProtected(c)).map(c=>rectOf(c.rect??c.bounds??c))
+    let guarded=[]
     const covers=area=>guarded.some(box=>!box || overlaps(box,area))
-    // Test the plain numbers now, and the true place on screen after the capture.
-    if(ui.hasPassword || covers({x,y,w,h})) return none('protected-region')
+    if(!relaxed) {
+      // A scan that is cut or late can miss the one field that matters.
+      if(!Array.isArray(ui?.controls) || ['error','partial','timedOut','visibleCut','changed','stale','truncated'].some(k=>ui[k]) ||
+        ui.window!==undefined && ui.window!==window || !Array.from(ui.controls).every(c=>c && typeof c==='object')) return none('ui-unavailable')
+      guarded=ui.controls.filter(c=>c.offscreen!==true && isProtected(c)).map(c=>rectOf(c.rect??c.bounds??c))
+      // Test the plain numbers now, and the true place on screen after the capture.
+      if(ui.hasPassword || covers({x,y,w,h})) return none('protected-region')
+    }
 
     let r
-    try { r=await run({op:'peek',window,...(frame?{frame}:{}),region:[x,y,w,h],max:captureMax,strict:true}) }
+    try { r=await run({op:'peek',window,...(frame?{frame}:{}),region:[x,y,w,h],max:captureMax,...(!relaxed && {strict:true})}) }
     catch { /* Reported below, without the details of the exception. */ }
     if(signal?.aborted) return none('cancelled')
     const peek=r?.peek
     // After a reset, even one that ended well, the pixels and the scan can differ.
     if([r,peek].some(o=>o?.displayReset || o?.displayRecovered)) return none('display-reset')
     if(!peek?.data || r.error || r.skipped || r.stopped || peek.error || peek.window!==window) return none('capture-failed')
-    if(peek.strict!==true) return none('unverified-capture')
+    if(!relaxed && peek.strict!==true) return none('unverified-capture')
     let image
     try { image=frameOf(peek.data) } catch { return none('invalid-crop') }
     if(!image.cloudSize) return none('invalid-crop')
-    if(!shows(peek,image,place,frame!==undefined)) return none('crop-mismatch')
+    if(!relaxed && !shows(peek,image,place,frame!==undefined)) return none('crop-mismatch')
 
-    // This is the text of the very pixels that would be sent. No text is a fact
-    // only if the reader finished. An error or a cut reading never counts as one.
-    const {ocr}=peek
-    if(!Array.isArray(ocr?.lines) || ocr.partial || ocr.timedOut || ocr.error ||
-      !Array.from(ocr.lines).every(line=>typeof line?.text==='string')) return none('unverified-text')
-    const {texts,order,all}=readings(ocr.lines)
-    if(all.some(sensitive) || mostlyCode(texts) || mostlyCode(order)) return none('sensitive-text')
-    if(guarded.length) {
-      const screen=screenOf(peek,place,frame!==undefined)
-      if(!screen || covers(screen)) return none('protected-region')
+    if(!relaxed) {
+      // This is the text of the very pixels that would be sent. No text is a fact
+      // only if the reader finished. An error or a cut reading never counts as one.
+      const {ocr}=peek
+      if(!Array.isArray(ocr?.lines) || ocr.partial || ocr.timedOut || ocr.error ||
+        !Array.from(ocr.lines).every(line=>typeof line?.text==='string')) return none('unverified-text')
+      const {texts,order,all}=readings(ocr.lines)
+      if(all.some(sensitive) || mostlyCode(texts) || mostlyCode(order)) return none('sensitive-text')
+      if(guarded.length) {
+        const screen=screenOf(peek,place,frame!==undefined)
+        if(!screen || covers(screen)) return none('protected-region')
+      }
     }
 
     // A letter stands for each option, so an id is never sent.
@@ -232,28 +241,38 @@ export async function evaluateVisualCheck({run,window,frame,app,ui,question,regi
   } catch { return none(signal?.aborted?'cancelled':'unavailable') }
 }
 
-// Name a candidate, and place it if it has pixels in the same space as the
-// region. A UIA row has a control ID and screen pixels, so it only has a name.
-function describe(c,[x,y,w,h]) {
-  if(typeof c==='string') return sanitizeText(c,200,false)
-  const text=sanitizeText(String(c?.when??c?.label??c?.name??c?.text??''),140,false)
+// Check the label before truncation or adding coordinates. A center can locate
+// an option but only a contained box in image pixels can vouch for its text.
+function describe(c,region,relaxed) {
+  const labels=typeof c==='string'?[c]:[c?.when,c?.label,c?.name,c?.text].filter(v=>v!=null).map(String)
+  const raw=labels[0]??''
+  if(!relaxed && labels.some(t=>sensitive(t) || bareCode(t))) return null
+  const text=sanitizeText(raw,typeof c==='string'?200:140,false)
+  if(!relaxed && text!==raw && (sensitive(text) || bareCode(text))) return null
+  const [x,y,w,h]=region
   const box=rectOf(c?.rect??c?.bounds??c)
   const at=box?[box.x+box.w/2,box.y+box.h/2]:[c?.x,c?.y]
   const [left,top]=[(at[0]-x)/w,(at[1]-y)/h]
   const placed=c?.control===undefined && [left,top].every(n=>n>=0 && n<=1)
-  return [text,placed && 'centered '+Math.round(left*100)+'% from the left and '+Math.round(top*100)+'% from the top of the image']
+  // A UIA row has a control ID and coordinates in a different space.
+  const named=relaxed || placed && box && contains({x,y,w,h},box)
+  return [named && text,placed && 'centered '+Math.round(left*100)+'% from the left and '+Math.round(top*100)+'% from the top of the image']
     .filter(Boolean).join(', ')
 }
 
 /**
  * Pick the one of 2 to 16 look-alike candidates that the question describes. A
- * candidate is a label or {id or mark, name, rect or x and y}, with pixels in the
- * same space as the region. The result adds the index of the pick. Its value is
- * the candidate's own id, its mark, its label, or else its letter from A to P.
+ * candidate is {id or mark, name, rect or x and y}, with pixels in the same space
+ * as the region. Only relaxed mode accepts labels alone. The result adds the
+ * index of the pick. Its value is the candidate's own id, its mark, its label,
+ * or else its letter from A to P.
  */
 export async function chooseCandidate({run,window,frame,app,ui,ask,candidates,region,timeoutMs=1500,signal,env=process.env,decider}={}) {
   const rows=Array.isArray(candidates)?Array.from(candidates):[]
-  const options=rows.map((c,i)=>({id:letters[i],when:describe(c,Array.isArray(region)?region:[])}))
+  const relaxed=relaxedMode(env)
+  const options=rows.map((c,i)=>({id:letters[i],when:describe(c,Array.isArray(region)?region:[],relaxed)}))
+  if(options.some(o=>o.when===null) && !signal?.aborted && cloudDecideEnabled(env) && appAllowedForCloud(app,env))
+    return {ok:null,value:null,confidence:0,source:'none',ms:0,reason:'sensitive-text'}
   const result=await evaluateVisualCheck({run,window,frame,app,ui,question:ask,region,options,timeoutMs,signal,env,decider})
   if(result.ok!==true) return result
   const index=letters.indexOf(result.value), pick=rows[index]

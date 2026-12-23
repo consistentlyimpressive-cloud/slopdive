@@ -70,6 +70,8 @@ namespace Slop
         internal static readonly ScreenReader Accessibility = new ScreenReader();
         internal static long UiTime { get { return Clock.ElapsedMilliseconds; } }
         static readonly ManualResetEvent Cancel = new ManualResetEvent(false);
+        static readonly CancellationTokenSource scanStop = new CancellationTokenSource();
+        internal static CancellationToken ScanCancellation { get { return scanStop.Token; } }
         static string reason;
         static long heartbeat, stopAt;
         static object indicatorDelay;
@@ -108,6 +110,7 @@ namespace Slop
             if (Interlocked.CompareExchange(ref reason, why, null) != null) return;
             Interlocked.Exchange(ref stopAt, Clock.ElapsedMilliseconds);
             Cancel.Set();
+            scanStop.Cancel();
             Accessibility.OnStop();
             // Never make the emergency hook wait for an in-flight capture.
             ThreadPool.QueueUserWorkItem(delegate { DxgiCapture.Clear(); });
@@ -414,7 +417,7 @@ namespace Slop
             switch (op)
             {
                 case "pageText": case "windows": case "state": case "ui": case "controls": case "value":
-                case "wait": case "taskWait": case "until": case "settle": case "ocr": case "findVisual":
+                case "wait": case "waitStable": case "taskWait": case "until": case "settle": case "ocr": case "findVisual":
                 case "peek": case "mark": case "watch": case "delta": case "sync":
                     return true;
                 case "observe":
@@ -516,6 +519,68 @@ namespace Slop
             return new {stroked=true,points=points.Length};
         }
 
+        // Wait until the pixels of a window, or of a fixed screen area, stop
+        // changing. Every tick checks Stop, the desktop, the display and the
+        // window. An aborted wait fails the action like any other wait.
+        static Map WaitForCalm(Map a,IntPtr window,int pid,Rectangle area,string stable,string max)
+        {
+            int minChangeMs=Opt.Num(a,"minChangeMs",fallback:500);
+            int stableMs=Opt.Num(a,stable,fallback:140),maxMs=Opt.Num(a,max,fallback:2500);
+            Func<bool> cancelled=delegate {
+                try { CheckDesktop(); return false; }
+                catch(OperationCanceledException) { return true; }
+            };
+            var result=window==IntPtr.Zero
+                ? Capture.WaitForSettle(delegate { return area; },minChangeMs,stableMs,maxMs,cancelled,delegate { return true; })
+                : Capture.WaitForSettle(window,pid,minChangeMs,stableMs,maxMs,cancelled,delegate {
+                    try { return Desktop.ProcessOf(window)==pid; }
+                    catch(Exception) { return false; }
+                });
+            CheckDesktop();
+            CheckDisplay();
+            if(result.Aborted=="window")
+                throw new Exception("The window closed, hid or changed owner before its pixels settled. Refresh windows.");
+            if(result.Aborted!=null)
+                throw new InvalidOperationException("The display changed before the pixels settled. Observe again before continuing.");
+            return result.Row();
+        }
+        static Map WaitStable(Map a,Desktop.WindowIdentity? verified)
+        {
+            // A live view is always in front, so this also finds an attached window.
+            if(!verified.HasValue && a.ContainsKey("window")) verified=new Desktop.WindowIdentity(a);
+            IntPtr window=verified.HasValue ? verified.Value.Handle : Desktop.Foreground();
+            int pid=verified.HasValue ? verified.Value.Pid : Desktop.ProcessOf(window);
+            return WaitForCalm(a,window,pid,Rectangle.Empty,"stableMs","maxMs");
+        }
+
+        static readonly string[] SettleKeys={"settle","settleMs","maxSettleMs","minChangeMs"};
+        // The only way a shot is taken for the shot action. With settle, watch
+        // the shot's window first and then always read the screen again.
+        static object TakeShot(Map a,bool changed,List<object> results,Capture.Settled settled,
+                               Desktop.WindowIdentity? verified,Action onDispatch)
+        {
+            // Lookup and evidence shots allow no other option. Take refuses them
+            // and retires the previous frame.
+            if(!(Opt.Flag(a,"settle") | Opt.Num(a,"settleMs",fallback:0)>0) || a.ContainsKey("lookupGuard") || a.ContainsKey("uncovered"))
+                return Capture.Take(a,changed,results,settled,verified,onDispatch);
+            if(settled!=null) settled.Dispose();
+            if(!verified.HasValue && a.ContainsKey("window")) verified=new Desktop.WindowIdentity(a);
+            var area=new Capture.Region(a,changed,verified);
+            var calm=WaitForCalm(a,area.Target,area.Pid,area.Box,"settleMs","maxSettleMs");
+            // The window had time to change since it was verified.
+            if(a.ContainsKey("taskPid")) Desktop.RequireTaskOwner(a);
+            if(a.ContainsKey("sourceFrame")) Capture.RequireFrame(a);
+            object shot=Capture.Take(a,true,results,null,verified,onDispatch,settleTarget:area);
+            var row=shot as Map;
+            if(row==null)
+            {
+                row=new Map();
+                foreach(var property in shot.GetType().GetProperties()) row[property.Name]=property.GetValue(shot,null);
+            }
+            row["settle"]=calm;
+            return row;
+        }
+
         static void Execute(object data)
         {
             int completed = 0;
@@ -555,7 +620,7 @@ namespace Slop
                     if(!ReadOnly(a,op)) { readOnly=false; Desktop.ForgetMirrors(); }
                     operation = "Action "+(i+1)+" ("+op+")";
                     if(op!="objective") Objective.ForgetInspection();
-                    if(Live.Active && op!="objective" && op!="draw" && op!="delta" && op!="detach" && op!="sync" && op!="windows" && op!="wait" && op!="state" &&
+                    if(Live.Active && op!="objective" && op!="draw" && op!="delta" && op!="detach" && op!="sync" && op!="windows" && op!="wait" && op!="waitStable" && op!="state" &&
                        op!="ui" && op!="value" && op!="setValue" && op!="settle" && op!="scrollIntoView" && op!="selectItem" && op!="until" &&
                        op!="ocr" && op!="shot" && op!="key" && op!="text" && op!="pasteText" &&
                        op!="click" && op!="move" && op!="drag" && op!="scroll")
@@ -636,7 +701,9 @@ namespace Slop
                                 {
                                     var view=new Map{{"window",blocker.ToInt32()},{"crop","client"}};
                                     if(Opt.Flag(actions[i+1],"som")) view["som"]=true;
-                                    shot=Capture.Take(view,true,results);
+                                    foreach(string key in SettleKeys)
+                                        if(actions[i+1].ContainsKey(key)) view[key]=actions[i+1][key];
+                                    shot=TakeShot(view,true,results,null,null,null);
                                 }
                                 i=actions.Length;
                             }
@@ -708,7 +775,8 @@ namespace Slop
                                 if(Opt.Flag(a,"grid") || Opt.Flag(a,"marks") || a.ContainsKey("boxes"))
                                     throw new ArgumentException("Use som separately from grid, marks and boxes.");
                             }
-                            shot = Capture.Take(a,changed,results,settled,verified,onDispatch); break;
+                            shot = TakeShot(a,changed,results,settled,verified,onDispatch); break;
+                        case "waitStable": results.Add(WaitStable(a,verified)); break;
                         case "wait":
                             string title = Opt.Str(a,"title","");
                             int ms = Opt.Num(a,"ms",0,5000,title.Length == 0 ? 100 : 2000);
@@ -897,7 +965,7 @@ namespace Slop
                     if(gapMs>0) Input.ReleaseGap(gapMs,Cancel);
                     Check();
                     if (op == "mark" || op == "watch" || op == "ocr" || op=="peek") changed = false;
-                    else if (op != "windows" && op != "wait" && op != "ui" && op != "until" &&
+                    else if (op != "windows" && op != "wait" && op != "waitStable" && op != "ui" && op != "until" &&
                              op != "pageText" && op != "value" && op != "settle" && op != "findVisual" &&
                              op != "state" && op != "observe" && op != "remember") changed = true;
                 }

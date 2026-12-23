@@ -1,6 +1,7 @@
 import {spawn} from 'node:child_process'
 import {createInterface} from 'node:readline'
 import {setTimeout as delay} from 'node:timers/promises'
+import {createHash,randomUUID} from 'node:crypto'
 import {createFaraClient,ensureLocalModel} from './model-host.mjs'
 import {profiles} from './fast-settle.mjs'
 import {chord,changesDocument,destructiveKey} from './plan.mjs'
@@ -8,9 +9,10 @@ import {compileWorkflow} from './workflow.mjs'
 import {privateField,protectedValue as sensitiveField,redactCodes} from './web-surface.mjs'
 import {actionSchema,Controller,maxActions,validate as validateActions} from './controller.mjs'
 import {validateInkStep,compileInk} from './ink.mjs'
-import {cloudDecideEnabled,evaluateVisualCheck} from './visual-decide.mjs'
+import {chooseCandidate,cloudDecideEnabled,evaluateVisualCheck} from './visual-decide.mjs'
+import {createDecider} from './decide.mjs'
 
-import {isCommitText,commitsGuarded,jitHit,maxSteps,usesVisual} from './workflow-jit.mjs'
+import {healBinding,isCommitText,commitsGuarded,jitHit,maxSteps,usesVisual} from './workflow-jit.mjs'
 
 const now = () => performance.now()
 function requireThat(condition,message) { if (!condition) throw Error(message) }
@@ -83,7 +85,10 @@ const selector={target:{anyOf:[label,{type:'array',items:label,minItems:1,maxIte
 const scope={...str,enum:['page','window']}
 const appFields={app:label,titlePattern:label,ms,scope}
 const switchesOwner=s=>['open','launch','window'].includes(s?.op)
-const checksOf=s=>[s.when?.check??s.when,s.repeat?.until].filter(Boolean)
+const checksOf=s=>[s.when?.check??s.when,s.repeat?.until,s.test,...s.checks??[]].filter(Boolean)
+// Steps that hold other steps, and a step list with everything nested in it.
+const reactive=s=>['until','branch'].includes(s?.op)
+const walk=steps=>steps.flatMap(s=>[s,...reactive(s)?walk([...s.body??[],...s.then??[],...s.else??[]]):[]])
 const optionLabel={...label,maxLength:320}
 const coord={...id,minimum:-100000,maximum:100000}, size={...id,maximum:16384}
 const ticks={type:'integer',minimum:-1000,maximum:1000}
@@ -91,16 +96,21 @@ const hold={...id,minimum:10,maximum:5000}
 const pixelSearch={region,tol:{...id,minimum:4,maximum:80},minArea:{...id,minimum:16,maximum:1000000},unique:bool}
 // The points of a stroke lie in an image, so none is negative.
 const strokePoint={type:'array',minItems:2,maxItems:2,items:{type:'integer',minimum:0,maximum:100000}}
+const calm={...id,minimum:40,maximum:1000}, calmMax={...id,minimum:100,maximum:15000}, reaction={...id,minimum:0,maximum:3000}
+// Nested steps are validated one by one in compileNested, so this schema stays finite.
+const nested={type:'array',items:{type:'object'},minItems:1,maxItems:maxSteps}
+const condition=object(check,['type','value'])
 const pastePayload={...str,minLength:1,maxLength:65536,description:'Replace the clipboard with literal text and paste once. Supports multiple lines and tabs.'}
 const operations={
   open:appFields,launch:appFields,window:{window:id,pid:id,titlePattern:label,scope},
   navigate:{url:{...str,minLength:8,maxLength:2048},newTab:bool,ms:{...id,minimum:500,maximum:30000}},
   shot:{quality:{...id,minimum:40,maximum:95},marks:bool,som:bool,crop:{...str,enum:['client','full']},x:coord,y:coord,w:size,h:size,
-    max:{...id,minimum:128,maximum:4096},png:bool,copyToClipboard:bool,grid:bool},
-  click:{hold,frame:id,mark,x:coord,y:coord,...selector,intent:label,visual:label,
+    max:{...id,minimum:128,maximum:4096},png:bool,copyToClipboard:bool,grid:bool,settle:bool,settleMs:calm,maxSettleMs:calmMax,minChangeMs:reaction},
+  click:{hold,frame:id,mark,x:coord,y:coord,...selector,intent:label,visual:label,region,
     visualFallback:{...bool,description:'If UIA does not expose the target at all, click its unique on-screen text. Never for a commit.'},button:{...str,enum:['left','right','middle']},count:{...id,maximum:3},double:bool},
   fill:{...selector,value:str,text:str,format,multiline:bool,replace:{...bool,default:true},enter:{...bool,default:false},verify:{...bool,default:true}},
   hover:{...selector,frame:id,mark},wait:{ms:{...id,maximum:5000}},
+  waitStable:{stableMs:calm,maxMs:calmMax,minChangeMs:reaction},
   type:{...selector,text:{...str,minLength:1,description:'Insert short single-line text at the focused caret. Use paste for long or multiline text.'}},
   paste:{...selector,text:pastePayload,value:pastePayload},
   toggle:{...selector,desired:bool,on:bool,checked:bool},
@@ -125,18 +135,22 @@ const operations={
   reflex:{window:id,frame:id,x:coord,y:coord,color:str,...pixelSearch,times:{...id,maximum:50},stableFrames:{...id,minimum:1,maximum:5},ms,untilText:str},
   findVisual:{window:id,frame:id,text:optionLabel,color:label,icon:label,...pixelSearch},
   pageText:{window:id,limit:id,find:str},
-  assert:check
+  assert:{...check,checks:{type:'array',minItems:1,maxItems:16,items:condition}},
+  until:{test:condition,maxIterations:{...id,maximum:25},body:nested},
+  branch:{test:condition,then:nested,else:nested},
+  dismiss:{dialog:optionLabel,target:selector.target,ms}
 }
-const required={fillForm:['fields'],extract:['target','into'],open:['app'],launch:['app'],window:['window'],navigate:['url'],wait:['ms'],type:['text'],assert:['type','value'],local:['goal'],ink:['shapes'],stroke:['points']}
+const required={fillForm:['fields'],extract:['target','into'],open:['app'],launch:['app'],window:['window'],navigate:['url'],wait:['ms'],type:['text'],local:['goal'],ink:['shapes'],stroke:['points'],
+  until:['test','maxIterations','body'],branch:['test','then'],dismiss:['dialog','target']}
 const targets=['name','target','control']
 const groups={click:[[...targets,'frame','mark','intent','visual']],hover:[[...targets,'mark']],fill:[targets,['value','text']],toggle:[targets,['desired','on','checked']],
   scrollIntoView:[targets],scroll:[['direction','dx','dy']],
   key:[['keys','key','value']],select:[targets,['option','value']],filePick:[['files','path']],waitFor:[[...targets,'role','type','title','untilText']],drag:[[...targets,'x','mark'],['value','dx','dy']],findVisual:[['text','color','icon']]}
-const condition=object(check,['type','value'])
 const repeatLimit={...id,maximum:25}
 const repeat=object({times:repeatLimit,max:repeatLimit,until:condition},['until'])
 const variants=Object.entries(operations).map(([op,fields])=>{
-  const variant=object({op:{...str,enum:[op]},when:{anyOf:[condition,object({check:condition},['check'])]},repeat,...fields},['op',...(required[op]??[])])
+  const guards=['until','branch','dismiss'].includes(op) ? {} : {when:{anyOf:[condition,object({check:condition},['check'])]},repeat}
+  const variant=object({op:{...str,enum:[op]},...guards,...fields},['op',...(required[op]??[])])
   if(groups[op]) variant.allOf=groups[op].map(names=>({anyOf:names.map(name=>({required:[name]}))}))
   return variant
 })
@@ -147,8 +161,14 @@ export const macroSchema=object({
   shot:{anyOf:[bool,object(operations.shot)]},dismiss:{type:'array',items:label,maxItems:10},filter:str,includeText:{...bool,default:false},
   allowLocalFara:{...bool,default:true},autoStart:bool,
   fresh:{...bool,description:'Take the first UI scan from the live tree, not from cached rows.'},
-  ms:{...ms,default:60000},returnUi:{...bool,default:true}
+  ms:{...ms,default:60000},returnUi:{...bool,default:true},
+  backend:{...str,enum:['desktop','cdp']},headless:bool,persistent:bool
 },[])
+// The Ghost Lane has one tab of its own Chrome. It has no pixels of a window, no host keyboard
+// and no cloud view, so everything that needs one of those stays on the desktop.
+const webOpen=object({op:{...str,enum:['open']},url:operations.navigate.url,app:label,ms,when:{anyOf:[condition,object({check:condition},['check'])]}},['op'])
+const webOps=new Set(['open','navigate','click','fill','fillForm','select','toggle','scroll','waitFor','wait','waitStable','assert','shot','extract','until','branch','dismiss'])
+const desktopOnly=['repeat','frame','mark','x','y','w','h','region','hold','intent','visual','visualFallback','som','marks','grid','copyToClipboard']
 
 // Generate exact presentations from intent. Never normalize an observed value.
 function displays(x,f) {
@@ -265,7 +285,8 @@ const panel=s=>s.op==='ocr' && (s.region || s.target)
 // One OCR pass over a region. It returns a clickable frame, the lines and any requested labels.
 const panelRead=(s,window)=>({op:'findVisual',window,labels:[s.target??[]].flat(),
   ...Object.fromEntries(['frame','region','limit'].filter(k=>k in s).map(k=>[k,s[k]]))})
-const pixel=s=>s && (s.mark || s.frame && s.op==='click' || s.op==='drag' && s.x!==undefined || heldKey(s) || ['watch','ocr','reflex','findVisual','activate','pageText','moveRel','shot','stroke','ink'].includes(s.op))
+const picks=s=>s?.op==='click' && !!s.region
+const pixel=s=>s && (s.mark || picks(s) || s.frame && s.op==='click' || s.op==='drag' && s.x!==undefined || heldKey(s) || ['watch','ocr','reflex','findVisual','activate','pageText','moveRel','shot','stroke','ink'].includes(s.op))
 // Input at the pixels of one frame, so it belongs to the one window in that image.
 const framed=s=>pixel(s) && ['click','hover','drag','stroke','ink'].includes(s.op)
 // A visual decision cannot authorize input whose effect has no independent
@@ -273,6 +294,14 @@ const framed=s=>pixel(s) && ['click','hover','drag','stroke','ink'].includes(s.o
 const opaquePress=s=>s.enter || ['activate','reflex','local','filePick','navigate','drag','stroke','ink'].includes(s.op) ||
   s.op==='click' && (s.frame || s.mark || s.visual || s.visualFallback) ||
   s.op==='key' && (!s.target && !s.name && !s.control || enterKey.test(s.keys??s.key??s.value) || destructiveKey(s.keys??s.key??s.value))
+// Every label that a step names itself. A commit among them is refused where nobody can check it.
+const labelsOf=s=>[s.target,s.name,s.intent,s.visual,s.option,s.trigger,s.op==='select' && s.value,...Object.keys(s.fields??{})].flat()
+// Keys that only move the focus or the view.
+const movesOnly=/^(?:shift\+)?(?:tab|(?:arrow)?(?:up|down|left|right)|page(?:up|down)|pg(?:up|dn)|home|end)$/i
+// What a loop may run again: steps that a second pass can only repeat or undo.
+const loopOps=new Set(['click','hover','fill','toggle','select','fillForm','scroll','scrollIntoView','wait','waitFor','waitStable','assert','shot',
+  'findVisual','ocr','watch','pageText','extract','dismiss','branch','until'])
+const maxDepth=2
 const hasLineBreak=value=>typeof value==='string' && /[\r\n]/.test(value)
 const hasLabel=text=>typeof text==='string' && /[\p{L}\p{N}]/u.test(text)
 function validateFormat(value,format,path) {
@@ -298,8 +327,26 @@ function titlePattern(source,path) {
   try { return new RegExp((source??'').replace(/^\(\?i\)/,''),'i') }
   catch { invalid(path+'.titlePattern','Invalid title pattern','INVALID_PATTERN') }
 }
-function compileStep(s,i) {
-  const path='macro.steps['+i+']'
+function checkUrl(url,path) {
+  if(!/^https?:\/\/[^/?#]/i.test(url) || /[\\\s\x00-\x1f\x7f-\x9f\ud800-\udfff]/u.test(url))
+    invalid(path+'.url','Expected an HTTP or HTTPS URL without whitespace or control characters','INVALID_STEP')
+  try { new URL(url) }
+  catch { invalid(path+'.url','Malformed navigation URL','INVALID_STEP') }
+}
+function checkWeb(steps,path) {
+  const only=(at,what,hint='Use backend:"desktop" for that.')=>invalid(at,what+' is not available with backend:"cdp"','UNSUPPORTED_BACKEND',hint)
+  steps.forEach((s,i)=>{
+    const at=path+'['+i+']'
+    if(!webOps.has(s.op)) only(at+'.op',s.op)
+    const field=desktopOnly.find(k=>s[k]!==undefined)
+    if(field) only(at+'.'+field,field,field==='repeat' ? 'Use until.' : undefined)
+    if(s.count===3) only(at+'.count','A triple click')
+    if(checksOf(s).some(v=>v.type==='visual')) only(at,'A visual check')
+    for(const key of ['body','then','else']) if(s[key]) checkWeb(s[key],at+'.'+key)
+  })
+}
+const fromShort=raw=>raw?.extract && !raw.op ? {op:'extract',...raw.extract} : raw
+function compileStep(s,i,path='macro.steps['+i+']',inside) {
   const check=(ok,key,message)=>{ if(!ok) invalid(path+'.'+key,message,'INVALID_STEP') }
   for(const [k,v] of Object.entries(s)) {
     if(s.op==='paste' && (k==='text' || k==='value')) continue // Literal code may contain template expressions.
@@ -319,6 +366,24 @@ function compileStep(s,i) {
         'when','A visual check cannot authorize a commit')
     }
   }
+  if(reactive(s)) return compileReactive(s,path,check,inside)
+  if(inside) {
+    // A model reads the screen in a visual branch, and nobody watches a loop.
+    check(!switchesOwner(s) && s.op!=='local','op','Open or switch windows and run local goals outside until and branch')
+    if(inside.visual) check(!opaquePress(s) && !labelsOf(s).some(isCommitText),'op','A visual test cannot authorize a commit')
+    if(inside.loop) {
+      check(!labelsOf(s).some(isCommitText),'op','Commit forbidden in until')
+      check(loopOps.has(s.op) || s.op==='key' && movesOnly.test(s.keys??s.key??s.value),'op','Only reversible steps can run in until')
+      check(!s.repeat,'repeat','Use one until, not repeat inside it')
+      check(!s.enter && !s.multiline && !s.frame && !s.mark && !s.region && !s.visual && !s.visualFallback && !(s.op==='fill' && hasLineBreak(s.value??s.text)) &&
+        !Object.values(s.fields??{}).some(v=>hasLineBreak(v.value??v)) || ['findVisual','ocr','watch','assert','waitFor'].includes(s.op),
+        'op','Only labelled controls can be pressed in until, without Enter')
+    }
+  }
+  if(s.op==='dismiss') {
+    check(![s.target].flat().some(isCommitText),'target','Dismiss cannot press a commit')
+    return s
+  }
   if(s.repeat) {
     check(('max' in s.repeat)!==('times' in s.repeat),'repeat','Specify repeat.times from 1 to 25 (or max)')
     validateCheck(s.repeat.until,path+'.repeat.until')
@@ -334,6 +399,16 @@ function compileStep(s,i) {
       'mark','Use mark without a selector or coordinates')
     if(s.op==='drag') check(s.dx || s.dy,'dx','Drag needs nonzero dx or dy')
     if('double' in s && s.count) check(s.count===(s.double?2:1),'count','Conflicting count and double')
+    return s
+  }
+  if(picks(s)) {
+    const extra=Object.keys(s).find(k=>!['op','when','visual','region','frame','button','count','double','hold'].includes(k))
+    check(!extra,extra,'A visual choice takes only visual, region, frame and click options')
+    check(s.visual,'visual','Describe the one mark to click in visual')
+    check(s.region[2] && s.region[3],'region','Expected a region [x,y,w,h]')
+    check(s.visual.length<=320 && !/[\x00-\x1f]/.test(s.visual),'visual','Expected a literal description up to 320 characters')
+    check(!isCommitText(s.visual),'visual','Commit requires an exact UIA label, never a visual choice')
+    if(s.count && 'double' in s) check(s.count===(s.double?2:1),'count','Conflicting count and double')
     return s
   }
   if(s.op==='hover') check(!s.frame,'frame','Hover with frame requires mark')
@@ -393,10 +468,7 @@ function compileStep(s,i) {
     return {...s,pattern:s.titlePattern && titlePattern(s.titlePattern,path)}
   }
   if(s.op==='navigate') {
-    check(/^https?:\/\/[^/?#]/i.test(s.url) && !/[\\\s\x00-\x1f\x7f-\x9f\ud800-\udfff]/u.test(s.url),
-      'url','Expected an HTTP or HTTPS URL without whitespace or control characters')
-    try { new URL(s.url) }
-    catch { invalid(path+'.url','Malformed navigation URL','INVALID_STEP') }
+    checkUrl(s.url,path)
     return s
   }
   if(s.op==='shot') {
@@ -404,9 +476,29 @@ function compileStep(s,i) {
     const coords=['x','y','w','h'].filter(k=>k in s)
     check(!coords.length || coords.length===4,'x','Shot requires x, y, w and h together')
     check(!s.png || (!coords.length && s.crop!=='full'),'png','PNG requires a client shot')
+    const timing=['settleMs','maxSettleMs','minChangeMs'].find(k=>k in s)
+    check(s.settle || !timing,timing,'Settle times need settle:true')
+    check(!s.settle || (s.settleMs??140)<(s.maxSettleMs??2500),'settleMs','settleMs must be shorter than maxSettleMs')
     return s
   }
-  if(s.op==='assert') { validateCheck(s,path); return s }
+  if(s.op==='waitStable') {
+    check((s.stableMs??140)<(s.maxMs??2500),'stableMs','stableMs must be shorter than maxMs')
+    return s
+  }
+  if(s.op==='assert') {
+    if(s.checks) {
+      const extra=Object.keys(s).find(k=>!['op','when','repeat','checks'].includes(k))
+      check(!extra,extra,'Use checks or one check, not both')
+      s.checks.forEach((v,n)=>{
+        validateCheck(v,path+'.checks['+n+']')
+        check(!/\$\{/.test(v.value),'checks','Variables allowed only in value of a step')
+      })
+      return s
+    }
+    for(const k of ['type','value']) if(!(k in s)) invalid(path+'.'+k,'Missing '+k,'MISSING_FIELD')
+    validateCheck(s,path)
+    return s
+  }
   if(s.op==='scroll') {
     if(s.direction) {
       check(!('dx' in s || 'dy' in s),'direction','Use direction or dx/dy, not both')
@@ -477,14 +569,34 @@ function compileStep(s,i) {
   return {...s,target,role,value,desired,keys,option,files}
 }
 
+function compileReactive(s,path,check,inside={}) {
+  const depth=(inside.depth??0)+1, visual=s.test.type==='visual'
+  check(depth<=maxDepth,'op','Nest until and branch at most '+maxDepth+' deep')
+  validateCheck(s.test,path+'.test')
+  check(!/\$\{/.test(s.test.value),'test','Variables allowed only in value of a step')
+  const ctx={depth,loop:inside.loop || s.op==='until',visual:inside.visual || visual}
+  const list=key=>s[key]===undefined ? {} : {[key]:s[key].map((raw,i)=>{
+    const step=fromShort(raw), at=path+'.'+key+'['+i+']'
+    validate(step,macroSchema.properties.steps.items,at)
+    return compileStep(step,i,at,ctx)
+  })}
+  return {...s,...list('body'),...list('then'),...list('else')}
+}
+
 // Pure preflight, also used before the controller starts an owned session.
 export function compileMacro(spec,options={}) {
   try {
-    const errors=[],steps=[]
+    const errors=[],steps=[],web=spec?.backend==='cdp'
     if(Array.isArray(spec?.steps) && spec.steps.length<=maxSteps) {
       spec.steps.forEach((raw,i)=>{
         try {
-          const s=raw?.extract && !raw.op ? {op:'extract',...raw.extract} : raw
+          const s=fromShort(raw)
+          if(web && s?.op==='open') {
+            validate(s,webOpen,'macro.steps['+i+']')
+            if(s.url) checkUrl(s.url,'macro.steps['+i+']')
+            steps.push(s)
+            return
+          }
           validate(s,macroSchema.properties.steps.items,'macro.steps['+i+']')
           steps.push(compileStep(s,i))
         } catch(e) { errors.push(e) }
@@ -494,7 +606,15 @@ export function compileMacro(spec,options={}) {
     } else validate(spec,macroSchema,'macro')
     if(spec.shot && steps.length===maxSteps) invalid('macro.shot','Trailing shot exceeds '+maxSteps+' steps')
     if(spec.shot) steps.push(compileStep({op:'shot',...spec.shot},steps.length))
-    if(steps.some(s=>s.op==='filePick' && isCommitText(s.trigger))) invalid('macro.steps','Commit forbidden in file picker trigger')
+    const every=walk(steps)
+    if(every.length>maxSteps) invalid('macro.steps','Expected up to '+maxSteps+' steps with the nested ones')
+    if(every.some(s=>s.op==='filePick' && isCommitText(s.trigger))) invalid('macro.steps','Commit forbidden in file picker trigger')
+    if(web) {
+      const field=['window','pid','titlePattern'].find(k=>spec[k]!==undefined) ?? (spec.scope==='window' ? 'scope' : undefined)
+      if(field) invalid('macro.'+field,field+' names a desktop window. backend:"cdp" has its own page','UNSUPPORTED_BACKEND','Omit '+field+'.')
+      checkWeb(steps,'macro.steps')
+      if(spec.verify?.some(v=>v.type==='visual')) invalid('macro.verify','A visual check is not available with backend:"cdp"','UNSUPPORTED_BACKEND')
+    } else for(const field of ['headless','persistent']) if(spec[field]!==undefined) invalid('macro.'+field,field+' needs backend:"cdp"')
     if(spec.dismiss?.some(isCommitText)) invalid('macro.dismiss','Commit forbidden in dismiss')
     if(spec.autoStart!=null && options.autoStart!=null && spec.autoStart!==options.autoStart)
       invalid('macro.autoStart','Conflicting autoStart options')
@@ -664,7 +784,7 @@ function toggleMatches(view,{c,s}) {
 // find a target, and native input checks that control again before it acts.
 const suggests=s=>s.op==='scroll' || s.op==='key' && !s.target && !s.control ||
   ['click','hover'].includes(s.op) && ![s.target].flat().some(isCommitText)
-const complete=(ui,eligible=live)=>!ui.partial && !ui.controls.some(c=>c.truncated || !eligible(c))
+const complete=(ui,eligible=live)=>!incomplete(ui) && !ui.controls.some(c=>c.truncated || !eligible(c))
 const signature=ui=>JSON.stringify([ui.title,ui.controls.map(c=>[c.type,c.name,c.enabled,c.toggle,c.selected,c.value])])
 
 const dispatchRisk=r=>r.attempted || r.uncertain || r.sent || r.openAttempted || r.filePick?.attempted || r.filePick?.openAttempted
@@ -692,6 +812,9 @@ const webClass=/^(?:chrome_|cef|mozilla|ieframe|internet explorer|webview)/i
 const nativeApp=w=>!!processName(w) && !browserApp.test(processName(w)) && !webClass.test(w.className??'')
 // Only a scan that saw the whole window can show that something is not there.
 const cut=view=>!!(view.changed || view.timedOut || view.visibleCut || view.partial && view.visibleCut===undefined)
+// Weaker than cut: rows that are only offscreen, or in a frame that cannot be read, are missing
+// too. What is seen counts, but what is not seen proves nothing.
+const incomplete=view=>!!(cut(view) || view.partial || view.offscreenCut)
 const webDocument=(win,view)=>view.controls.some(c=>c.type==='Document' && !writableDocument(c,win))
 const nativeView=(win,view)=>!!view && nativeApp(win) && !cut(view) && !webDocument(win,view)
 // A spin box shows 40 as 40.0. That is the same number, but only a whole view of a native
@@ -726,40 +849,219 @@ function readsAs(line,label,whole=false) {
   return false
 }
 
+const halted=(code,message)=>Object.assign(Error(message),{code,halted:true})
+// The loop and the branch, for windows and for web pages alike. A model that cannot tell
+// is no answer, so nothing more runs on it.
+async function ask(test,h) {
+  const ok=await h.judge(test)
+  if(ok===null && test.type==='visual') throw Object.assign(halted('VISUAL_UNAVAILABLE',h.reason()??'unavailable'),{visualCheck:true})
+  return ok
+}
+async function runUntil(s,h) {
+  const seen=new Map(), {test}=s
+  // Unknown is not "not yet". The body could undo or repeat what is already done.
+  const met=async n=>{
+    const ok=await ask(test,h)
+    if(ok===true || ok===false) return ok
+    end(n,{uncertain:true})
+    throw halted('UNCERTAIN_TEST','This view cannot tell whether the test is met. Nothing more ran')
+  }
+  // Pixels outside the asked region can move while the UI tree stays the same.
+  const allowed=test.type==='visual' ? 3 : 1, repeats=()=>(seen.get(h.key(test))??0)>=allowed
+  const end=(n,extra)=>h.note({op:'until',iterations:n-1,...extra})
+  h.guarded(1)
+  try {
+    for(let n=1,sent=true;;n++) {
+      let ok=await met(n)
+      if(!ok && n>1 && sent && repeats()) {
+        // Give a slow app one more moment before calling it stuck.
+        await h.pause(400)
+        ok=await met(n)
+        if(!ok && repeats()) {
+          end(n,{stalled:true})
+          throw halted('UNTIL_STALLED','The screen repeats after '+(n-1)+' iterations and the test is still not met. Stopped')
+        }
+      }
+      if(ok) return end(n)
+      if(n>s.maxIterations) {
+        end(n,{exhausted:true})
+        throw halted('UNTIL_EXHAUSTED','The test is not met after '+s.maxIterations+' iterations')
+      }
+      // A pass that only waits or looks is a poll. The same screen is no stall then.
+      if(sent) seen.set(h.key(test),(seen.get(h.key(test))??0)+1)
+      const before=h.inputs()
+      await h.inside('body',s.body,s,n)
+      sent=h.inputs()>before
+    }
+  } finally { h.guarded(-1) }
+}
+async function runBranch(s,h,next) {
+  const ok=await ask(s.test,h)
+  if(ok!==true && ok!==false) throw halted('UNCERTAIN_TEST','This view cannot tell whether the test is met. Neither side ran')
+  const took=ok ? 'then' : s.else ? 'else' : undefined
+  h.note({op:'branch',took:took??'none'})
+  if(!took) return
+  const visual=Number(s.test.type==='visual')
+  h.guarded(visual)
+  try { await h.inside(took,s[took],next) }
+  finally { h.guarded(-visual) }
+}
+
+const redacted='[redacted]'
+// The text that a step types. A failure names the field and never repeats that text, whether
+// or not the field turned out to be a private one.
+const typesText=new Set(['fill','type','paste'])
+const typedValues=s=>(typesText.has(s?.op) ? [s.value,s.text] : s?.op==='fillForm' ? Object.values(s.fields??{}).map(v=>v?.value??v) : [])
+  .filter(v=>typeof v==='string' && v!=='')
+function suppliedValues(spec) {
+  try { return new Set(walk(spec.steps).flatMap(typedValues)) }
+  catch { return new Set() } // The compiler explains what is wrong with the steps.
+}
+const quoted=text=>text.replace(/[\\^$.*+?()[\]{}|\/]/g,'\\$&')
+// Take the typed texts out of a message. One of up to 7 characters only goes where it is a
+// whole word, and never if it is also a part of the label that the message is about.
+function withoutInput(text,values,labels=[]) {
+  const names=norm(labels.flat().filter(Boolean).join('\n'))
+  for(const value of [...values].sort((a,b)=>b.length-a.length)) {
+    if(value.trim().length<2 || value===redacted || names.includes(norm(value))) continue
+    if(value.length>7) text=text.replaceAll(value,redacted)
+    else text=text.replace(new RegExp('(?<![\\p{L}\\p{N}])'+quoted(value)+'(?![\\p{L}\\p{N}])','gu'),redacted)
+  }
+  return text
+}
+// The step without what it types. A check of a field states a typed text too.
+function hideInput(s,values) {
+  const safe={...s}
+  for(const k of ['value','text']) if(typeof safe[k]==='string' && (typesText.has(s.op) || s.type==='fieldEquals' || values.has(safe[k]))) safe[k]=redacted
+  if(safe.fields) safe.fields=Object.fromEntries(Object.entries(safe.fields).map(([k,v])=>
+    [k,typeof v==='boolean' ? v : v && typeof v==='object' ? {...v,value:redacted} : redacted]))
+  return safe
+}
+
+// ---- one dialog
+// Labels that leave a dialog without agreeing to anything.
+const declines=/^(?:no(?:[\s,.-]+(?:thanks|thank you|go back|cancel|not now|keep\b.*))?|(?:reject|decline|refuse|deny)(?: all| optional| all optional)?(?: cookies)?|(?:cancel|close|dismiss|skip|abort|go back|back)(?: (?:dialog|window|popup|message|banner|this|for now))?|not now|(?:maybe |remind me )?later|keep\b.*|[x\u00d7\u2715\u2716])$/iu
+// A notice about cookies speaks of sharing and withdrawing without being a confirmation.
+const speaksOfCommit=text=>isCommitText(/\b(?:cookies?|consent|privacy)\b/i.test(text) ? text.replace(/\b(?:share|send|post|submit|withdraw)\b/gi,'') : text)
+// A dialog about a commit has only one safe way out. "OK" would agree to it.
+function requireDecline(label,said) {
+  requireThat(!isCommitText(label),'Dismiss cannot press a commit')
+  requireThat(!said.some(speaksOfCommit) || declines.test(String(label).trim()),
+    'Dismiss cannot press "'+redactCodes(label)+'" in a dialog about a commit. Decline it, or click that label as a step of its own')
+}
+const boxOf=c=>c.rect??c.bounds??(Number.isFinite(c.x) && Number.isFinite(c.y) ? {x:c.x,y:c.y,w:0,h:0} : undefined)
+const holds=(box,c)=>{
+  const p=boxOf(c), x=p && p.x+p.w/2, y=p && p.y+p.h/2
+  return !!p && x>=box.x && x<=box.x+box.w && y>=box.y && y<=box.y+box.h
+}
+const encloses=(a,b)=>a.x<=b.x && a.y<=b.y && a.x+a.w>=b.x+b.w && a.y+a.h>=b.y+b.h
+const isDialog=c=>['Dialog','Window'].includes(c.type) || c.isDialog===true || ['dialog','alertdialog'].includes(norm(c.role))
+// The button of a banner without a container of its own is under or beside its text.
+function beside(a,b) {
+  const p=boxOf(a), q=boxOf(b)
+  if(!p || !q) return false
+  const gapX=Math.max(p.x-q.x-q.w,q.x-p.x-p.w,0), gapY=Math.max(p.y-q.y-q.h,q.y-p.y-p.h,0)
+  return gapY<=100 && gapX<=160 || gapY===0 && gapX<=900
+}
+// The one visible dialog that says "wanted", as {row,box}, or a banner without a container, as
+// {texts}. The window itself is no dialog. Two that lie side by side are two dialogs.
+function findDialog(rows,wanted,title) {
+  const says=c=>norm(titleOf(c)).includes(norm(wanted)), shown=rows.filter(c=>!c.offscreen && !secret(c))
+  const size=c=>{ const b=boxOf(c); return b?.w>0 && b.h>0 ? b.w*b.h : Infinity }
+  const boxes=shown.filter(c=>isDialog(c) && !(c.type==='Window' && norm(c.name)===norm(title))).sort((a,b)=>size(a)-size(b))
+  const texts=shown.filter(c=>!isDialog(c) && says(c)), named=boxes.filter(says)
+  const around=new Set(texts.map(c=>boxes.find(d=>size(d)<Infinity && holds(boxOf(d),c))).filter(Boolean))
+  const [row,...others]=named.length ? named : boxes.filter(c=>around.has(c))
+  if(row) {
+    requireThat(others.every(d=>size(row)<Infinity && size(d)<Infinity && encloses(boxOf(d),boxOf(row))),'Ambiguous dialog '+wanted)
+    return {row,box:size(row)<Infinity ? boxOf(row) : undefined}
+  }
+  // A link or button that repeats the word is no anchor beside a text that says it.
+  const passive=texts.filter(c=>!interactiveTypes.has(c.type)), anchors=passive.length ? passive : texts
+  if(!anchors.length) return
+  requireThat(anchors.every(c=>c===anchors[0] || beside(anchors[0],c)),'Ambiguous dialog '+wanted)
+  return {texts:anchors}
+}
+// The one control of a dialog with a wanted label. The first label that is there wins.
+function dialogTarget(rows,s,belongs) {
+  for(const target of [s.target].flat()) {
+    const hits=rows.filter(c=>!isDialog(c) && enabled(c) && [c.name,titleOf(c)].some(t=>norm(t)===norm(target)))
+    const own=hits.filter(belongs)
+    requireThat(own.length<2,'Ambiguous target '+target+' in dialog '+s.dialog)
+    if(own.length) return own[0]
+  }
+}
+
 // One active session per controller. A binding only breaks ties in a fresh window list.
 const sessionOwners=new WeakMap()
+// Visual checks never wait for a cold local model. One decider for each environment.
+const cloudDeciders=new WeakMap()
+function cloudDecider(env=process.env) {
+  if(!cloudDeciders.has(env)) cloudDeciders.set(env,createDecider({env,sendLocal:async()=>{ throw Error('Cloud only') }}))
+  return cloudDeciders.get(env)
+}
 
 export async function executeMacro(controller, session, spec, options = {}) {
+  if(spec?.backend==='cdp') return executeWebMacro(session,spec,options)
   const start=now()
   const out={ok:false,verified:false,session,window:spec?.window??null,title:'',stepsExecuted:0,
     uiaDirectHits:0,faraGroundCalls:0,playbookHits:0,autoScrolls:0,localSteps:[],repairs:0,controls:[],partial:true}
   const bindings=new Map(),variables=new Map()
-  const privateValues=new Set()
-  function safeError(message) {
+  const privateValues=new Set(), supplied=suppliedValues(spec)
+  function safeError(message,labels) {
     // A provider can echo both the new value and the previous UIA value.
     for(const c of ui?.controls??[]) if(c.value && privateField(c.name)) privateValues.add(c.value)
     let text=redactCard('error',String(message))
-    for(const value of privateValues) if(value && text.includes(value)) text=text.replaceAll(value,'[redacted]')
-    return text
+    for(const value of privateValues) if(value && text.includes(value)) text=text.replaceAll(value,redacted)
+    return withoutInput(text,supplied,labels)
   }
   const replay=jitHit(spec?.steps)
   if(replay) out.jitHit={...replay}
   let compiled,dismissals=0,dispatched=false,visualDepended=false
   // One lock per input that was not read back: {id,window,pid,control,field,state,web}.
   // A web lock is strict everywhere. So is one from a caller that gives no scope.
-  let locks=(Array.isArray(options.unverified) ? options.unverified : options.unverified===true ? [{web:true}] : [])
+  const given=(Array.isArray(options.unverified) ? options.unverified : options.unverified===true ? [{web:true}] : [])
     .map(l=>({id:crypto.randomUUID(),...l}))
+  // Input in the page of the Ghost Lane says nothing about a window, and the other way round.
+  const elsewhere=given.filter(l=>l.cdp)
+  let locks=given.filter(l=>!l.cdp)
   // proved holds the IDs of the locks whose own field a passing check has just read.
   let typed,proved=new Set(),lastInput,lastFrame=options.lastFrame
   // Fields that this step wrote to: {c,shared,ok}. ok means that the value was read back.
   let wrote=[]
   const needsText=v=>['textNear','anyTextIncludes'].includes(v?.type)
-  const includeText=spec?.includeText===true || (Array.isArray(spec?.verify) && spec.verify.some(needsText)) ||
-    (Array.isArray(spec?.steps) && spec.steps.some(s=>needsText(s) || needsText(s?.when?.check??s?.when) || needsText(s?.repeat?.until)))
+  let includeText=false
+  // Where the macro is inside until and branch: one entry per open block.
+  const trail=[]
+  // Open blocks in which a commit is refused even if only its live label shows that it is one.
+  let guardedBlocks=0
+  // The innermost step that failed inside a block, and the last step that ran.
+  let fault,lastLeaf
+  const stepNumber=()=>trail.length ? trail[0].index : index
+  const evidence=[], hints=replay && Array.isArray(options.jitBindings) ? options.jitBindings : []
+  // What a control is beside its label. A later replay can find it again after a rename.
+  function learn(s,c) {
+    if(options.jit && !trail.length && !s.reported && ['click','fill','toggle','select'].includes(s.op) && typeof s.target==='string' && c.automationId &&
+      norm(c.name)===norm(s.target) && !protectedValue(c) && !privateField(titleOf(c)))
+      evidence.push({step:index,type:c.type,automationId:c.automationId,scope:owner.scope??spec.scope??'page',label:s.target})
+  }
+  // Only a replay, only for a label that no control has any more, and never for a commit.
+  function heal(s) {
+    if(trail.length || incomplete(ui) || ui.brief || typeof s.target!=='string' || isCommitText(s.target)) return
+    const hint=hints.find(b=>b.step===index && norm(b.label)===norm(s.target))
+    // Every row counts, as a rival that is offscreen or disabled still makes the ID ambiguous.
+    const hit=hint && healBinding(hint,ui.controls,{scope:owner.scope??spec.scope??'page',partial:!!ui.partial})
+    // What the control is called now decides what it is, not what it was called back then.
+    if(!hit || !live(hit) || [hit.name,titleOf(hit)].some(isCommitText) || protectedValue(hit) || privateField(titleOf(hit)) ||
+      !score(hit,{...s,target:titleOf(hit)},live,owner)) return
+    ;(out.bound??=[]).push({step:index,requested:s.target,actual:titleOf(hit),source:'healed'})
+    return hit
+  }
   function report(s,c) {
     // A source marks a binding that is not a UIA name. JIT never learns one.
     if(s.target && !s.reported && norm(s.target)!==norm(c.name))
-      (out.bound??=[]).push({step:index,requested:s.target,actual:titleOf(c),...(titleOf(c)!==c.name && {source:'label'})})
+      (out.bound??=[]).push({step:stepNumber(),requested:s.target,actual:titleOf(c),...(titleOf(c)!==c.name && {source:'label'})})
+    learn(s,c)
     return c
   }
   let reader=options.reader
@@ -770,7 +1072,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
   // event. Every scan is live, except one that only inspects or suggests a target.
   const supportsFresh=controller.supportsV43!==false && !!actionSchema.properties.fresh
   let bypassMirror=spec?.fresh===true && supportsFresh
-  let owner,ui,client,host,signal,deadline,index,bindingIndex,dirty=false,resetPending=false,writeBarrier=0
+  let owner,ui,client,host,signal,deadline,index,bindingIndex,dirty=false,resetPending=false,writeBarrier=0,inputs=0,inputsAt=0
   // The windows of this process right before the first input of a step. Only listed if a
   // later step could continue in a popup that this input opens.
   let baseline,listed=false,follows=false,justListed
@@ -806,13 +1108,15 @@ export async function executeMacro(controller, session, spec, options = {}) {
   }
   async function send(actions,observation=false,packet) {
     guard()
-    const mutating=actions.some(a=>!['windows','state','ui','value','settle','wait','pageText','ocr','watch','findVisual','peek'].includes(a.op))
+    const mutating=actions.some(a=>!['windows','state','ui','value','settle','wait','waitStable','pageText','ocr','watch','findVisual','peek'].includes(a.op))
     const input=!!owner && actions.some(a=>inputOps.has(a.op))
     if(input) {
       await listWindows()
       guard()
       justListed=undefined
     }
+    // An answer about pixels ends with anything but another look at the same ones.
+    if(actions.some(a=>!['peek','windows','state'].includes(a.op))) sight.clear()
     const previous=dispatched
     if(mutating) dispatched=true
     if(packet) packet.sent=true
@@ -823,13 +1127,14 @@ export async function executeMacro(controller, session, spec, options = {}) {
     requireThat(r,'Missing native receipt')
     if(mutating && noDispatch(r)) dispatched=previous
     else if(input) {
+      inputs++
       owner.acted=true
       owner.opening={baseline}
     }
     const image=r.shot?.frame ? r.shot : [r.findVisual,...Array.isArray(r.results)?r.results:[]].findLast(x=>x?.frame && x.width)
     if(image && (r.shot || image.frame!==lastFrame?.frame)) {
       lastFrame={frame:image.frame,width:image.width,height:image.height,window:image.window??actions[0].window,
-        ...(Array.isArray(image.marks) && {marks:image.marks})}
+        ...(image.bounds && {bounds:image.bounds}),...(Array.isArray(image.marks) && {marks:image.marks})}
       if(image.frame!==out.shot?.frame) delete out.marks
     }
     const recovering=resetPending
@@ -1316,6 +1621,10 @@ export async function executeMacro(controller, session, spec, options = {}) {
         aliases.push([key,s.target,hit.name,s.role])
       return report(s,hit)
     }
+    if(!ties.length && hints.length) {
+      hit=heal(s)
+      if(hit) return hit
+    }
     if(!s.optional && !(s.visualFallback && unlisted(s))) {
       if(!ties.length && (s.op==='fill' || insertion(s)) && pool.some(c=>live(c) && !secret(c) &&
         (!s.target || norm(c.name)===norm(s.target)) && !editable(c,owner)))
@@ -1345,20 +1654,52 @@ export async function executeMacro(controller, session, spec, options = {}) {
   // A match covers only the words that carry the target, so "Order" can lie on
   // "Place Order". Read its whole line from the same image before any click.
   // Without a target, every line at that height must be free of commits.
-  async function confirmLine(target,{frame,y,h=0,width,height,text,fresh}) {
+  async function confirmLine(target,{frame,y,h=0,width,height,text,fresh,blank,onRead}) {
     const refuse='Commit requires an exact UIA label. '+(target===undefined ? 'That point' : 'The visual match for '+target)+' is on a line with a commit'
     requireThat(!isCommitText(text),refuse)
     const margin=Math.max(16,2*h), top=Math.max(0,y-margin)
     const strip=width>0 && height>top?{x:0,y:top,w:width,h:Math.min(height,y+margin)-top}:{}
     const {lines,partial}=(await run({op:'ocr',frame,...strip,...(fresh && {fresh})})).results?.[0]??{}
+    onRead?.()
     // The reader always returns every line. Anything else cannot clear a click.
     const readable=Array.isArray(lines) && partial!==true && lines.every(line=>typeof line?.text==='string')
     const labels=readable?lines.filter(line=>target===undefined ? line.text.trim() : readsAs(line.text,target)):[]
-    requireThat(labels.length,target===undefined ? 'Unverified prior fill. The line at that point is unreadable' : 'Unconfirmed visual match for '+target)
+    requireThat(labels.length || blank && readable,target===undefined ? 'Unverified prior fill. The line at that point is unreadable' : 'Unconfirmed visual match for '+target)
     requireThat(!labels.some(line=>isCommitText(line.text) || lines.some(other=>other!==line && wrapped(line,other))),refuse)
   }
   // The app can redraw on its own since the frame was taken, so read what is on screen now.
-  const confirmPoint=(frame,y)=>confirmLine(undefined,{frame,y,fresh:true,...(lastFrame?.frame===frame && {width:lastFrame.width,height:lastFrame.height})})
+  const confirmPoint=(frame,y,more)=>confirmLine(undefined,{frame,y,fresh:true,...(lastFrame?.frame===frame && {width:lastFrame.width,height:lastFrame.height}),...more})
+  // A model picked this place from a picture, and the label of a mark is as old as that
+  // picture. So ask UIA and OCR what is there now, whatever the mark was called. An icon has no
+  // text to read. Then a control that UIA names there must speak for it.
+  async function confirmChoice(frame,box) {
+    const refuse='Commit requires an exact UIA label. The place that the model chose is on a commit'
+    const {bounds:at,width,height}=lastFrame?.frame===frame ? lastFrame : {}
+    await scan()
+    const rows=ui.controls.filter(c=>!c.offscreen && !['Document','Window','Dialog'].includes(c.type) && hasLabel(titleOf(c)))
+    const commits=c=>[c.name,c.label].some(isCommitText)
+    // Without its place on screen the box can lie on any row.
+    const placed=at?.w>0 && at.h>0 && width>0 && height>0
+    const real=placed && {x:at.x+box.x*at.w/width,y:at.y+box.y*at.h/height,w:box.w*at.w/width,h:box.h*at.h/height}
+    const on=placed ? rows.filter(c=>{
+      const p=boxOf(c)
+      return p && p.x<=real.x+real.w && p.x+p.w>=real.x && p.y<=real.y+real.h && p.y+p.h>=real.y
+    }) : rows
+    // A pane or group around the whole toolbar says nothing about one button in it.
+    const small=placed ? on.filter(c=>interactiveTypes.has(c.type) || c.type==='Text' || (p=>p.w*p.h<=Math.max(9*real.w*real.h,10000))(boxOf(c))) : on
+    requireThat(!small.some(commits),refuse)
+    const lines=placed ? small.map(c=>({text:titleOf(c),bounds:boxOf(c)})) : []
+    requireThat(!lines.some(line=>lines.some(other=>other!==line && wrapped(line,other))),refuse)
+    const spoken=placed && !incomplete(ui) && small.some(c=>interactiveTypes.has(c.type))
+    let answered=false
+    try { await confirmPoint(frame,box.y+Math.floor(box.h/2),{h:Math.ceil((box.h/2+8)/2),blank:spoken,onRead:()=>{ answered=true }}) }
+    catch(e) {
+      guard()
+      // The real controller always answers. An older adapter can lack a text reader. Then a
+      // whole UIA view without a single commit has to do, and nothing less.
+      if(!legacy || answered || e.response || resetPending || incomplete(ui) || ui.controls.some(commits)) throw e
+    }
+  }
   // A popup that a step followed has a parent. A caller can also name a popup by its own ID.
   // While it is in front, the row of its owner names it, so look once before the first pixel input.
   async function inPopup() {
@@ -1396,7 +1737,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     }
     await confirmLine(s.target,hit)
     const source=typeof hit.source==='string' && hit.source || 'ocr'
-    ;(out.bound??=[]).push({step:index,requested:s.target,actual,source})
+    ;(out.bound??=[]).push({step:stepNumber(),requested:s.target,actual,source})
     await clickPoint(s,{frame:hit.frame,x:hit.x,y:hit.y})
     closeRequested=(!s.button || s.button==='left') && closeLabel.test(norm(s.target))
   }
@@ -1496,7 +1837,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       out.stepsExecuted+=actions.length-1
     }
   }
-  async function marked(s) {
+  async function marked(s,chosen=false) {
     const frame=frameOf(s,'A numbered mark')
     const box=framedIn(s,owner.window) && lastFrame.marks?.find(m=>m.id===s.mark)
     requireThat(box,'Unknown or stale mark. Take a new shot with som:true')
@@ -1511,9 +1852,32 @@ export async function executeMacro(controller, session, spec, options = {}) {
     }
     if(action.op==='drag') requireThat(inFrame({...action,x,y},lastFrame),'Drag leaves the frame')
     const guarded=await guardFrame(frame)
-    if(guarded || s.op==='click' && (locks.length || !hasLabel(box.label)))
+    if(chosen) await confirmChoice(frame,box)
+    else if(guarded || s.op==='click' && (locks.length || !hasLabel(box.label)))
       await clearEnds(frame,y,action.toY??y)
     await run({...action,window,frame})
+  }
+  // Several marks can look alike. Ask which one of them the caller means. Every
+  // label in the region is known, and one commit among them refuses them all.
+  async function pickMark(s) {
+    const frame=frameOf(s,'A visual choice'), [x,y,w,h]=s.region
+    requireThat(framedIn(s,owner.window),'A visual choice needs the current frame. Take a new shot with som:true')
+    // The model sees only the region, so it can only judge what lies in it with its whole box.
+    const all=lastFrame.marks??[], marks=all.filter(m=>m.x>=x && m.y>=y && m.x+m.w<=x+w && m.y+m.h<=y+h)
+    const touched=all.filter(m=>m.x<x+w && m.x+m.w>x && m.y<y+h && m.y+m.h>y)
+    requireThat(marks.length,(touched.length ? 'No numbered mark lies fully in that region. Use a larger one' : 'No numbered mark in that region')+'. Take a new shot with som:true')
+    requireThat(marks.length>1,'Only mark '+marks[0].id+' is in that region. Click it with mark')
+    requireThat(marks.length<=16,'Expected up to 16 marks in that region, found '+marks.length+'. Use a smaller region')
+    requireThat(!touched.some(m=>isCommitText(m.label)),'Commit requires an exact UIA label. That region has a commit in it')
+    if(!owner.app && cloudDecideEnabled(options.env)) await refreshTitle(owner)
+    const answer=await chooseCandidate({...visualInput(s,frame),ask:s.visual,
+      candidates:marks.map(({id,label,kind,x,y,w,h})=>({mark:id,name:label??kind,rect:{x,y,w,h}}))})
+    visualAnswer(answer)
+    const mark=marks[answer.index]
+    requireThat(answer.ok && mark,'No mark chosen')
+    ;(out.bound??=[]).push({step:stepNumber(),requested:s.visual,actual:mark.label??mark.kind??'mark '+mark.id,source:'visual'})
+    const {op,button,count,double,hold}=s
+    await marked({op,mark:mark.id,frame,...(button && {button}),...(count && {count}),...(double!==undefined && {double}),...(hold && {hold})},true)
   }
   // By label, both ends come from UIA rows or both from one OCR image. By x and y
   // they come from the latest frame. Nothing is sent until both ends are known.
@@ -1556,7 +1920,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       await confirmLine(target,{...hit,frame:image.frame,width:image.width,height:image.height})
       points.push({x:hit.x,y:hit.y,requested:target,actual})
     }
-    for(const {requested,actual} of points) (out.bound??=[]).push({step:index,requested,actual,source:'ocr'})
+    for(const {requested,actual} of points) (out.bound??=[]).push({step:stepNumber(),requested,actual,source:'ocr'})
     return move(points[0],points[1] ? {toX:points[1].x,toY:points[1].y} : by(points[0]),image.frame)
   }
 
@@ -1592,6 +1956,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       if(s.optional) return false
       throw Error('Visual click failed: '+e.message)
     }
+    await confirmChoice(shot.frame,{...point,w:0,h:0})
     await clickPoint(s,{frame:shot.frame,...point})
   }
 
@@ -1633,13 +1998,32 @@ export async function executeMacro(controller, session, spec, options = {}) {
     requireThat(result?.ok!==false && result?.set!==false,'Native setValue failed')
     return true
   }
+  // An option can commit just like a button. It needs its exact visible label and the same gates.
+  function allowOption(label,s) {
+    if(!isCommitText(label)) return
+    requireThat(norm(label)===norm(s.option) && !s.repeat && !guardedBlocks && (s.when?.check??s.when)?.type!=='visual' && !visualDepended,
+      'Commit cannot be selected without its exact label, or in repeat, until or a visual branch')
+    requireThat(!commitBlocked(),'Commit blocked by unverified input. Verify with assert fieldEquals before committing.')
+  }
+  // The helper resolves a label to an item by itself, so look at what is known about it before
+  // and check what it chose after.
+  async function selectItem(s,c) {
+    allowOption(s.option,s)
+    if(ui) for(const {c:row} of candidates(ui.controls,{target:s.option,exact:s.exact},fresh))
+      if(['ListItem','DataItem','TreeItem','MenuItem','RadioButton'].includes(row.type)) allowOption(row.name,s)
+    const exact=s.exact || isCommitText(s.option)
+    const r=await native({op:'selectItem',window:owner.window,control:c.control,option:s.option,...(exact && {exact:true})})
+    if(!r) return
+    dirty=true
+    const {selected}=r.results?.[0]??{}
+    if(typeof selected==='string' && isCommitText(selected) && norm(selected)!==norm(s.option))
+      throw Object.assign(Error('A commit option was selected that this step does not name'),{response:{...r,attempted:true,uncertain:true}})
+    return r
+  }
   // Undefined means that nothing was dispatched.
   async function trySelect(s,c) {
-    try {
-      const r=await native({op:'selectItem',window:owner.window,control:c.control,option:s.option,...(s.exact && {exact:true})})
-      if(r) dirty=true
-      return r
-    } catch(e) {
+    try { return await selectItem(s,c) }
+    catch(e) {
       guard()
       if(e.response && noDispatch(e.response)) return
       dirty=true
@@ -1689,7 +2073,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       if(s.op==='select') item.noRepair=true
       else if(s.op==='toggle') {
         item.ok=state(c)===s.desired
-        requireThat(!s.repeat || !isCommitText(c.name),'Commit cannot be repeated')
+        requireThat(!s.repeat && !guardedBlocks || !isCommitText(c.name),'Commit cannot be repeated')
         if(state(c)!==s.desired) {
           toggled=true
           item.c=await clickBatch(win,c,undefined,false,s.desired)
@@ -1713,6 +2097,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       if(next.op==='select') {
         // Settle after a toggle first. A refused selection is retried from a fresh view.
         if(toggled) break
+        if(isCommitText(next.option)) break // Its gates need the fills before it read back first.
         if(!chosen(hits[0].c,next.option)) {
           const risk=note({c:hits[0].c})
           selected=!!await trySelect(next,hits[0].c)
@@ -1724,6 +2109,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       s=next
       c=hits[0].c
       out.uiaDirectHits++
+      learn(s,c)
     }
     const last=index
     // If the settled view was cut short before it reached every edited field with its
@@ -1896,22 +2282,26 @@ export async function executeMacro(controller, session, spec, options = {}) {
     },timeout,'Open dialog did not close')
     await recoverOwner()
   }
-  async function visualCheck(v) {
-    guard()
-    // A negative condition can also decide which later steps run.
-    visualDepended=true
-    const {window}=owner, frame=lastFrame?.window===window ? lastFrame.frame : undefined
-    // No cloud settings, credentials or classifier callbacks come from the macro.
-    if(!owner.app && cloudDecideEnabled(options.env)) await refreshTitle(owner)
-    const answer=await evaluateVisualCheck({
-      run:action=>{
+  // The crop that the last visual question was about, so a loop can tell whether it changed.
+  let cropKey
+  // No cloud settings, credentials or classifier callbacks come from the macro.
+  function visualInput(v,frame=lastFrame?.window===owner.window ? lastFrame.frame : undefined) {
+    const {window}=owner
+    return {
+      run:async action=>{
         requireThat(!out.displayReset && owner.window===window,'Visual check lost its window')
-        return run(action)
+        const r=await run(action)
+        if(r.peek?.data) cropKey=createHash('sha256').update(r.peek.data).digest('hex')
+        return r
       },
-      window,frame,app:owner.app,ui,question:v.value,region:v.region,options:v.options,
+      window,frame,app:owner.app,ui,region:v.region,
       timeoutMs:Math.max(1,Math.min(v.ms??1500,30000,Math.floor(deadline-now()))),
       signal,env:options.env,decider:options.visualDecider
-    })
+    }
+  }
+  function visualAnswer(answer) {
+    // A negative condition can also decide which later steps run.
+    visualDepended=true
     guard()
     if(out.displayReset) throw resetError()
     out.visual=answer
@@ -1919,8 +2309,64 @@ export async function executeMacro(controller, session, spec, options = {}) {
       throw Object.assign(Error(answer.reason),{code:'VISUAL_UNAVAILABLE',visualCheck:true})
     return answer.ok
   }
+  // Answers about pixels that nothing has touched since, by question.
+  const sight=new Map(), sightKey=v=>JSON.stringify([v.region,v.value,v.options])
+  async function visualCheck(v) {
+    guard()
+    visualDepended=true
+    if(!owner.app && cloudDecideEnabled(options.env)) await refreshTitle(owner)
+    const answer=sight.get(sightKey(v))??await evaluateVisualCheck({...visualInput(v),question:v.value,options:v.options})
+    return visualAnswer(answer)
+  }
+  // Questions about one region share one capture and one request, up to 8 at a time. Each one
+  // still passes every privacy check of its own, and one that is refused does not hold up the rest.
+  async function lookTogether(checks) {
+    const groups=[]
+    for(const v of checks) {
+      const last=groups.at(-1)
+      if(v.type!=='visual') groups.push([])
+      else if(sight.has(sightKey(v)) || last?.some(o=>sightKey(o)===sightKey(v))) continue
+      else if(last?.length && last.length<8 && JSON.stringify(last[0].region)===JSON.stringify(v.region)) last.push(v)
+      else groups.push([v])
+    }
+    for(const group of groups.filter(g=>g.length>1)) {
+      guard()
+      visualDepended=true
+      if(!owner.app && cloudDecideEnabled(options.env)) await refreshTitle(owner)
+      const input=visualInput(group[0]), queue=[]
+      const decide=typeof input.decider==='function' ? input.decider : (input.decider??cloudDecider(options.env)).check
+      let capture, open=group.length
+      const arrive=async()=>{
+        if(--open || !queue.length) return
+        try {
+          // The check with the least time left sets the limit for all of them.
+          const r=await decide({...queue[0].request,questions:queue.map(({request},i)=>({...request.questions[0],id:'q'+i})),
+            budgetMs:Math.max(1,Math.floor(Math.min(deadline,...queue.map(q=>q.until))-now()))})
+          queue.forEach((q,i)=>q.resolve({answers:[r?.answers?.[i]]}))
+        } catch(e) { for(const q of queue) q.reject(e) }
+      }
+      const answers=await Promise.all(group.map(async v=>{
+        let asked=false
+        const own=visualInput(v), until=now()+own.timeoutMs
+        const answer=await evaluateVisualCheck({...own,question:v.value,options:v.options,run:action=>capture??=input.run(action),
+          decider:request=>new Promise((resolve,reject)=>{
+            asked=true
+            queue.push({request,resolve,reject,until})
+            void arrive()
+          })})
+        if(!asked) void arrive()
+        return answer
+      }))
+      guard()
+      if(out.displayReset) throw resetError()
+      group.forEach((v,i)=>sight.set(sightKey(v),answers[i]))
+    }
+  }
+  // True, false, or null if this view cannot tell. A caller that needs a yes treats null as no.
   async function check(v,attempt) {
     if(v.type==='visual') return visualCheck(v)
+    const no=()=>incomplete(ui) || ui.brief ? null : false
+    const named=t=>ui.controls.some(c=>norm(c.name)===norm(t))
     const contains=t=>norm(t).includes(norm(v.value))
     const rows=ui.controls.filter(c=>live(c) && !secret(c))
     const matches=rows.filter(c=>norm(c.name)===norm(v.type==='fieldEquals'?v.name:v.value))
@@ -1929,9 +2375,11 @@ export async function executeMacro(controller, session, spec, options = {}) {
         if(owner.cachedTitle) ui.title=await refreshTitle(owner)
         return contains(ui.title)
       case 'controlExists': return matches.some(c=>!c.truncated) ||
-        ui.controls.some(c=>enabled(c,offscreen) && !c.truncated && norm(c.name)===norm(v.value))
-      case 'controlAbsent': return complete(ui,fresh) && !ui.controls.some(c=>norm(c.name)===norm(v.value))
-      case 'textNear': return nearby(ui.controls.filter(c=>fresh(c) && !secret(c)),v.name,v.value)
+        ui.controls.some(c=>enabled(c,offscreen) && !c.truncated && norm(c.name)===norm(v.value)) ||
+        (named(v.value) || ui.controls.some(c=>c.truncated && norm(c.name) && norm(v.value).startsWith(norm(c.name).replace(/(?:\.{3}|…)$/,''))) ? null : no())
+      case 'controlAbsent': return named(v.value) ? false : complete(ui,fresh) || null
+      case 'textNear': return nearby(ui.controls.filter(c=>fresh(c) && !secret(c)),v.name,v.value) ||
+        (ui.controls.filter(c=>norm(c.name)===norm(v.name)).length>1 ? null : no())
       case 'fieldEquals': {
         let fields
         if(v.control) fields=[bindings.get(v.control)].map(c=>c && relocate(ui,c,fresh)).filter(c=>c && !c.truncated && field(c,owner) &&
@@ -1943,48 +2391,72 @@ export async function executeMacro(controller, session, spec, options = {}) {
         }
         if(fields.length===2 && fields.some(c=>c.type==='ComboBox') && fields.some(c=>c.type==='Edit'))
           fields=fields.filter(c=>c.type==='Edit')
-        if(fields.length!==1 || protectedValue(fields[0])) return false
+        if(fields.length!==1 || protectedValue(fields[0])) return null
         let [c]=fields
         if(offscreen(c) && (typeof c.value!=='string' || !c.value || c.valueCut)) {
           // Conditions stay observational. An assertion may scroll once across all polls.
-          if(!attempt || attempt.scroll) return false
+          if(!attempt || attempt.scroll) return null
           attempt.scroll='pending'
           c=await reveal(c)
           attempt.scroll='done'
-          if(!c || !enabled(c) || c.truncated || protectedValue(c) || !field(c,owner)) return false
+          if(!c || !enabled(c) || c.truncated || protectedValue(c) || !field(c,owner)) return null
         }
         const value=await read(ui,c)
-        const equal=value!=='[redacted]' && (fieldMatches(v.value,value,v.format) || !v.format && sameNumber(owner,ui,c,v.value,value))
+        if(value==='[redacted]') return null
+        const equal=(fieldMatches(v.value,value,v.format) || !v.format && sameNumber(owner,ui,c,v.value,value))
         if(equal && attempt) prove(c,!v.control && !norm(c.name))
-        return equal
+        // Another field of that name can be among the rows that are missing.
+        return equal || (v.control ? false : no())
       }
-      case 'anyTextIncludes':
+      case 'anyTextIncludes': {
         if(ui.controls.some(c=>fresh(c) && !secret(c) && (contains(c.name) || contains(c.value)))) return true
+        let unread=false
         for(const c of rows) {
           if(!field(c,owner) || (c.value!=null && !c.valueCut)) continue
-          try { if(contains(await read(ui,c))) return true } catch(e) { guard(); if(resetPending || e.code==='DISPLAY_RESET') throw e }
+          try { if(contains(await read(ui,c))) return true } catch(e) { guard(); if(resetPending || e.code==='DISPLAY_RESET') throw e; unread=true }
         }
-        return false
+        return unread ? null : no()
+      }
     }
   }
-  async function verify(checks) {
-    const failures=[]
+  // Judge the condition of until or branch on a live view. Null keeps the reason of a visual check in out.visual.
+  async function judge(v) {
+    await scan()
+    sight.clear()
+    try { return await check(v) }
+    catch(e) {
+      guard()
+      if(resetPending || e.code==='DISPLAY_RESET' || !e.visualCheck && !/^(?:UIA value unavailable|Password read-back refused)$/.test(e.message)) throw e
+      return null
+    }
+  }
+  async function verify(checks,ahead=[]) {
+    const failures=[], seen=[]
     proved=new Set()
-    for(const v of checks) {
+    for(const [i,v] of checks.entries()) {
       guard()
       const attempt={}
+      if(v.type!=='visual') sight.clear()
+      else if(!sight.has(sightKey(v))) {
+        // Ask together only what comes in one run from here. A check in between can poll or
+        // scroll, so nothing behind it is asked before it has passed.
+        const stop=checks.findIndex((c,j)=>j>i && c.type!=='visual'), batch=stop<0 ? [...checks.slice(i),...ahead] : checks.slice(i,stop)
+        if(batch.length>1) await lookTogether(batch)
+      }
       try {
         if(!await check(v,attempt)) {
           if(!v.ms || v.type==='visual') failures.push(safeCheck(v))
           else await poll(async end=>{ await scan(owner,true,false,end); return check(v,attempt) },v.ms,'Assertion timeout')
         }
+        if(v.type==='visual') seen.push(out.visual)
       }
       catch(e) {
         guard()
         if(v.type==='visual' || attempt.scroll==='pending' || resetPending || e.code==='DISPLAY_RESET') throw e
-        failures.push({...safeCheck(v),reason:safeError(e.message)})
+        failures.push({...safeCheck(v),reason:safeError(e.message,[v.name])})
       }
     }
+    if(seen.length>1) out.visual=seen
     if(failures.length) {
       out.failedChecks=failures
       throw Error('Verification failed: '+failures.map(v=>v.type).join(', '))
@@ -1992,19 +2464,20 @@ export async function executeMacro(controller, session, spec, options = {}) {
     locks=locks.filter(l=>!proved.has(l.id))
   }
   function safeCheck(v) {
-    const safe={...v}
+    const safe=hideInput(v,supplied)
+    // A failed until or branch names its test. Its own steps are in the request.
+    if(reactive(v)) for(const k of ['body','then','else']) delete safe[k]
+    if(v.test) safe.test=safeCheck(v.test)
+    if(v.checks) safe.checks=v.checks.map(safeCheck)
     if(v.when) safe.when=v.when.check?{check:safeCheck(v.when.check)}:safeCheck(v.when)
     if(v.repeat) safe.repeat={...v.repeat,until:safeCheck(v.repeat.until)}
-    if(v.fields) safe.fields=Object.fromEntries(Object.entries(v.fields).map(([name,input])=>{
-      const field=safeCheck({name,value:input.value??input})
-      return [name,typeof input==='object'?{...input,value:field.value}:field.value]
-    }))
+    for(const [name,input] of Object.entries(v.fields??{})) safeCheck({name,value:input?.value??input}) // Remembers the private ones.
     const targets=[v.target??v.name??titleOf(bindings.get(v.control)??{})].flat()
     const hidden=/password/i.test(v.name) || targets.some(privateField) ||
       ui?.controls.some(c=>protectedValue(c) && targets.some(t=>norm(t)===norm(titleOf(c))))
     for(const key of ['value','text','option']) if(typeof v[key]==='string') {
       if(hidden) privateValues.add(v[key])
-      safe[key]=hidden || privateValues.has(v[key])?'[redacted]':redactCard(key,v[key])
+      safe[key]=hidden || safe[key]===redacted || privateValues.has(v[key]) ? redacted : redactCard(key,v[key])
     }
     return safe
   }
@@ -2025,8 +2498,10 @@ export async function executeMacro(controller, session, spec, options = {}) {
     for(;i<steps.length;i++) {
       const s=steps[i], switches=switchesOwner(s)
       bindingIndex=i
-      if(!pixel(s) && !switches) await bind(s,s.control)
-      for(const v of checksOf(s)) await bind(v,v.control)
+      for(const n of walk([s])) {
+        if(!pixel(n) && !switches) await bind(n,n.control)
+        for(const v of checksOf(n)) await bind(v,v.control)
+      }
       if(switches) break
     }
     bindingIndex=undefined
@@ -2118,8 +2593,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
   }
   async function select(s,opener) {
     const {window,pid}=owner, timeout=s.ms??2500
-    if(await native({op:'selectItem',window,control:opener.control,option:s.option,...(s.exact && {exact:true})})) {
-      dirty=true
+    if(await selectItem(s,opener)) {
       await settle('click')
       return
     }
@@ -2164,7 +2638,8 @@ export async function executeMacro(controller, session, spec, options = {}) {
       return false
     }
     try {
-      requireThat(!isCommitText(found.c.name),'Commit cannot be selected')
+      requireThat(!isCommitText(found.c.name) || !found.c.truncated,'Commit cannot be selected without its exact label')
+      for(const label of [found.c.name,titleOf(found.c)]) allowOption(label,s)
       await clickBatch(found.win,found.c)
     } catch(e) {
       guard()
@@ -2256,7 +2731,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     const rows=Object.entries(s.fields).map(([target,input],order)=>{
       const toggle=typeof input==='boolean'
       const value=toggle?input:substitute(input.value??input)
-      requireThat(!s.repeat || !hasLineBreak(value),'Multiline fill forbidden in repeat')
+      requireThat(!s.repeat && !guardedBlocks || !hasLineBreak(value),'Multiline fill forbidden in repeat')
       const choices=[]
       const exact=ui.controls.filter(c=>clean(titleOf(c))===clean(target) && (toggle ?
         ['RadioButton','CheckBox'].includes(c.type) : field(c,owner)))
@@ -2274,7 +2749,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
         if(!norm(c.name) && name!==clean(target)) continue
         const weight=Math.max(score({...c,name},{op,target:clean(target)},fresh,owner),
           usable(c)?synonym(meanings.get(c),wanted):0)
-        if(weight<0.6 || !clean(target) || !name || toggle && isCommitText(c.name) && (s.repeat || norm(c.name)!==norm(target))) continue
+        if(weight<0.6 || !clean(target) || !name || toggle && isCommitText(c.name) && (s.repeat || guardedBlocks || norm(c.name)!==norm(target))) continue
         choices.push({c,weight,step:{op,target:titleOf(c),role:c.type,exact:true,reported:true,
           ...(toggle?{desired:value}:op==='select'?{option:value}:{value,format:input.format})}})
       }
@@ -2306,10 +2781,10 @@ export async function executeMacro(controller, session, spec, options = {}) {
     }
     plan.forEach(({step,c},i)=>{
       if(clean(rows[i].target)!==clean(c.name)) report(rows[i],c)
-      if(step.op==='fill') compileStep(step,index)
+      if(step.op==='fill') { supplied.add(step.value); compileStep(step,index) }
       if(step.op==='select') {
         validate(step.option,optionLabel,'option')
-        requireThat(!isCommitText(step.target) && !isCommitText(step.option),'Commit cannot be selected')
+        requireThat(!isCommitText(step.target),'Commit cannot be selected')
       }
       requireThat(candidates(ui.controls,step,fresh).length===1,'Ambiguous form binding')
     })
@@ -2389,7 +2864,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
   // is gone and the parent is enabled, in front and has no other popup.
   async function leavePopup(e) {
     if(!owner?.parent || !owner.acted || resetPending || out.stopped ||
-      !(['key','click','select','toggle','local'].includes(lastInput?.op) || lastInput?.enter)) return false
+      !(['key','click','select','toggle','local','dismiss'].includes(lastInput?.op) || lastInput?.enter)) return false
     const end=Math.min(deadline,now()+1500)
     try {
       for(;;) {
@@ -2429,11 +2904,11 @@ export async function executeMacro(controller, session, spec, options = {}) {
   // word with those, then what accepts input. Rows near a better match come first. Keep document order.
   function failureRows(rows) {
     if(rows.length<=failureLimit) return rows
-    const s=index===undefined ? undefined : compiled?.steps[index]
+    const s=index===undefined ? undefined : fault?.step??compiled?.steps[index]
     const bound=s?.control && bindings.get(s.control), own=bound && identify(ui,bound,fresh)
     const asked=v=>v ? [v.name,...['fieldEquals','titleIncludes'].includes(v.type) ? [] : [v.value]] : []
     const labels=[s?.target,s?.op==='drag' ? s.value : undefined,s?.option,s?.trigger,bound && titleOf(bound),Object.keys(s?.fields??{}),
-      ...[...s ? [s.op==='assert' ? s : undefined,...checksOf(s)] : [],...out.failedChecks??[]].map(asked)].flat().filter(t=>typeof t==='string').map(norm).filter(Boolean)
+      ...[...s ? [s.op==='assert' && !s.checks ? s : undefined,...checksOf(s)] : [],...out.failedChecks??[]].map(asked)].flat().filter(t=>typeof t==='string').map(norm).filter(Boolean)
     const words=t=>(t.match(/[\p{L}\p{N}]{3,}/gu)??[]), wanted=new Set(labels.flatMap(words))
     const ranks=rows.map(c=>{
       const name=norm(titleOf(c))
@@ -2469,15 +2944,123 @@ export async function executeMacro(controller, session, spec, options = {}) {
     }
   }
   let closeRequested=false
-  async function step(s,steps,grouped=false) {
+  // The check after the last input was left to the settled shot that comes next.
+  let settleOwed
+  // How long the native side watches for the pixels to settle. It never outlasts the macro.
+  function stillFor(s,quiet,limit) {
+    const max=Math.min(s[limit]??2500,Math.floor(deadline-now()))
+    requireThat(max>=100 && max>(s[quiet]??140),'Settling exceeds macro deadline')
+    return {...(s[quiet]!==undefined && {[quiet]:s[quiet]}),[limit]:max,...(s.minChangeMs!==undefined && {minChangeMs:s.minChangeMs})}
+  }
+  // Visual asserts that come right after this one, about the same pixels.
+  function assertsAhead(steps) {
+    const ahead=[]
+    for(let i=index+1;steps?.[i]?.op==='assert' && !steps[i].when && !steps[i].repeat && ahead.length<16;i++) {
+      const checks=steps[i].checks??[steps[i]]
+      if(!checks.every(v=>v.type==='visual')) break
+      ahead.push(...checks)
+    }
+    return ahead
+  }
+  // Run the steps inside until or branch. A failure keeps the innermost step as its place.
+  async function runInside(name,steps,after,iteration) {
+    const outer=index
+    trail.push({index:outer,name,iteration})
+    try { await runBlock(steps,after) }
+    catch(e) {
+      fault??={step:steps[index],path:trail.reduce((path,t,i)=>path+'['+t.index+'].'+t.name,'steps')+'['+index+']',
+        ...(iteration && {iteration})}
+      throw Object.assign(e,{inside:true})
+    } finally {
+      trail.pop()
+      index=outer
+    }
+  }
+  const noteBlock=row=>{ if((out.blocks??=[]).length<20) out.blocks.push({step:stepNumber(),...row}) }
+  // Everything that a step can change on screen, so also scroll positions and values.
+  const screenKey=v=>createHash('sha256').update(JSON.stringify([ui.title,owner.window,v.type==='visual' ? cropKey : null,
+    ui.controls.map(c=>[c.type,c.name,c.enabled,c.toggle,c.selected,c.value,!!c.offscreen,c.x,c.y])])).digest('hex')
+  const control={
+    judge,key:screenKey,note:noteBlock,inside:runInside,inputs:()=>inputs,reason:()=>out.visual?.reason,
+    pause:ms=>delay(Math.min(ms,Math.max(1,deadline-now())),undefined,{signal}),
+    guarded:by=>{ guardedBlocks+=by }
+  }
+  // Close one dialog or banner. Without it there is nothing to do, so this never clicks twice.
+  async function dismiss(s) {
+    const title=()=>norm(ui.title)===norm(s.dialog) || (owner.parent || owner.className==='#32770') && norm(ui.title).includes(norm(s.dialog))
+    const shown=()=>title() || ui.controls.some(c=>live(c) && !secret(c) && norm(titleOf(c)).includes(norm(s.dialog)))
+    if(ui.mirrorHit || ui.brief) await scan()
+    if(!shown()) return false
+    // The dialog is this window, one in it, or a banner that is only a text with a button.
+    const whole=title(), rows=ui.controls.filter(live), dialog=whole ? undefined : findDialog(rows,s.dialog,ui.title)
+    const {row,box,texts}=dialog??{}
+    requireThat(whole || box || texts,'Cannot tell which controls belong to the dialog '+s.dialog)
+    const member=d=>whole || (box ? d!==row && holds(box,d) : texts.some(t=>t===d || beside(t,d)))
+    const c=dialogTarget(rows,s,member)
+    requireThat(c,'Missing target '+[s.target].flat().join(' or ')+' in dialog '+s.dialog)
+    requireThat(!c.truncated,'Dismiss needs a whole label')
+    requireDecline(titleOf(c),[c.name,...(whole ? [ui.title] : row ? [titleOf(row)] : []),...rows.filter(d=>!secret(d) && member(d)).map(titleOf)])
+    requireThat(!visualDepended || hasLabel(c.name),'A visual check cannot authorize an opaque press')
+    report({op:'dismiss',target:[s.target].flat().find(t=>[c.name,titleOf(c)].some(n=>norm(n)===norm(t)))},c)
+    out.uiaDirectHits++
+    const {window,pid}=owner
+    // The dialog itself, not just its button, has to be gone.
+    const open=()=>whole ? title() : row ? ui.controls.some(d=>live(d) && isDialog(d) && (norm(row.name) ? norm(d.name)===norm(row.name) : sameBox(d,row))) :
+      ui.controls.some(d=>live(d) && texts.some(t=>t.type===d.type && norm(titleOf(t))===norm(titleOf(d))))
+    let unsure=false
+    await clickBatch(owner,c)
+    lastInput=s
+    closeRequested=true
+    try {
+      await poll(async end=>{
+        await scan(owner,true,false,end)
+        // Rows that are only offscreen cannot be a dialog that is in view.
+        unsure=cut(ui) || ui.brief || ui.partial && !ui.offscreenCut
+        return !open() && !unsure
+      },s.ms??2500,'The dialog is still open after one click on '+c.name)
+      closeRequested=false
+    } catch(e) {
+      guard()
+      if(resetPending) throw e
+      if(unsure && !open()) throw Object.assign(Error('This view is incomplete, so nothing shows that the dialog closed after one click on '+c.name),{uncertain:true})
+      // The dialog was its own window. The main loop goes back to its parent once it is gone.
+      if(!whole || !windowUnavailable.test(e.message) && !focusTransition.test(e.message)) throw e
+      await poll(async()=>{
+        const r=await send([{op:'windows',...(pid && {pid})}],true)
+        return Array.isArray(r.results?.[0]) && !r.results[0].some(w=>w.window===window)
+      },1500,'The dialog is still open after one click on '+c.name)
+      dirty=true
+    }
+  }
+  async function step(s,steps,grouped=false,after) {
     const {window}=owner
+    if(s.op==='until') return runUntil(s,control)
+    if(s.op==='branch') return runBranch(s,control,after)
     if(s.op==='ink') out.inkCompleted=0
     if(visualDepended) requireThat(!opaquePress(s),'A visual check cannot authorize an opaque press')
     if(s.op==='shot') {
       const {x,y,w,h,png,max=png?undefined:1024,copyToClipboard}=s
-      ui=undefined
-      const r=await run({op:'shot',...(x===undefined ? {window,crop:s.crop??'client'} : {x,y,w,h}),
+      const calm=s.settle ? stillFor(s,'settleMs','maxSettleMs') : {}
+      const owed=settleOwed
+      settleOwed=ui=undefined
+      dirty=false
+      const take=()=>run({op:'shot',...(s.settle && {settle:true,...calm}),...(x===undefined ? {window,crop:s.crop??'client'} : {x,y,w,h}),
         ...(max && {max}),...(png && {png}),...(copyToClipboard && {copyToClipboard}),...(s.grid && {grid:true}),...(s.marks && {marks:true}),...(s.som && {som:true}),...(s.quality && {quality:s.quality})})
+      let r
+      try { r=await take() }
+      catch(e) { guard(); if(!owed || resetPending || e.code==='DISPLAY_RESET') throw e }
+      // The picture stands in for the check after the last input only if this very window was in
+      // front, uncovered and at rest. Otherwise that check is still due, and it finds a popup.
+      if(owed) {
+        const same=r?.shot?.window===window && r.foreground===window && (r.shot.pid==null || !owner.pid || r.shot.pid===owner.pid)
+        if(!same || r.shot.settle?.settled!==true) {
+          dirty=true
+          await settle('click')
+          if(!same) r=await take()
+          ui=undefined
+          dirty=false
+        }
+      }
       requireThat(r.shot,'Missing screenshot')
       out.shot=r.shot
       if(s.som) {
@@ -2494,8 +3077,9 @@ export async function executeMacro(controller, session, spec, options = {}) {
       return
     }
     if(pixel(s)) {
-      if(s.mark || s.op==='drag' || s.op==='stroke' || s.op==='ink') {
-        await (s.mark ? marked(s) : draw(s,steps))
+      if(s.mark || picks(s) || s.op==='drag' || s.op==='stroke' || s.op==='ink') {
+        if(picks(s) && (!ui || dirty)) await scan()
+        await (picks(s) ? pickMark(s) : s.mark ? marked(s) : draw(s,steps))
         if(s.op==='ink') delete out.inkCompleted
         ui=undefined
         dirty=false
@@ -2527,15 +3111,28 @@ export async function executeMacro(controller, session, spec, options = {}) {
       ui=undefined
       return
     }
-    if(s.op==='wait') {
-      requireThat(now()+s.ms<=deadline,'Wait exceeds macro deadline')
+    if(s.op==='wait' || s.op==='waitStable') {
+      const still=s.op==='waitStable'
+      requireThat(still || now()+s.ms<=deadline,'Wait exceeds macro deadline')
+      const wait=still ? {op:s.op,window,...stillFor(s,'stableMs','maxMs')} : {op:s.op,ms:s.ms}
+      const pause=async(...more)=>{
+        let r
+        try { r=await run(wait,...more) }
+        catch(e) {
+          if(still && e.response && noDispatch(e.response) && unsupported.test(e.message)) throw Error('waitStable needs Slop.exe 6.1.0 or later. Use waitFor instead')
+          throw e
+        }
+        // It says whether the pixels settled. Moving content never does, and that is no failure.
+        if(still) out.waitStable=r.results?.[0]
+        return r
+      }
       const next=steps?.[index+1]
       if(typed || !pixel(next) || next.when) {
-        await run({op:'wait',ms:s.ms})
+        await pause()
         return scan(owner,false)
       }
       // A pixel step reads the screen itself. Only prove the window, without a UIA walk.
-      const {results,foreground}=await run({op:'wait',ms:s.ms},{op:'state',window}), st=results.at(-1)
+      const {results,foreground}=await pause({op:'state',window}), st=results.at(-1)
       if(st.popup) { out.popup=st.popup; throw Error('Owned popup opened (window '+st.popup.window+')') }
       requireThat(st.window===window && (!owner.pid || st.pid===owner.pid) && !st.minimized && st.active!==false &&
         st.enabled!==false && (foreground==null || foreground===window),'Window identity or focus changed')
@@ -2563,7 +3160,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
           const hit=r.results?.[0]??r.findVisual
           if(hit?.found!==true) return false
           out.findVisual=hit
-          ;(out.bound??=[]).push({step:index,requested:s.target,actual:hit.text??s.target,source:hit.source || 'ocr'})
+          ;(out.bound??=[]).push({step:stepNumber(),requested:s.target,actual:hit.text??s.target,source:hit.source || 'ocr'})
           return true
         }
         return titleMatches && (s.absent ? !found && complete(ui,eligible) : found)
@@ -2592,8 +3189,9 @@ export async function executeMacro(controller, session, spec, options = {}) {
       requireThat(result?.ok===true,result?.error || result?.outcome || 'Local subgoal failed')
       return
     }
+    if(s.op==='dismiss') return dismiss(s)
     if(s.op==='assert') {
-      await verify([s])
+      await verify(s.checks??[s],usesVisual(s) ? assertsAhead(steps) : [])
       if(localProof && !weak()) visualDepended=false
       return
     }
@@ -2645,9 +3243,9 @@ export async function executeMacro(controller, session, spec, options = {}) {
     if(pressControl && visualDepended)
       requireThat(!c.truncated && hasLabel(c.name),'A visual check cannot authorize an opaque press')
     if(pressControl && (isCommitText(c.name) || [s.target].flat().some(isCommitText))) {
-      requireThat(!s.repeat && (s.when?.check??s.when)?.type!=='visual' && !c.truncated && !s.double && !(s.count>1) && !s.hold &&
+      requireThat(!s.repeat && !guardedBlocks && (s.when?.check??s.when)?.type!=='visual' && !c.truncated && !s.double && !(s.count>1) && !s.hold &&
         [s.target].flat().some(t=>t && norm(t)===norm(c.name)),
-        'Commit requires exact label, verified fills and no repeat')
+        'Commit requires exact label, verified fills and no repeat, until or visual branch')
       requireThat(!commitBlocked(),'Commit blocked by unverified input. Verify with assert fieldEquals before committing.')
       requireThat(!visualDepended,'A visual check cannot authorize a commit. Verify with a local assertion first.')
     }
@@ -2669,7 +3267,8 @@ export async function executeMacro(controller, session, spec, options = {}) {
         return
       }
       case 'select':
-        requireThat(!isCommitText(c.name) && !isCommitText(s.option),'Commit cannot be selected')
+        requireThat(!isCommitText(c.name) && !isCommitText(titleOf(c)),'Commit cannot be selected')
+        allowOption(s.option,s)
         {
           const item=note({c})
           const done=await select(s,c)
@@ -2690,10 +3289,100 @@ export async function executeMacro(controller, session, spec, options = {}) {
         break
     }
   }
+  // Run one list of steps. After names what comes next once a nested list ends.
+  async function runBlock(steps,after) {
+    for(index=0;index<steps.length;index++) {
+      const s=steps[index], next=steps[index+1]??after
+      const began=inputs
+      if(!trail.length) inputsAt=began
+      lastLeaf=s
+      dispatched=false
+      if(s.op!=='assert' || s.when || s.repeat) sight.clear()
+      wrote=[]
+      unlist()
+      // Pixels of a frame of this window never continue in a popup. So a burst of strokes needs
+      // no list. The last one takes a fresh list if a step comes next that could.
+      follows=mayFollow(next)
+      closeRequested=false
+      if(s.when || s.repeat) {
+        requireThat(owner,'A guarded step needs an existing window')
+        if(s.repeat || (s.when?.check??s.when)?.type==='visual' || !ui || dirty || weak()) await scan()
+        if(s.when && !await check(s.when.check??s.when)) continue
+        if(s.repeat && await check(s.repeat.until)) continue
+      }
+      if(switchesOwner(s)) {
+        invalidate()
+        dirty=false
+        await openApp(s)
+        await bindControls(steps,index+1)
+        out.stepsExecuted++
+      } else {
+        const previous=aliases.length
+        let current=s
+        if(typeof s.value==='string' && ['fill','select','assert'].includes(s.op) && s.value.includes('$'+'{')) {
+          const value=substitute(s.value)
+          current={...s,value,...(s.op==='select'?{option:value}:{})}
+          if(s.op==='fill') { supplied.add(value); compileStep(current,index) }
+        }
+        for(let n=1;;n++) {
+          guard()
+          let done
+          try { done=await step(current,s.repeat?undefined:steps,false,next) }
+          catch(e) {
+            if(e.drawPacket || s.mark || picks(s) || s.op==='ink' || e.visualCheck || e.inside || e.halted || reactive(s) && inputs>began) throw e
+            // Nothing was sent. The step may belong to a popup, or to its parent again.
+            const moved=!dispatched && !s.repeat && (await leavePopup(e) || await enterPopup(s))
+            if(!moved) {
+              if(dismissals>=2 || !spec.dismiss || !['click','fill','toggle','hover'].includes(s.op) ||
+                !(/^Missing .*UIA target/.test(e.message) || /covered/i.test(e.message) && e.response && noDispatch(e.response))) throw e
+              const dismiss=await choose({op:'click',target:spec.dismiss,optional:true,exact:true},false)
+              if(!dismiss || isCommitText(dismiss.name)) throw e
+              dismissals++
+              await clickBatch(owner,dismiss)
+              await settle('click')
+            }
+            if(!moved || s.op!=='wait') done=await step(current,moved?steps:undefined,false,next)
+          }
+          if(reactive(s)) break // The steps inside have counted and settled on their own.
+          if(dispatched) lastInput=steps[index]
+          if(done!==false) out.stepsExecuted++
+          else aliases.length=previous
+          if(!s.repeat) break
+          if(!ui || dirty) {
+            await settle('click',owner,deadline,true)
+            if(weak()) await scan()
+          } else await scan() // The step sent nothing, but the page may have changed.
+          guard()
+          if(await check(s.repeat.until)) break
+          requireThat(n<(s.repeat.times??s.repeat.max),'Repeat exhausted')
+        }
+      }
+      if(reactive(s)) continue
+      // Drawing and form steps can take several steps at once.
+      const following=steps[index+1]??after
+      if(closeRequested && (!following || switchesOwner(following))) invalidate()
+      // A shot that settles waits for the same change in pixels, much sooner than a UIA walk.
+      const settles=following?.op==='shot' && following.settle && following.x===undefined && !following.when && !following.repeat && !typed
+      settleOwed=dirty && settles
+      if(dirty && !settles && !switchesOwner(following) && !['waitFor','wait','waitStable'].includes(following?.op) && !(following?.op==='filePick' && !following.trigger)) {
+        try { await settle(s.op==='fill' && !s.enter?'type':'click') }
+        catch(e) {
+          guard()
+          if(await leavePopup(e) || await enterPopup(following)) continue
+          if(following || !closeRequested || resetPending || !windowUnavailable.test(e.message)) throw e
+          invalidate()
+          out.windowClosed=true
+          dirty=false
+        }
+      }
+      await readBack()
+    }
+  }
   let filterRe
   try {
     compiled=compileMacro(spec,options)
     const {steps,pattern}=compiled
+    includeText=spec.includeText===true || [...spec.verify??[],...walk(steps).flatMap(s=>[s,...checksOf(s)])].some(needsText)
     if(steps.some(s=>s.op==='local')) {
       requireThat(spec.allowLocalFara!==false,'Local Fara disabled')
       requireThat(typeof options.runLocalSubgoal==='function','Local subgoal runner unavailable')
@@ -2724,92 +3413,18 @@ export async function executeMacro(controller, session, spec, options = {}) {
       out.window=owner.window
       const dialog=steps[0]?.op==='filePick' && !steps[0].trigger
       const boundary=steps.findIndex(switchesOwner)
-      const bound=steps.slice(0,boundary<0?steps.length:boundary).some(s=>s.control && !pixel(s) || checksOf(s).some(v=>v.control)) ||
+      const bound=walk(steps.slice(0,boundary<0?steps.length:boundary)).some(s=>s.control && !pixel(s) || checksOf(s).some(v=>v.control)) ||
         boundary<0 && spec.verify?.some(v=>v.control)
       if(initialWindow && (owner.pattern || bound || (owner.pid && pixel(steps[0])) || (steps[0]?.op==='shot' && steps[0].x===undefined) || (dialog && !owner.pid)))
         await checkInitialOwner(owner,dialog || steps[0]?.background===true)
       await bindControls(steps,0)
     }
-    for(index=0;index<steps.length;index++) {
-      const s=steps[index]
-      dispatched=false
-      wrote=[]
-      unlist()
-      // Pixels of a frame of this window never continue in a popup. So a burst of strokes needs
-      // no list. The last one takes a fresh list if a step comes next that could.
-      follows=mayFollow(steps[index+1])
-      closeRequested=false
-      if(s.when || s.repeat) {
-        requireThat(owner,'A guarded step needs an existing window')
-        if(s.repeat || (s.when?.check??s.when)?.type==='visual' || !ui || dirty || weak()) await scan()
-        if(s.when && !await check(s.when.check??s.when)) continue
-        if(s.repeat && await check(s.repeat.until)) continue
-      }
-      if(switchesOwner(s)) {
-        invalidate()
-        dirty=false
-        await openApp(s)
-        await bindControls(steps,index+1)
-        out.stepsExecuted++
-      } else {
-        const previous=aliases.length
-        let current=s
-        if(typeof s.value==='string' && ['fill','select','assert'].includes(s.op) && s.value.includes('$'+'{')) {
-          const value=substitute(s.value)
-          current={...s,value,...(s.op==='select'?{option:value}:{})}
-          if(s.op==='fill') compileStep(current,index)
-        }
-        for(let n=1;;n++) {
-          guard()
-          let done
-          try { done=await step(current,s.repeat?undefined:steps) }
-          catch(e) {
-            if(e.drawPacket || s.mark || s.op==='ink' || e.visualCheck) throw e
-            // Nothing was sent. The step may belong to a popup, or to its parent again.
-            const moved=!dispatched && !s.repeat && (await leavePopup(e) || await enterPopup(s))
-            if(!moved) {
-              if(dismissals>=2 || !spec.dismiss || !['click','fill','toggle','hover'].includes(s.op) ||
-                !(/^Missing .*UIA target/.test(e.message) || /covered/i.test(e.message) && e.response && noDispatch(e.response))) throw e
-              const dismiss=await choose({op:'click',target:spec.dismiss,optional:true,exact:true},false)
-              if(!dismiss || isCommitText(dismiss.name)) throw e
-              dismissals++
-              await clickBatch(owner,dismiss)
-              await settle('click')
-            }
-            if(!moved || s.op!=='wait') done=await step(current,moved?steps:undefined)
-          }
-          if(dispatched) lastInput=steps[index]
-          if(done!==false) out.stepsExecuted++
-          else aliases.length=previous
-          if(!s.repeat) break
-          if(!ui || dirty) {
-            await settle('click',owner,deadline,true)
-            if(weak()) await scan()
-          } else await scan() // The step sent nothing, but the page may have changed.
-          guard()
-          if(await check(s.repeat.until)) break
-          requireThat(n<(s.repeat.times??s.repeat.max),'Repeat exhausted')
-        }
-      }
-      const next=steps[index+1]
-      if(closeRequested && (!next || switchesOwner(next))) invalidate()
-      if(dirty && !switchesOwner(next) && !['waitFor','wait'].includes(next?.op) && !(next?.op==='filePick' && !next.trigger)) {
-        try { await settle(s.op==='fill' && !s.enter?'type':'click') }
-        catch(e) {
-          guard()
-          if(await leavePopup(e) || await enterPopup(next)) continue
-          if(next || !closeRequested || resetPending || !windowUnavailable.test(e.message)) throw e
-          invalidate()
-          out.windowClosed=true
-          dirty=false
-        }
-      }
-      await readBack()
-    }
+    await runBlock(steps)
     index=undefined
+    sight.clear()
     if(out.windowClosed) requireThat(!spec.verify?.length,'Cannot verify UI on a closed window')
     else if(spec.verify?.length) { if(!ui || dirty || weak()) await scan() }
-    else if((!ui || dirty) && !(steps.length && pixel(steps.at(-1)))) {
+    else if((!ui || dirty) && !(steps.length && pixel(reactive(steps.at(-1)) ? lastLeaf : steps.at(-1)))) {
       try { await scan(owner,true,false,deadline,!steps.length && !filterRe) }
       catch(e) { popupError(e); if(steps.length || e.message!=='Unstable UI') throw e }
     }
@@ -2819,6 +3434,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     requireThat(ui || steps.length || !owner,'Unstable UI')
     guard()
     if(!locks.length && spec.verify?.length) for(const args of aliases) await cacheCall('recordAlias',...args)
+    if(evidence.length) Object.defineProperty(out,'evidence',{value:evidence})
     out.verified=out.ok=true
   } catch(e) {
     if(e.errors) out.errors=e.errors
@@ -2826,14 +3442,14 @@ export async function executeMacro(controller, session, spec, options = {}) {
       index=bindingIndex
       out.phase='bind'
     }
-    if(dispatched && ['fill','fillForm','type','paste','select','toggle'].includes(compiled?.steps[index]?.op)) {
+    if(dispatched && ['fill','fillForm','type','paste','select','toggle'].includes((fault?.step??compiled?.steps[index])?.op)) {
       // Lock the fields that were written and not read back, so that a check of each one
       // can clear it. Without any, the last field stands in. type and paste hold theirs already.
       const open=wrote.filter(w=>!w.ok)
       for(const w of open.length ? open : [wrote.at(-1)??{}]) if(!w.lock) hold('unproven',w.c,w.shared)
     }
     if(index!=null && bindingIndex==null && out.stepsExecuted && !dispatched && !signal?.aborted && !resetPending && !out.stopped && !out.displayReset &&
-      !visualDepended && !e.visualCheck && !e.response?.uncertain && !compiled.steps[index].repeat && index<(spec.steps?.length??0) &&
+      !visualDepended && !e.visualCheck && !e.inside && !(reactive(compiled.steps[index]) && inputs>inputsAt) && !e.response?.uncertain && !compiled.steps[index].repeat && index<(spec.steps?.length??0) &&
       !(compiled.steps[index].op==='local' && lastInput)) {
       out.resumeId=crypto.randomUUID()
       Object.defineProperty(out,'remainingSteps',{value:spec.steps.slice(index)})
@@ -2843,10 +3459,16 @@ export async function executeMacro(controller, session, spec, options = {}) {
     }
     for(const k of ['code','path','phase','hint','op']) if(e[k]!==undefined) out[k]=e[k]
     for(const k of ['completed','attempted','uncertain']) if(e.response?.[k]!==undefined) out[k]=e.response[k]
+    if(e.uncertain===true) out.uncertain=true
     if(e.index!==undefined) out.failedAt=e.index
-    if(index!==undefined) { out.failedAt=index; out.failedStep=safeCheck(spec.steps?.[index]??compiled.steps[index]) }
-    out.error=safeError(e.message)
-    if(!out.stopped && !resetPending && (dirty || !ui || ui.brief) && owner && index!=null && !pixel(compiled.steps[index])) {
+    if(index!==undefined) { out.failedAt=index; out.failedStep=safeCheck(fault?.step??spec.steps?.[index]??compiled.steps[index]) }
+    if(fault) {
+      out.failedPath=fault.path
+      if(fault.iteration) out.iteration=fault.iteration
+    }
+    const named=fault?.step??compiled?.steps[index]??{}
+    out.error=safeError(e.message,[named.target,named.name,Object.keys(named.fields??{})])
+    if(!out.stopped && !resetPending && (dirty || !ui || ui.brief) && owner && index!=null && !pixel(fault?.step??compiled.steps[index])) {
       try { await scan(owner,false) } catch { /* Preserve the original failure. */ }
     }
   } finally {
@@ -2856,9 +3478,9 @@ export async function executeMacro(controller, session, spec, options = {}) {
     if(client && client!==options.faraClient) client.close()
     await host?.stop?.()
     if(out.displayReset || out.stopped) { delete out.resumeId; delete out.remaining }
-    if(locks.length) {
+    if(locks.length+elsewhere.length) {
       out.unverified=true
-      Object.defineProperty(out,'locks',{value:locks})
+      Object.defineProperty(out,'locks',{value:[...locks,...elsewhere]})
     }
     // Pixel steps drop the UI rows, not the title. A dense header always names
     // its window, so look the title up once if no earlier observation gave it.
@@ -2919,6 +3541,723 @@ export async function executeMacro(controller, session, spec, options = {}) {
       }
     }
   }
+  if(options.format==='dense' && !options.deferDense) {
+    out.dense=formatDenseMacroResult(out)
+    delete out.controls
+  }
+  return out
+}
+
+// ---------------------------------------------------------------- Ghost Lane
+
+// One Chrome per retained session: {ready,open,headless,persistent,docGen}. It closes with the session.
+const browsers=new Map()
+// Close the Chrome of a session. The session keeps its entry until Chrome has exited and its
+// profile is gone, so a cleanup that fell short is reported and a second call tries it again.
+// A persistent profile is meant to stay. There the exit alone is a full cleanup.
+// Resolves to false without a browser, to true after a full cleanup, else to what is left.
+export function closeCdpSession(session,{ms=12000}={}) {
+  const entry=browsers.get(session)
+  if(!entry) return Promise.resolve(false)
+  return entry.closing??=(async()=>{
+    let timer, left={exited:false,profileRemoved:false,...(entry.persistent && {persistent:true})}
+    const work=(async()=>{
+      let browser
+      try { browser=await entry.ready }
+      catch { return true } // It never started, so nothing is left of it.
+      const r=await browser?.close?.()
+      // Without an open page there may be no process and no profile to report on.
+      const clean=r?.exited===true && (r.profileRemoved===true || r.persistent===true) ||
+        !entry.open && !entry.left && (!r || r.ok!==false && r.exited===undefined && r.profileRemoved===undefined)
+      if(!clean) left={exited:r?.exited===true,profileRemoved:r?.profileRemoved===true,...(r?.persistent===true && {persistent:true})}
+      return clean
+    })().then(clean=>{
+      // A cleanup that ends after the limit below still counts.
+      if(clean && browsers.get(session)===entry) browsers.delete(session)
+      return clean
+    })
+    // A browser that hangs must not hold up the release of the desktop.
+    const late=new Promise(done=>{ timer=setTimeout(done,ms,false) })
+    try { if(await Promise.race([late,work])) return true }
+    catch(e) { left.error=redactCard('error',String(e?.message??e)) }
+    finally { clearTimeout(timer) }
+    work.catch(()=>{})
+    entry.closing=undefined
+    entry.left={ok:false,...left}
+    return entry.left
+  })()
+}
+const webTypes=new Map(Object.entries({textbox:'Edit',searchbox:'Edit',textarea:'Edit',spinbutton:'Edit',combobox:'ComboBox',select:'ComboBox',
+  button:'Button',link:'Hyperlink',checkbox:'CheckBox',switch:'CheckBox',radio:'RadioButton',tab:'TabItem',menuitem:'MenuItem',option:'ListItem'}))
+const webRow=c=>({...c,type:c.type ? webTypes.get(norm(c.type))??c.type : webTypes.get(norm(c.role))??'Group',name:String(c.name??'')})
+const barePage=raw=>{ try { const url=new URL(raw); return /^https?:$/.test(url.protocol) ? url.origin+url.pathname : url.href } catch { return '' } }
+// Pixels for one notch of the wheel.
+const notch=100
+
+async function executeWebMacro(session,spec,options={}) {
+  const start=now(), out={ok:false,verified:false,session,backend:'cdp',window:null,title:'',url:'',stepsExecuted:0,controls:[],partial:true}
+  const replay=jitHit(spec?.steps)
+  if(replay) out.jitHit={...replay}
+  const variables=new Map(), privateValues=new Set()
+  const given=(Array.isArray(options.unverified) ? options.unverified : options.unverified===true ? [{web:true}] : []).map(l=>({id:randomUUID(),...l}))
+  const elsewhere=given.filter(l=>!l.cdp)
+  // One lock per field that was written and not read back. No commit goes out while one is open.
+  let locks=given.filter(l=>l.cdp)
+  let compiled, deadline, signal, entry, browser, view, fault, top
+  // moved means that input may still change the page, acted that a new page may still be loading.
+  let moved=false, acted=false, inputs=0, guardedBlocks=0, dismissals=0
+  // The input of the current step. asked: it called Chrome for one. attempted: it may have gone
+  // out. uncertain: nobody knows what it did. Kept here, as an abort reason can be any value.
+  let sent={}
+  const supplied=suppliedValues(spec)
+  function safeError(message,labels) {
+    for(const c of view?.controls??[]) if(c.value && privateField(titleOf(c))) privateValues.add(c.value)
+    let text=redactCard('error',String(message))
+    for(const value of privateValues) if(value && value!==redacted && text.includes(value)) text=text.replaceAll(value,redacted)
+    return withoutInput(text,supplied,labels)
+  }
+  const asError=e=>e instanceof Error ? e : Object.assign(Error(String(e?.message??e??'Stopped')),e && typeof e==='object' ? {code:e.code} : {})
+  function guard() {
+    signal.throwIfAborted()
+    requireThat(now()<deadline,'Macro deadline exceeded')
+  }
+  const left=max=>Math.max(1,Math.floor(Math.min(max,deadline-now())))
+
+  // ---- the browser of this session
+  async function attach() {
+    entry=browsers.get(session)
+    const headless=spec.headless??entry?.headless??true
+    const persistent=spec.persistent??entry?.persistent??(options.env??process.env).SLOP_CDP_PERSISTENT==='1'
+    // The logins of a profile come with its Chrome, so the other kind of profile is another Chrome.
+    const swap=!!entry && entry.persistent!==persistent
+    if(swap && entry.open && !['open','navigate'].includes(compiled.steps[0]?.op))
+      throw Object.assign(Error('The page of this session has persistent:'+entry.persistent),{code:'CDP_PROFILE',hint:'Start with {"op":"open","url":"https://..."} to change the profile, or omit persistent.'})
+    // An old Chrome that did not go away comes first. Forgetting it here would leave it behind.
+    if(swap || entry?.closing || entry?.left) {
+      const done=await closeCdpSession(session,{ms:left(12000)})
+      if(done!==true && done!==false) throw Object.assign(Error('The last browser of this session is not cleaned up yet'),{code:'CDP_CLEANUP',browserCleanup:done})
+      entry=undefined
+    }
+    if(!entry) {
+      entry={open:false,headless,persistent}
+      const create=async()=>{
+        const wanted={headless,...(persistent && {persistent})}
+        if(options.cdpFactory) return options.cdpFactory(wanted)
+        let CdpBrowser
+        try { ({CdpBrowser}=await import('./cdp.mjs')) }
+        catch(e) { throw Object.assign(Error('backend:"cdp" needs cdp.mjs: '+e.message),{code:'CDP_UNAVAILABLE'}) }
+        return new CdpBrowser(wanted)
+      }
+      entry.ready=create()
+      entry.ready.catch(()=>{})
+      browsers.set(session,entry)
+    }
+    try { browser=await entry.ready }
+    catch(e) { if(browsers.get(session)===entry) browsers.delete(session); throw e }
+    requireThat(browser,'backend:"cdp" has no browser')
+  }
+  async function use(method,...args) {
+    guard()
+    let r
+    try { r=await browser[method](...args) }
+    catch(e) {
+      // After a crash the next open or navigate starts a new one.
+      if(['closed','crashed','not_open'].includes(e?.code)) entry.open=false
+      throw e
+    }
+    for(const k of ['dialogs','popups']) if(Array.isArray(r?.[k])) (out[k]??=[]).push(...r[k].slice(0,8))
+    if(r?.ok===false || r?.error) throw Object.assign(Error(r.error || 'Chrome '+(r.uncertain ? 'could not confirm ' : 'refused ')+method),
+      Object.fromEntries(['code','attempted','uncertain','options'].filter(k=>r[k]!==undefined).map(k=>[k,r[k]])))
+    onDocument(r?.docGen)
+    return r??{}
+  }
+  // docGen counts the documents of the tab. Only a later one proves that the fields of an older
+  // one are gone. A move to a #fragment, a failed load or an answer without it proves nothing.
+  function onDocument(gen) {
+    if(!Number.isInteger(gen)) return
+    entry.docGen=gen
+    locks=locks.filter(l=>!(gen>l.docGen))
+  }
+  // Chrome refuses these before it sends anything, unless it says otherwise.
+  const unsent=new Set(['disabled','covered','hidden','not_found','ambiguous','stale','readonly','unsupported','blocked_url','invalid','inexact','commit_unauthorized',
+    'uninspectable','focus','not_open','no_browser','PROFILE_IN_USE'])
+  // Run one input and note whether it may have gone out. An error that does not say so, such as
+  // an abort or a lost connection, leaves that open. Never send such an input again.
+  async function deliver(work) {
+    guard()
+    sent.asked=moved=true
+    inputs++
+    view=undefined
+    try {
+      const r=await work()
+      sent.attempted=true
+      return r
+    } catch(e) {
+      const {attempted,uncertain,code}=Object(e)
+      if(attempted!==true && uncertain!==true && (attempted===false || unsent.has(code))) inputs--
+      else {
+        sent.attempted=true
+        if(uncertain!==false) sent.uncertain=true
+      }
+      throw e
+    }
+  }
+  // Input to the page. From here on the old view is history, whatever the outcome.
+  const input=(method,args)=>deliver(()=>use(method,{...args,signal}))
+  // Chrome compares the live control with this right before it presses, so a page that swaps
+  // the label in between gets no click. Only an exact commit step sets allowCommit.
+  const aim=(c,allowCommit=false)=>({control:c.control,...(Number.isInteger(c.docGen) && {docGen:c.docGen}),...(c.role && {role:c.role}),
+    // A name with a redacted part is not the one that the page has.
+    ...(c.name && !c.name.includes(redacted) && {target:c.name}),...(c.name && {exactLabel:c.name}),allowCommit})
+  async function goTo(url,ms) {
+    const headless=spec.headless??entry.headless, timeoutMs=left(ms??20000)
+    const fresh=!entry.open || headless!==entry.headless
+    if(!fresh && !url) return
+    const r=await deliver(async()=>{
+      if(!fresh) return use('navigate',url,{waitUntil:'domcontentloaded',timeoutMs,signal})
+      entry.open=false
+      // Another Chrome has no page of the old one, whatever its own count says.
+      const r=await use('open',{url:url??'about:blank',headless,timeoutMs,signal})
+      Object.assign(entry,{open:true,headless})
+      if(r.sameDocument!==true) locks=[]
+      return r
+    })
+    moved=acted=true
+    return r
+  }
+  // Wait until the page has not changed for a moment. A page that never rests is no failure.
+  async function rest(settleMs,ms) {
+    guard()
+    try { return await browser.waitFor({settleMs,ms:left(ms),signal}) }
+    catch(e) { guard(); if(e?.code!=='timeout') throw e; return {settled:false} }
+  }
+  async function look() {
+    guard()
+    if(!entry.open) throw Object.assign(Error('No page is open in this session'),{code:'CDP_NO_PAGE',hint:'Start with {"op":"open","url":"https://..."}.'})
+    if(moved) await rest(80,1000)
+    moved=false
+    const r=await use('snapshot',{includeText:true,limit:500,signal})
+    // cut: something is missing, and that includes the frames of other sites. blind: something
+    // of the page itself is missing.
+    const blind=!!(r.omitted || r.textCut || r.offscreenCut || r.partial && !r.foreignFrames), docGen=Number.isInteger(r.docGen) ? r.docGen : undefined
+    view={title:String(r.title??''),url:barePage(r.url),docGen,text:String(r.text??''),partial:!!r.partial,blind,cut:blind || !!(r.partial || r.foreignFrames),
+      controls:(r.controls??[]).map(c=>({...webRow(c),docGen}))}
+    return view
+  }
+  const seen=async()=>view && !moved ? view : look()
+
+  // ---- targets
+  const writable=c=>field(c,{}) && !c.readOnly && c.writable!==false
+  function pick(s,rows=view.controls) {
+    if(s.control) return rows.filter(c=>c.control===s.control).map(c=>({c,score:score(c,{...s,role:undefined},fresh,{})})).filter(r=>r.score>=0.6)
+    if(s.role) rows=rows.filter(c=>matchesRole(c,s) || norm(c.role)===norm(s.role))
+    const named=s.op==='fill' && rows.filter(c=>norm(titleOf(c))===norm(s.target) && field(c,{}))
+    // A field that cannot be written must not redirect its value into a namesake.
+    if(named?.length && !named.some(c=>enabled(c,fresh) && writable(c)))
+      throw Object.assign(Error('EDITOR_UNSUPPORTED: target is not a verified writable editor'),{code:'EDITOR_UNSUPPORTED'})
+    const query={...s,role:undefined,exact:s.exact || isCommitText(s.target) || !!named?.length}
+    const scored=rows.map(c=>({c,score:score(c,query,fresh,{})})).filter(r=>r.score>=0.6).sort((a,b)=>b.score-a.score)
+    let ties=scored.filter(r=>scored[0].score-r.score<0.1 && (scored[0].score!==1 || r.score===1))
+    // Only what is on screen can break a tie, and never one with a commit in it.
+    if(ties.length>1 && !ties.some(r=>isCommitText(r.c.name))) {
+      const shown=ties.filter(r=>!r.c.offscreen)
+      if(shown.length===1) ties=shown
+    }
+    return ties
+  }
+  async function find(s) {
+    const end=Math.min(deadline,now()+(acted ? 3000 : 0)), what=[s.target??s.control].flat().join(' or ')
+    for(;;) {
+      await seen()
+      let ties=[]
+      for(const target of [s.target].flat()) {
+        ties=pick({...s,target,...(Array.isArray(s.target) && {exact:true})})
+        if(ties.length===1) {
+          const [{c}]=ties
+          acted=false
+          if(target && !s.reported && norm(target)!==norm(c.name)) (out.bound??=[]).push({step:top,requested:target,actual:titleOf(c),...(titleOf(c)!==c.name && {source:'label'})})
+          return c
+        }
+      }
+      if(ties.length>1) {
+        out.candidates=ties.slice(0,10).map(({c})=>({control:c.control,type:c.type,name:redactCodes(titleOf(c))}))
+        throw Error('Ambiguous target '+what)
+      }
+      if(now()>=end) {
+        acted=false
+        if(s.optional) return
+        throw Object.assign(Error('Missing target '+what),{missing:true})
+      }
+      await delay(Math.min(60,Math.max(1,end-now())),undefined,{signal})
+      await look()
+    }
+  }
+  const again=c=>{
+    const rows=view.controls.filter(d=>d.type===c.type && d.name===c.name && (!c.label || !d.label || d.label===c.label))
+    return rows.length===1 ? rows[0] : rows.find(d=>d.control===c.control)
+  }
+  // True only for a commit that this step may press. It throws for any other commit.
+  function allowPress(c,s) {
+    if(![c.name,titleOf(c),s.target].flat().some(isCommitText)) return false
+    requireThat(!guardedBlocks && !c.truncated && !s.double && !(s.count>1) && [s.target].flat().some(t=>t && norm(t)===norm(c.name)),
+      'Commit requires exact label, verified fills and no repeat, until or visual branch')
+    requireThat(!locks.length,'Commit blocked by unverified input. Verify with assert fieldEquals before committing.')
+    return true
+  }
+  // Two fields can share a name, so only a reading of the very control settles its lock.
+  const holdLock=c=>{
+    const lock={id:randomUUID(),cdp:true,web:true,docGen:c.docGen??entry.docGen,control:c.control,name:titleOf(c)}
+    locks.push(lock)
+    return lock
+  }
+  const unlock=c=>{ locks=locks.filter(l=>l.control!==c.control || Number.isInteger(l.docGen) && Number.isInteger(c.docGen) && l.docGen!==c.docGen) }
+  const same=c=>view.controls.find(d=>d.control===c.control && d.docGen===c.docGen)
+  // The lock is there before the input. It goes again only if that input never went out.
+  async function locked(c,work) {
+    const lock=holdLock(c), before=inputs
+    try { return [await work(),lock] }
+    catch(e) {
+      if(inputs===before) locks=locks.filter(l=>l!==lock)
+      throw e
+    }
+  }
+  const doubtful=message=>{ sent.uncertain=true; throw Error(message) }
+
+  // ---- steps
+  async function write(s,c) {
+    const {value}=s, name=titleOf(c)
+    requireThat(writable(c),'Field is read-only')
+    requireThat(!hasLineBreak(value) || c.multiline,'Multiline fill requires a multiline editor')
+    supplied.add(value)
+    if(privateField(name) || protectedValue(c)) privateValues.add(value)
+    // Enter can submit the whole form, so nothing in it may be in doubt, this field included.
+    if(s.enter) requireThat(!guardedBlocks && !locks.length,'Unverified prior fill. Verify with assert fieldEquals before Enter.')
+    const before=c.value
+    const [r,lock]=await locked(c,()=>input('fill',{control:c.control,...(c.docGen!==undefined && {docGen:c.docGen}),value,replace:s.replace!==false,
+      enter:s.enter===true,verify:s.verify!==false,...(s.format && s.replace!==false && {format:s.format})}))
+    if(s.enter) acted=true
+    if(s.verify===false) return
+    // Chrome compares the value inside the page. Without that word, read it back here.
+    if(r.verified!==true || r.uncertain===true) {
+      if(s.enter) doubtful('Field value was not verified')
+      await look()
+      const d=same(c), expected=s.replace===false ? String(before??'')+value : value
+      requireThat(d && !d.valueCut && typeof d.value==='string' && d.value!==redacted && fieldMatches(expected,d.value,s.format),'Field value mismatch')
+    }
+    // Only a whole value settles an older doubt about the same field.
+    if(s.replace===false) locks=locks.filter(l=>l!==lock)
+    else unlock(c)
+  }
+  async function toggle(s,c) {
+    if(state(c)===s.desired) return
+    await input('click',aim(c,allowPress(c,s)))
+    const end=Math.min(deadline,now()+750)
+    for(;;) {
+      await look()
+      const d=again(c)
+      if(d && state(d)===s.desired) return
+      requireThat(now()<end,'Toggle state mismatch')
+      await delay(40,undefined,{signal})
+    }
+  }
+  async function select(s,c) {
+    requireThat(!isCommitText(c.name) && !isCommitText(titleOf(c)),'Commit cannot be selected')
+    const allowCommit=isCommitText(s.option)
+    if(allowCommit) {
+      requireThat(!guardedBlocks,'Commit cannot be selected in until, repeat or a visual branch')
+      requireThat(!locks.length,'Commit blocked by unverified input. Verify with assert fieldEquals before committing.')
+    }
+    // The page may be able to submit on a change, so an unread choice is as open as an unread field.
+    const [r]=await locked(c,()=>input('select',{control:c.control,...(c.docGen!==undefined && {docGen:c.docGen}),option:s.option,allowCommit}))
+    if(isCommitText(r.selected) && norm(r.selected)!==norm(s.option)) doubtful('Chrome chose a commit option that this step does not name')
+    if(r.verified!==true || r.uncertain===true) {
+      // The label that was clicked says nothing about the list. Only its own value does.
+      await look()
+      const d=same(c)
+      if(!d || d.valueCut || typeof d.value!=='string' || norm(d.value)!==norm(s.option)) doubtful('Selected value was not verified')
+    }
+    unlock(c)
+  }
+  async function fillForm(s) {
+    await seen()
+    const used=new Set()
+    // Resolve every field before the first one is written.
+    const plan=Object.entries(s.fields).map(([target,raw])=>{
+      const value=typeof raw==='boolean' ? raw : substitute(raw.value??raw), flag=typeof value==='boolean'
+      requireThat(!guardedBlocks || !hasLineBreak(value),'Multiline fill forbidden in until')
+      const rows=view.controls.filter(c=>enabled(c,fresh) && !used.has(c.control) && (flag ? typeof state(c)==='boolean' : writable(c)))
+      const clean=t=>norm(t).replace(/\*|\((?:optional|required)\)/gi,'').trim(), wanted=concept(target)
+      const taken=view.controls.some(c=>clean(titleOf(c))===clean(target) && field(c,{}) && !(enabled(c,fresh) && writable(c)))
+      requireThat(flag || !taken,'EDITOR_UNSUPPORTED: '+target+' is not a verified writable editor')
+      const ranked=rows.map(c=>({c,weight:clean(titleOf(c))===clean(target) ? 1 : flag || !norm(c.name) ? 0 : Math.max(synonym(concept(c.name),wanted),
+        score({...c,name:clean(c.name)},{op:'click',target:clean(target)},fresh,{})*0.99)})).filter(r=>r.weight>=0.6).sort((a,b)=>b.weight-a.weight)
+      const [hit,rival]=ranked
+      if(!hit || rival && hit.weight-rival.weight<0.1) {
+        out.candidates=ranked.slice(0,10).map(({c})=>({control:c.control,type:c.type,name:redactCodes(titleOf(c))}))
+        throw Error((hit ? 'Ambiguous' : 'Missing')+' form field '+target)
+      }
+      requireThat(!flag || !isCommitText(hit.c.name) || norm(hit.c.name)===norm(target),'Commit requires exact label')
+      used.add(hit.c.control)
+      if(clean(titleOf(hit.c))!==clean(target)) (out.bound??=[]).push({step:top,requested:target,actual:titleOf(hit.c)})
+      return {c:hit.c,target,value,format:raw?.format,op:flag ? 'toggle' : hit.c.type==='ComboBox' ? 'select' : 'fill'}
+    })
+    // Edits, toggles, then selections, each in request order (Country before State).
+    const order=['fill','toggle','select']
+    for(const item of plan.toSorted((a,b)=>order.indexOf(a.op)-order.indexOf(b.op))) {
+      let {c}=item
+      if(item.op!=='fill') {
+        await seen()
+        c=again(c)
+        requireThat(c && enabled(c,fresh),'Cannot re-identify '+item.target)
+      }
+      if(item.op==='fill') await write({value:item.value,format:item.format},c)
+      else if(item.op==='toggle') await toggle({target:titleOf(c),desired:item.value},c)
+      else if(!chosen(c,item.value)) await select({option:item.value},c)
+    }
+  }
+  function present(s,text) {
+    const wanted=[s.target].flat().filter(Boolean)
+    const rows=view.controls.filter(c=>!secret(c) && (!s.role || matchesRole(c,s) || norm(c.role)===norm(s.role)) && (!s.control || c.control===s.control))
+    if(!wanted.length) return !s.role && !s.control || rows.length>0
+    return wanted.some(t=>rows.some(c=>s.exact || Array.isArray(s.target) ? norm(c.name)===norm(t) : norm(titleOf(c)).includes(norm(t))) ||
+      text && !s.exact && !s.role && !s.control && norm(view.text).includes(norm(t)))
+  }
+  async function waitFor(s) {
+    const end=Math.min(deadline,now()+(s.ms??4000)), {target}=s
+    // Chrome wakes up on the very change that shows a label or a text.
+    const quick=typeof target==='string' && !s.title && !s.role && !s.control && !s.exact
+    for(let gap=30;;gap=Math.min(120,gap+15)) {
+      await look()
+      const titled=!s.title || norm(view.title).includes(norm(s.title)), found=present(s,true), named=target || s.role || s.control
+      if(named ? titled && (s.absent ? !found && !view.cut : found) : s.absent ? !titled : titled) { acted=false; return }
+      if(now()>=end) {
+        if(s.optional) return false
+        throw Object.assign(Error('Wait condition not met'+(named && s.absent && titled && !found ? ': a part of this page cannot be read, so nothing shows that the target is gone' : '')),{code:'timeout'})
+      }
+      if(!quick || s.absent && !found) { await delay(Math.min(gap,Math.max(1,end-now())),undefined,{signal}); continue }
+      const stop=new AbortController(), rules={absent:s.absent===true,settleMs:0,ms:left(end-now()),signal:AbortSignal.any([signal,stop.signal])}
+      const both=[browser.waitFor({text:target,...rules}),browser.waitFor({target,...rules})]
+      try { await (s.absent ? Promise.all(both) : Promise.any(both)) }
+      catch(e) {
+        guard()
+        const real=(e.errors??[e]).find(x=>!['timeout','navigated'].includes(x?.code))
+        if(real) throw real
+      } finally {
+        stop.abort()
+        await Promise.allSettled(both)
+      }
+      if(now()<end) await delay(10,undefined,{signal}) // The view decides. Never spin on two different answers.
+    }
+  }
+
+  // ---- checks
+  const lines=()=>view.text.split('\n').map(norm).filter(Boolean)
+  function check(v,proves=false) {
+    const contains=t=>norm(t).includes(norm(v.value)), no=()=>view.cut ? null : false
+    const rows=view.controls.filter(c=>!secret(c)), named=rows.filter(c=>norm(c.name)===norm(v.type==='fieldEquals' ? v.name : v.value))
+    switch(v.type) {
+      case 'titleIncludes': return contains(view.title)
+      case 'controlExists': return named.length>0 || (view.controls.some(c=>norm(c.name)===norm(v.value)) ? null : no())
+      case 'controlAbsent': return view.controls.some(c=>norm(c.name)===norm(v.value)) ? false : !view.cut || null
+      case 'anyTextIncludes': return contains(view.text) || rows.some(c=>contains(c.name) || c.value!=='[redacted]' && contains(c.value)) || no()
+      case 'textNear': {
+        const all=lines(), name=norm(v.name), value=norm(v.value), at=all.flatMap((l,i)=>l===name || l===name+':' ? [i] : [])
+        if(all.some(l=>[name+' '+value,name+': '+value,name+':'+value].includes(l))) return true
+        if(at.length>1) return null
+        return at.length===1 && all[at[0]+1]===value || nearby(rows,v.name,v.value) || no()
+      }
+      case 'fieldEquals': {
+        let fields=v.control ? rows.filter(c=>c.control===v.control) : named.filter(c=>field(c,{}))
+        if(!fields.length && !v.control) fields=rows.filter(c=>field(c,{}) && !norm(c.name) && norm(c.label)===norm(v.name))
+        if(v.control && v.name) fields=fields.filter(c=>norm(titleOf(c))===norm(v.name))
+        const [c]=fields
+        if(fields.length!==1 || protectedValue(c) || typeof c.value!=='string' || c.valueCut || c.value.includes('[redacted]')) return null
+        // Another field of that name can be in the part that is missing.
+        if(!fieldMatches(v.value,c.value,v.format)) return v.control ? false : no()
+        if(proves) unlock(c)
+        return true
+      }
+    }
+  }
+  async function verify(checks) {
+    const failures=[]
+    for(const v of checks) {
+      await seen()
+      const end=Math.min(deadline,now()+(v.ms??0))
+      for(;;) {
+        if(check(v,true)) break
+        if(now()>=end) { failures.push(show(v)); break }
+        await delay(Math.min(50,Math.max(1,end-now())),undefined,{signal})
+        await look()
+      }
+    }
+    if(failures.length) {
+      out.failedChecks=failures
+      throw Error('Verification failed: '+failures.map(v=>v.type).join(', '))
+    }
+  }
+
+  // ---- control flow
+  const flow={
+    judge:async v=>{ await look(); return check(v) },
+    key:()=>createHash('sha256').update(JSON.stringify([view.title,view.url,view.text,
+      view.controls.map(c=>[c.type,c.name,c.enabled,c.toggle,c.selected,c.value,!!c.offscreen,c.x,c.y])])).digest('hex'),
+    note:row=>{ if((out.blocks??=[]).length<20) out.blocks.push({step:top,...row}) },
+    inputs:()=>inputs,reason:()=>undefined,
+    pause:ms=>delay(left(ms),undefined,{signal}),
+    guarded:by=>{ guardedBlocks+=by }
+  }
+  async function dismiss(s) {
+    await seen()
+    const wanted=norm(s.dialog), says=l=>l.includes(wanted)
+    // The page lists its text line by line in reading order. What belongs together is close.
+    const words=label=>new RegExp('(?<![\\p{L}\\p{N}])'+quoted(norm(label))+'(?![\\p{L}\\p{N}])','u')
+    const segments=label=>{
+      const all=lines(), word=words(label)
+      return all.flatMap((l,i)=>{
+        const next=says(l) ? all.slice(i,i+12) : [], end=next.findIndex(t=>word.test(t))
+        return end<0 ? [] : [next.slice(0,end+1)]
+      })
+    }
+    let dialog, c
+    for(const until=Math.min(deadline,now()+(acted ? 3000 : 0));;) {
+      dialog=findDialog(view.controls,s.dialog,view.title)
+      if(!dialog && !lines().some(says)) return false
+      const {row,box}=dialog??{}, from=view.controls.indexOf(row)
+      c=dialogTarget(view.controls,s,box ? d=>holds(box,d) && view.controls.indexOf(d)>from :
+        d=>segments(titleOf(d)).length>0 || !!dialog?.texts?.some(t=>t===d || beside(t,d)))
+      if(c || now()>=until) break
+      await delay(Math.min(60,Math.max(1,until-now())),undefined,{signal})
+      await look()
+    }
+    acted=false
+    requireThat(c,'Missing target '+[s.target].flat().join(' or ')+' in dialog '+s.dialog)
+    const label=titleOf(c), all=lines(), word=words(label), {docGen}=c
+    // A text can lead to a dialog that goes by another name.
+    const row=dialog?.row??view.controls.filter(d=>isDialog(d) && !d.offscreen && boxOf(d)?.w>0 && holds(boxOf(d),c))
+      .sort((a,b)=>boxOf(a).w*boxOf(a).h-boxOf(b).w*boxOf(b).h)[0], box=row && boxOf(row)
+    // Chrome gives the text without its place on the page. So read back from the button, and with
+    // a dialog stop at a line that is nothing but controls from before it. A banner has no such
+    // border until its own text has been read. A line that the page has more often than such a
+    // control is also a heading. So can a commit on a line of its own be, because the control
+    // may only show an icon.
+    const outside=view.controls.slice(0,row ? view.controls.indexOf(row) : undefined).filter(d=>d!==c && !isDialog(d)).map(d=>norm(titleOf(d))).filter(Boolean)
+    const border=line=>{
+      if(outside.includes(line) && speaksOfCommit(line)) return false
+      for(let rest=line;rest;) {
+        const [hit]=outside.filter(l=>rest===l || rest.endsWith(' '+l)).sort((a,b)=>b.length-a.length)
+        if(!hit) return false
+        rest=rest.slice(0,-hit.length).trim()
+      }
+      return all.filter(l=>l===line).length<=Math.max(1,outside.filter(l=>l===line).length)
+    }
+    const read=end=>{
+      const said=[all[end]]
+      let named=!!row
+      for(let i=end-1;i>=0 && said.length<13;i--) {
+        if(named && border(all[i])) break
+        said.push(all[i])
+        named||=says(all[i])
+      }
+      return said
+    }
+    const ends=all.flatMap((l,i)=>word.test(l) ? [i] : [])
+    requireDecline(label,[...(ends.length ? ends.flatMap(read) : all),...(row ? [titleOf(row)] : (dialog?.texts??[]).map(titleOf)),
+      ...(box ? view.controls.filter(d=>holds(box,d)).map(titleOf) : [])])
+    const anchors=new Set(segments(label).flat().filter(says)), texts=new Set((dialog?.texts??[]).map(d=>d.control))
+    await input('click',aim(c))
+    const open=()=>{
+      if(view.docGen>docGen) return false
+      if(row) return view.controls.some(d=>d.control===row.control || isDialog(d) && !!norm(d.name) && norm(d.name)===norm(row.name))
+      return lines().some(l=>anchors.has(l)) || view.controls.some(d=>texts.has(d.control))
+    }
+    const end=Math.min(deadline,now()+(s.ms??2500))
+    for(;;) {
+      await look()
+      const still=open()
+      if(!still && !view.blind) return
+      if(now()>=end) {
+        requireThat(!still,'The dialog is still open after one click on '+c.name)
+        doubtful('This view is incomplete, so nothing shows that the dialog closed after one click on '+c.name)
+      }
+      await delay(50,undefined,{signal})
+    }
+  }
+  function substitute(value) {
+    return typeof value!=='string' ? value : value.replace(/\$\{(\w+)\}/g,(_,key)=>{
+      requireThat(variables.has(key),'Unknown variable '+key)
+      return variables.get(key)
+    })
+  }
+  async function step(s,path) {
+    switch(s.op) {
+      case 'open': case 'navigate': return goTo(s.url,s.ms)
+      case 'until': case 'branch':
+        return (s.op==='until' ? runUntil : runBranch)(s,{...flow,inside:(name,steps,after,n)=>runBlock(steps,path+'.'+name,n)})
+      case 'dismiss': return dismiss(s)
+      case 'fillForm': return fillForm(s)
+      case 'waitFor': return waitFor(s)
+      case 'assert': return verify(s.checks??[s])
+      case 'wait':
+        requireThat(now()+s.ms<=deadline,'Wait exceeds macro deadline')
+        await delay(s.ms,undefined,{signal})
+        view=undefined
+        return
+      case 'waitStable': {
+        const from=now(), r=await rest(s.stableMs??140,s.maxMs??2500)
+        out.waitStable={settled:r.settled!==false,elapsedMs:Math.round(now()-from),source:'dom'}
+        moved=false
+        view=undefined
+        return
+      }
+      case 'shot': {
+        requireThat(entry.open,'No page is open in this session')
+        // Without settle, a picture waits as long as any other look after an input.
+        if(s.settle) await rest(s.settleMs??140,s.maxSettleMs??2500)
+        else if(moved) await rest(80,1000)
+        moved=false
+        const {ms,...shot}=await use('screenshot',{format:s.png ? 'png' : 'jpeg',quality:s.quality??80,max:s.max??1024,fullPage:s.crop==='full',signal})
+        requireThat(shot.data,'Missing screenshot')
+        out.shot=shot
+        return
+      }
+      case 'scroll': {
+        for(let n=0;n<(s.times??1);n++) for(const [by,back,ahead] of [[s.dy,'up','down'],[s.dx,'left','right']]) {
+          if(!by) continue
+          const direction=by<0 ? back : ahead
+          const {moved:went,atEnd}=await input('scroll',{direction,amount:Math.abs(by)*notch})
+          out.scroll={direction,moved:went,atEnd}
+        }
+        return
+      }
+    }
+    const c=await find(s)
+    if(!c) return false
+    switch(s.op) {
+      case 'click':
+        await input('click',{...aim(c,allowPress(c,s)),...(s.button && {button:s.button}),...((s.double || s.count===2) && {double:true})})
+        acted=true
+        return
+      case 'fill': return write(s,c)
+      case 'toggle': return toggle(s,c)
+      case 'select': return select(s,c)
+      case 'extract':
+        requireThat(!c.valueCut && !c.truncated && !protectedValue(c),'Incomplete extraction')
+        variables.set(s.into,String(c.value??c.name))
+    }
+  }
+  async function runBlock(steps,path,iteration) {
+    for(const [i,raw] of steps.entries()) {
+      const at=path+'['+i+']', nested=path!=='steps'
+      if(!nested) top=i
+      if(!nested || !reactive(raw)) sent={}
+      let s=raw
+      try {
+        guard()
+        if(s.when) { await seen(); if(!check(s.when.check??s.when)) continue }
+        if(typeof s.value==='string' && ['fill','select','assert'].includes(s.op) && s.value.includes('$'+'{')) {
+          const value=substitute(s.value)
+          if(s.op==='fill') supplied.add(value)
+          s={...s,value,...(s.op==='select' ? {option:value} : {})}
+          if(s.op==='fill') compileStep(s,i)
+        }
+        let done
+        try { done=await step(s,at) }
+        catch(e) {
+          // A banner can hide what the step needs. Close one that the caller named, then try once
+          // more, but only if nothing of this step can have gone out.
+          if(sent.attempted || sent.uncertain || !e?.missing && e?.code!=='covered' || !spec.dismiss || dismissals>=2 || !['click','fill','toggle'].includes(s.op)) throw e
+          const banner=await find({op:'click',target:spec.dismiss,optional:true,exact:true,reported:true})
+          if(!banner || isCommitText(banner.name) || isCommitText(titleOf(banner))) throw e
+          dismissals++
+          await input('click',aim(banner))
+          sent={}
+          done=await step(s,at)
+        }
+        if(!reactive(s) && done!==false) out.stepsExecuted++
+      } catch(e) {
+        fault??={step:s,...(nested && {path:at}),...(iteration && {iteration})}
+        throw e
+      }
+    }
+  }
+  // Name the failed step without its private values or the steps inside it.
+  function show(s) {
+    const {body,then,else:_,...safe}=hideInput(s,supplied), name=titleOf(view?.controls.find(c=>c.control===s.control)??{})??s.target??s.name
+    const owner={name:[s.target??s.name??name].flat().join(' ')}
+    for(const k of ['value','text','option']) if(typeof safe[k]==='string') safe[k]=privateValues.has(safe[k]) ? redacted : redactCard.call(owner,'value',safe[k])
+    if(safe.url) safe.url=barePage(safe.url)
+    if(safe.test) safe.test=show(safe.test)
+    if(safe.when) safe.when=show(safe.when.check??safe.when)
+    if(safe.checks) safe.checks=safe.checks.map(show)
+    return safe
+  }
+
+  try {
+    compiled=compileMacro(spec,options)
+    const {steps}=compiled
+    deadline=start+(spec.ms??60000)
+    signal=AbortSignal.any([AbortSignal.timeout(spec.ms??60000),options.signal].filter(Boolean))
+    await attach()
+    // An older lock belongs to a document that is not newer than the last one seen here.
+    for(const l of locks) l.docGen??=entry.docGen
+    await runBlock(steps,'steps')
+    top=undefined
+    sent={}
+    if(spec.verify?.length) { await look(); await verify(spec.verify) }
+    else await seen()
+    out.verified=out.ok=true
+  } catch(raw) {
+    const e=asError(raw)
+    if(e.errors && Array.isArray(e.errors) && e.path) out.errors=e.errors
+    for(const k of ['path','phase','hint','op','candidates','options','browserCleanup']) if(e[k]!==undefined) out[k]=e[k]
+    if(typeof e.code==='string') out.code=e.code
+    if(e.index!==undefined) out.failedAt=e.index
+    if(top!==undefined) { out.failedAt=top; out.failedStep=show(fault?.step??compiled.steps[top]) }
+    if(fault?.path) out.failedPath=fault.path
+    if(fault?.iteration) out.iteration=fault.iteration
+    // Input that went out and cannot be judged must not be sent again without a look. That it
+    // went out and that its effect is unknown are two facts.
+    if(sent.asked) out.attempted=sent.attempted===true
+    if(sent.uncertain || sent.attempted && (signal?.aborted || ['navigated','moved','timeout','closed','crashed'].includes(e.code))) out.uncertain=true
+    const named=fault?.step??{}
+    out.error=safeError(e.message,[named.target,named.name,Object.keys(named.fields??{})])
+    if(entry?.open && !signal.aborted) try { await seen() } catch { /* Preserve the original failure. */ }
+  }
+  if(locks.length+elsewhere.length) {
+    out.unverified=true
+    Object.defineProperty(out,'locks',{value:[...elsewhere,...locks]})
+  }
+  if(view) {
+    out.title=redactCodes(view.title)
+    out.url=view.url
+    out.partial=moved || view.partial
+    out.total=view.controls.length
+    const re=compiled?.filterRe, hit=t=>!re || t!=null && (re.test(String(t)) || re.test(tidy(t)))
+    // A final picture is the answer. The page is named with it, and its rows are not listed.
+    const pictured=compiled?.steps.at(-1)?.op==='shot' && !compiled.filterRe && !spec.verify?.length
+    if(spec.returnUi!==false && !pictured || !out.ok) {
+      const rows=view.controls.filter(c=>!secret(c) && [c.name,c.label,c.type,c.value].some(hit))
+      let shown=rows.slice(0,250)
+      if(!out.ok && rows.length>failureLimit) {
+        const words=new Set([(fault?.step??{}).target,Object.keys(fault?.step?.fields??{})].flat().filter(Boolean).flatMap(t=>norm(t).match(/[\p{L}\p{N}]{3,}/gu)??[]))
+        const rank=c=>(norm(titleOf(c)).match(/[\p{L}\p{N}]{3,}/gu)??[]).some(w=>words.has(w)) ? 0 : c.focused ? 1 : c.offscreen ? 3 : 2
+        const keep=new Set(rows.map((c,i)=>({c,i})).sort((a,b)=>rank(a.c)-rank(b.c) || a.i-b.i).slice(0,failureLimit).map(r=>r.c))
+        shown=rows.filter(c=>keep.has(c))
+      }
+      out.controls=shown.map(c=>{
+        const row={enabled:c.enabled??true}
+        for(const k of ['control','type','name','label','toggle','selected','value','offscreen','focused','readOnly','disabled','multiline','truncated','valueCut'])
+          if(c[k]!==undefined) row[k]=c[k]
+        if(row.value!=null) row.value=displayValue(c)
+        for(const k of ['name','label']) if(row[k]) row[k]=redactCodes(row[k])
+        return row
+      })
+      if(spec.includeText===true) out.text=redactCard('text',view.text.split('\n').filter(hit).join('\n').slice(0,12000))
+    }
+  }
+  if(out.candidates) out.candidates=out.candidates.slice(0,10)
+  out.elapsedMs=Math.round(now()-start)
   if(options.format==='dense' && !options.deferDense) {
     out.dense=formatDenseMacroResult(out)
     delete out.controls
@@ -3044,13 +4383,15 @@ export function formatDenseMacroResult(result) {
   const quote=x=>escape(JSON.stringify(String(x??'')))
   const rows=(result.total!=null ? result.controls??[] : pairText(result.controls??[])).filter(c=>!secret(c)).slice(0,250)
   const number=x=>Number.isSafeInteger(x)?x:0
-  const header=['@w'+number(result.window),quote(result.title),result.scope==='window'?'window':'page',
+  const header=[result.backend==='cdp' ? '@web' : '@w'+number(result.window),quote(result.title),result.scope==='window'?'window':'page',
     'rows='+rows.length+'/'+number(result.total??result.controls?.length)]
   if(result.partial) header.push('partial')
   if(result.session!=null) header.push('session='+quote(result.session))
   if(result.stopped) header.push('stopped='+quote(result.stopped))
   if(result.ok!=null) header.push('ok='+Number(result.ok===true),'steps='+number(result.stepsExecuted))
   if(result.failedAt!=null) header.push('failedAt='+number(result.failedAt))
+  if(result.failedPath) header.push('path='+quote(result.failedPath))
+  if(result.iteration) header.push('iteration='+number(result.iteration))
   if(result.resumeId) header.push('resume='+quote(result.resumeId))
   if(result.shot?.frame) header.push('frame='+number(result.shot.frame))
   const lines=[header.join(' ')]
@@ -3059,8 +4400,8 @@ export function formatDenseMacroResult(result) {
     const {x,y}=markCenter(mark)
     lines.push('@mark '+number(mark.id)+' '+quote(redactCard('label',mark.label??mark.kind))+' '+number(x)+','+number(y))
   }
-  for(const k of ['instruction','hint','code','phase','completed','unknownThrough','attempted','uncertain','displayReset','windowClosed','popup','png','clipboardCopied',
-    'inkCompleted','unverified','jitHit','jit','watch','ocr','activate','reflex','findVisual','visual','pageText','candidates','errors','failedChecks','remaining','localSteps']) {
+  for(const k of ['url','instruction','hint','code','phase','completed','unknownThrough','attempted','uncertain','browserCleanup','displayReset','windowClosed','popup','png','clipboardCopied',
+    'inkCompleted','unverified','jitHit','jit','blocks','waitStable','scroll','watch','ocr','activate','reflex','findVisual','visual','pageText','text','dialogs','popups','candidates','errors','failedChecks','remaining','localSteps']) {
     if(result[k]!=null && (!Array.isArray(result[k]) || result[k].length)) lines.push(k+' '+escape(JSON.stringify(result[k])))
   }
   for(const b of result.bound??[]) lines.push('~ '+number(b.step)+' '+quote(b.requested)+' '+quote(b.actual)+(b.source?' source='+quote(b.source):''))

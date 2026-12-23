@@ -12,7 +12,7 @@ import { workflowSchema } from './workflow.mjs'
 import { routineFields } from './routines.mjs'
 
 const control = new Controller()
-const VERSION='6.0.0'
+const VERSION='6.1.0'
 const macroExample='{"command":"macro","keepSession":true,"macro":{"window":10,"scope":"window","steps":[]}}'
 const legacyTool = {
   name:'desktop_legacy',
@@ -69,11 +69,11 @@ const variants=macroSchema.properties.steps.items.oneOf
 const opNames=variants.map(v=>v.properties.op.enum[0])
 const fieldsOf=op=>variants.find(v=>v.properties.op.enum[0]===op)?.properties??{}
 const int={type:'integer'}, bool={type:'boolean'}, str={type:'string'}
-const region={type:'array',items:int}, options={type:'array',items:{anyOf:[str,{type:'object'}]}}
+const region={type:'array',items:int}, options={type:'array',items:{}}, nested=options
 const stepSchema={type:'object',required:['op'],properties:{
   op:{type:'string',enum:opNames},target:{anyOf:[{type:'string'},{type:'array',items:{type:'string'}}]},
   role:{type:'string'},exact:{type:'boolean'},optional:{type:'boolean'},control:{type:'integer'},
-  fields:{type:'object',description:'fillForm maps labels to text, {value,format} or bool.'},
+  fields:{type:'object',description:'fillForm: label to text, {value,format} or bool.'},
   type:str,
   value:{type:'string'},name:{type:'string'},ms:{type:'integer'},keys:{type:'string'},hold:int,
   app:{type:'string'},url:{type:'string'},newTab:{type:'boolean'},text:{type:'string'},option:{type:'string'},
@@ -81,35 +81,39 @@ const stepSchema={type:'object',required:['op'],properties:{
   multiline:{type:'boolean'},desired:{type:'boolean'},enter:{type:'boolean'},verify:{type:'boolean'},
   button:actionSchema.properties.button,double:{type:'boolean'},dx:{type:'integer'},dy:{type:'integer'},
   direction:fieldsOf('scroll').direction,amount:{type:'integer'},
-  action:actionSchema.properties.action,find:{type:'string'},times:int,
+  action:str,find:{type:'string'},times:int,
   allowOffscreen:{type:'boolean'},unique:{type:'boolean'},tol:int,untilText:{type:'string'},
   // Advertised only while the macro engine accepts them too.
   stableFrames:fieldsOf('reflex').stableFrames,
   icon:str,
   visualFallback:bool,
-  frame:{type:'integer'},points:{type:'array',items:{type:'array',items:{type:'integer'}},description:'stroke takes 2-64 [x,y].'},x:{type:'integer'},y:{type:'integer'},background:{type:'boolean'},
-  som:bool,mark:actionSchema.properties.mark,gapMs:actionSchema.properties.gapMs,
-  shapes:{type:'array',maxItems:32,items:{type:'object'},description:'ink uses kind ellipse, arc, bezier, rect, pill, poly, hatch or path.'},
+  frame:{type:'integer'},points:{type:'array',items:{type:'array',items:{type:'integer'}},description:'2-64 [x,y].'},x:{type:'integer'},y:{type:'integer'},background:{type:'boolean'},
+  som:bool,settle:bool,mark:int,gapMs:int,
+  shapes:{type:'array',items:{},description:'kind: ellipse, arc, bezier, rect, pill, poly, hatch, path.'},
+  test:{type:'object'},maxIterations:int,body:nested,then:nested,else:nested,checks:nested,dialog:str,stableMs:int,maxMs:int,
   color:str,region,options,
-  output:{type:'string',enum:['regions','shot','ocr','none']},when:{type:'object'},repeat:{type:'object',properties:{times:{type:'integer',minimum:1,maximum:25},until:{type:'object'}}}
+  output:str,when:{type:'object'},repeat:{type:'object',properties:{times:{type:'integer',maximum:25},until:{type:'object'}}}
 }}
 const checkSchema=macroSchema.properties.verify.items
 // The engine checks the full nested schemas, ranges and field combinations.
-const [shotFlag,{required:_,...shotSchema}]=macroSchema.properties.shot.anyOf
-const plainShot={...shotSchema,properties:{...shotSchema.properties,...Object.fromEntries(['x','y','w','h','quality','max'].map(k=>[k,int]))}}
-const frontierMacroSchema={type:'object',additionalProperties:false,properties:{...macroSchema.properties,
-  window:int,pid:int,ms:int,
-  verify:{type:'array',items:{...checkSchema,properties:{...checkSchema.properties,ms:int,control:int,name:str,region,options}}},
+const [shotFlag,{properties:shotFields}]=macroSchema.properties.shot.anyOf
+const plain=field=>field.type==='integer'?int:field
+const plainShot={type:'object',properties:Object.fromEntries(Object.entries(shotFields).map(([k,v])=>[k,plain(v)]))}
+// autoStart is listed once, beside macro.
+const {autoStart:_,...macroFields}=macroSchema.properties
+const frontierMacroSchema={type:'object',additionalProperties:false,properties:{...macroFields,
+  window:int,pid:int,ms:int,titlePattern:str,includeText:bool,allowLocalFara:bool,returnUi:bool,dismiss:{type:'array',items:str},
+  verify:{type:'array',items:{type:'object',properties:{...checkSchema.properties,ms:int,control:int,name:str,format:str,region,options},required:checkSchema.required}},
   shot:{anyOf:[shotFlag,plainShot]},
   filter:str,fresh:bool,
-  steps:{type:'array',maxItems:macroSchema.properties.steps.maxItems,items:stepSchema,description:'Omit to inspect. Commit by exact label after verified fills, never in repeat or via visual. Visual checks need a question in value and region [x,y,w,h].'}
+  steps:{type:'array',maxItems:macroSchema.properties.steps.maxItems,items:stepSchema,description:'Omit to inspect. Commit by exact label after verified fills, never in repeat, until or via visual. Visual checks: question in value, region [x,y,w,h]. until runs body, branch then or else, by test.'}
 }}
-const recovery={format:{type:'string',enum:['dense','json']},resume:{type:'string',description:'Single-use ID with retained session. Omit macro.'},
-  replace:{type:'object',required:['op'],description:'Replace failed step on resume.'},
-  jit:{description:'Learn verified steps. Replay with params and no steps.',anyOf:[{type:'boolean'},{type:'object',properties:{name:{type:'string'},params:{type:'object'}}}]}}
+const recovery={format:{type:'string',enum:['dense','json']},resume:{type:'string',description:'Single-use ID. Omit macro.'},
+  replace:{type:'object',required:['op'],description:'New first step on resume.'},
+  jit:{description:'Learn verified steps. Replay with params, no steps.',anyOf:[{type:'boolean'},{type:'object',properties:{name:{type:'string'},params:{type:'object'}}}]}}
 Object.assign(legacyTool.inputSchema.properties,recovery)
 const envelopeFields=['session','finish','keepSession','finishOnSuccess','autoStart',...Object.keys(recovery)]
-const tool={name:'desktop',description:`SlopDive ${VERSION}. Inspect, act and verify via macro. Dense by default. Use shot som:true then frame + mark for click, hover or drag. End with finish:true or stop. Never replay uncertain input.`,
+const tool={name:'desktop',description:`SlopDive ${VERSION}. Act and verify via macro. backend:"cdp" drives its own headless Chrome, persistent keeps logins. No UIA: shot som+settle, then mark. End with finish:true or stop. Never replay uncertain input.`,
   inputSchema:{type:'object',additionalProperties:false,required:['command'],properties:{
     command:{type:'string',enum:['macro','run','stop','status']},macro:frontierMacroSchema,
     actions:{type:'array',maxItems:64,items:{type:'object',required:['op'],properties:{op:actionSchema.properties.op}}},
@@ -190,9 +194,9 @@ function content(r,full=false) {
     delete item.data
   }
   for (const key of ['peek','preview','shot']) if (r[key]?.data) {
-    const {data,...meta} = r[key]
+    const {data,mimeType='image/jpeg',...meta} = r[key]
     r[key] = meta
-    blocks.push({type:'image',mimeType:'image/jpeg',data})
+    blocks.push({type:'image',mimeType,data})
   }
   if (r.stopped && r.stopped !== 'finished') r.instruction = 'Control ended. Halt this task. Do not restart or switch input tools.'
   let text
@@ -307,6 +311,16 @@ async function call(id, args) {
     ownsGate=true
   }
   try {
+    // Release comes first. No stray option of another command may keep a session open.
+    if(args.command==='stop') {
+      const stopId=args.session ?? control.activeSession
+      if(typeof stopId!=='string' || !stopId) throw Error('Missing session.')
+      const r=await control.stop(stopId) // Also after a session that had already ended.
+      if(background?.session===stopId) background=undefined
+      if(inFlight===undefined) measure({command:'stop',session:stopId},r,started)
+      if(r.browserCleanup) Object.assign(r,{ok:false,instruction:'The browser of this session is not fully cleaned up. Repeat command:"stop" with this session.'})
+      return content(r)
+    }
     if(args.command==='macro'){
       claim()
       const owned=args.session===undefined && control.activeSession && background?.session!==control.activeSession ? control.activeSession : args.session
@@ -323,8 +337,8 @@ async function call(id, args) {
       if(!owned && !r.session)r.timing={requests:1,actions:r.stepsExecuted??0,images:r.shot?.data?1:0,slopMs:Math.round(performance.now()-started),...r.timing}
       return content(r,args.format==='json')
     }
-    // These always return JSON. A stray format must not block a release.
-    const formatted=args.format!==undefined && !['status','stop'].includes(args.command)
+    // Status always returns JSON, whatever the format.
+    const formatted=args.format!==undefined && args.command!=='status'
     if(args.macro!==undefined || args.resume!==undefined || args.replace!==undefined || args.jit!==undefined || formatted)throw Error('Use macro options only with command macro.')
     if(args.keepSession!==undefined)throw Error('Use boolean keepSession only with command macro.')
     if(args.command!=='workflow' && args.workflow!==undefined)throw Error('Use workflow options only with command workflow.')
@@ -344,14 +358,6 @@ async function call(id, args) {
     if (args.command === 'route') {
       if (args.actions || args.finish) throw Error('Route takes no desktop actions.')
       return content(route(args.routing,control.status==='active' || control.status==='stopping'))
-    }
-    if (args.command === 'stop') {
-      const stopId=args.session ?? control.activeSession
-      if (!stopId) throw Error('Missing session.')
-      const r=await control.stop(stopId)
-      if (background?.session===stopId) background=undefined
-      if (inFlight===undefined) measure(stopId===args.session ? args : {...args,session:stopId},r,started)
-      return content(r)
     }
     claim()
     if(wf){

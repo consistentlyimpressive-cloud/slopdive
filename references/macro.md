@@ -1,4 +1,4 @@
-﻿# Macro reference (SlopDive v6.0.0)
+﻿# Macro reference (SlopDive v6.1.0)
 
 Call `desktop` with `command:"macro"`. Put `session`, `keepSession`, `finish`, `resume`, `replace`, `format` and `jit` at the envelope. A new macro session stays open across calls by default until `finish:true`, `command:"stop"`, or an explicit `keepSession:false` (with an automatic 90s idle release failsafe). A retained session owns desktop control.
 
@@ -13,7 +13,7 @@ Call `desktop` with `command:"macro"`. Put `session`, `keepSession`, `finish`, `
 - For wheel input use `{"op":"scroll","direction":"up","times":6}` with `up`, `down`, `left` or `right` and optional `amount` (1–1000 ticks, default 3). You can instead pass signed `dx` and/or `dy` in wheel ticks (−1000 to 1000, positive right/down). Both forms accept `times` from 1 to 20.
 - `fillForm` maps labels to strings for edits and combos, booleans for radios and checkboxes, or objects with `value` and `format`. Formats include `card16`, `expiry`, `phoneUS`, `dateDMY` and `dateMDY`. Common variants of a label, such as CVC for Security code or ZIP for Postal code, bind only to a single clear match and appear as `~` rows. Billing never matches shipping, and numbers must agree. Use `fill` with `multiline:true` for a verified multiline editor. Use `type` or `paste` at the focused caret. Use `key` with `keys` for a single chord, `scroll` for wheel input and `filePick` for authorized files.
 - For fast insertion of large or multiline blocks, use `{"op":"paste","text":"<!doctype html>\n<p>Hello</p>"}`. The optional `target` or `control` must identify the focused writable editor. Omit both to use the unique focused editor. `value` is an alias for `text`. Supply 1–65,536 UTF-16 code units. Tabs and template expressions stay literal, and line breaks become CRLF. This replaces the Windows clipboard and sends Ctrl+V once. Bare `{"op":"paste"}` uses the existing clipboard. Inspect the result before retrying an uncertain paste.
-- `wait` delays. `waitFor` polls a target or title and accepts `untilText` as an alias for `target`. Use `assert` inline or `verify` at the end with optional polling `ms`. Checks include `fieldEquals`, `textNear`, `anyTextIncludes`, `titleIncludes`, `controlExists` and `controlAbsent`. For `textNear`, supply a unique label in `name` and the expected adjacent value in `value`. `fieldEquals` takes a `name` or a `control` ID.
+- `wait` delays. Prefer `waitStable` or a shot with `settle:true` (see [Settle instead of sleeping](#settle-instead-of-sleeping)). `waitFor` polls a target or title and accepts `untilText` as an alias for `target`. Use `assert` inline or `verify` at the end with optional polling `ms`. Checks include `fieldEquals`, `textNear`, `anyTextIncludes`, `titleIncludes`, `controlExists` and `controlAbsent`. For `textNear`, supply a unique label in `name` and the expected adjacent value in `value`. `fieldEquals` takes a `name` or a `control` ID.
 - Add `visualFallback:true` to `waitFor` to also look for `untilText` on screen, with an optional `region`. It sends no input and returns the frame and point as `findVisual`. It cannot be used with `absent`.
 - `drag` moves from `target` (or `control`) to the label in `value`, or by `dx` and `dy` pixels. With `x` and `y` it starts at a point in `frame`, or in the latest frame of the same session. `button` and `ms` are optional. `visualFallback:true` finds both labels on screen if UI Automation does not list them. A drag never commits.
 - `stroke` presses once and moves along `points`, a list of 2 to 64 [x,y] pixels in `frame`, or in the latest frame of the same session. Use it to paint, draw, lasso or trace a curve. `button` is optional, and so is `ms` (1–5000) for the whole path. See [Pixels and patterns](#pixels-and-patterns).
@@ -32,6 +32,43 @@ Add `repeat` to one reversible step. Slop checks `until` before the first action
 
 Use `times` from 1 to 25. The older spelling `max` has the same limit. Choose one. The macro deadline still applies. An unmet final check stops the macro with `Repeat exhausted`. Each completed iteration counts toward `stepsExecuted`. A failed loop has one source index in `failedAt` and no resume ID. Commits, Enter, opaque actions and pixel input are forbidden in a repeat.
 
+## Until, branch and dismiss
+
+These steps let one macro react to what it finds.
+
+- `until` tests first, then runs `body`, and tests again after each pass. Give `maxIterations` from 1 to 25. It ends when `test` passes. It fails with `UNTIL_EXHAUSTED` at the limit, or with `UNTIL_STALLED` as soon as the screen repeats after input, for example at the end of a list.
+- `branch` reads `test` once and runs `then`, or the optional `else`. If the view cannot tell, such as a cut scan or two fields with that name, it stops with `UNCERTAIN_TEST` and runs neither.
+- `dismiss` clicks `target` once if `dialog` is on screen or in the title of a popup, and checks that it closed. Without the dialog it does nothing. `target` can be a list of exact labels.
+
+```json
+{"command":"macro","macro":{"window":10,"scope":"window","steps":[{"op":"dismiss","dialog":"What's new","target":"Not now"},{"op":"until","test":{"type":"controlExists","value":"Results"},"maxIterations":10,"body":[{"op":"click","target":"Next"}]},{"op":"branch","test":{"type":"controlExists","value":"List view"},"then":[{"op":"click","target":"List view"}],"else":[{"op":"scroll","direction":"down"}]}]}}
+```
+
+Nest them at most 2 deep, with up to 64 steps in total. The body of `until` takes only reversible, labelled steps: no commit, Enter, `type`, `paste`, pixel input or `repeat`. A branch can commit by exact label, except when its test is `visual`. Neither can open or switch windows. `stepsExecuted` counts every completed inner step, and `blocks` lists the iterations or the side taken. A failure inside names the top step in `failedAt`, the inner one in `failedPath` and the `iteration`, and it gives no resume ID.
+
+## Settle instead of sleeping
+
+`{"op":"waitStable"}` watches the pixels of the window and returns as soon as they rest. `stableMs` (40-1000, default 140) is how long they must not change, `minChangeMs` (0-3000, default 500) how long to wait for the first change, and `maxMs` (100-15000, default 2500) the limit. A video or a spinner never rests. The step then still passes and reports `settled:false` in `waitStable`.
+
+A shot takes the same wait with `settle:true` and the optional `settleMs`, `maxSettleMs` and `minChangeMs`. After a click, that replaces both a `wait` and a scan.
+
+```json
+{"command":"macro","session":"SESSION","macro":{"window":10,"steps":[{"op":"click","frame":7,"mark":3},{"op":"shot","som":true,"settle":true,"maxSettleMs":4000}]}}
+```
+
+## Web pages without the desktop
+
+Set `backend:"cdp"` on the macro to work in a private Chrome of this session. It is headless unless you pass `headless:false`. Input goes to the page itself, so the focus, pointer and clipboard of the user stay free. By default the profile is fresh and empty; pass `persistent:true` (or set `SLOP_CDP_PERSISTENT=1` / `SLOP_CDP_PROFILE`) to reuse a dedicated SlopDive profile (`~/.slop/cdp-profile`, always separate from the user's own Chrome) across sessions. Use the desktop backend for the user's own browser.
+
+```json
+{"command":"macro","keepSession":true,"macro":{"backend":"cdp","steps":[{"op":"open","url":"https://example.com/form"},{"op":"fillForm","fields":{"Name":"Ari","Subscribe":true}},{"op":"assert","type":"fieldEquals","name":"Name","value":"Ari"},{"op":"click","target":"Next"},{"op":"waitFor","target":"Thank you"}]}}
+```
+
+- Start with `open` and a `url`. Later macros keep the page if they pass `backend:"cdp"` and the same session. `steps:[]` inspects it. `finish:true` or `command:"stop"` closes Chrome and deletes temporary profiles (keeping persistent profiles intact).
+- It takes `open`, `navigate`, `click`, `fill`, `fillForm`, `select`, `toggle`, `scroll`, `waitFor`, `wait`, `waitStable`, `assert`, `shot`, `extract`, `until`, `branch` and `dismiss`. One tick of `scroll` is 100 pixels. A shot with `crop:"full"` shows the whole page. Everything else, such as keys, marks, pixels and visual checks, needs the desktop.
+- Rows use the same names, control IDs and `filter`. `includeText:true` adds the page text. After a click, Slop waits for the DOM to rest, and up to 3 seconds for the next target to appear.
+- All commit gates apply. Password fields are never listed or filled. Links that open a new tab are not followed. Their addresses appear in `popups`.
+
 ## Opt-in visual checks
 
 Use `type:"visual"` in `assert`, `when`, `repeat.until` or `verify` for a reversible decision about a small region. The host must enable `SLOP_DECIDE=cloud`, list the app in `SLOP_DECIDE_APPS` (comma separated) and configure Gemini credentials. Only opt in when authorized to share the crop and question with `gemini-decision-2`. Never include sensitive content. The crop uses the latest frame of this window or, without a frame, client pixels. Use [x,y,width,height] with each dimension at least 16, at most 1250 by 540, and at most 360,000 pixels.
@@ -41,6 +78,18 @@ Use `type:"visual"` in `assert`, `when`, `repeat.until` or `verify` for a revers
 ```
 
 A negative answer fails an assertion or skips a conditional step. With 2-16 `options` (strings or objects with `id` and `when`), a confident selection passes and `visual.value` reports its ID. A disabled, blocked or uncertain decision stops the macro with the reason. Visual checks never clear field locks, authorize a commit or provide proof for JIT replay. The optional `ms` limits the model request.
+
+Ask several questions about one region together. An `assert` takes up to 16 `checks` in place of `type` and `value`. Visual checks of the same region in `checks`, in `verify` or in consecutive `assert` steps share one capture and one request, up to 8 at a time.
+
+```json
+{"command":"macro","macro":{"window":10,"steps":[{"op":"assert","checks":[{"type":"visual","value":"Is the lamp lit?","region":[100,60,80,60]},{"type":"visual","value":"Is the door open?","region":[100,60,80,60]}]}]}}
+```
+
+A visual choice clicks one of 2 to 16 look-alike marks. Describe it in `visual` and give the `region` around the marks, with `frame` or the latest numbered shot. It refuses the whole region if any label in it is a commit. Confirm the result with a check that is not visual before the next click by pixels.
+
+```json
+{"command":"macro","session":"SESSION","macro":{"window":10,"steps":[{"op":"click","visual":"the brush with a soft round tip","region":[20,60,240,180],"frame":7}]}}
+```
 
 ## Qt and other native apps
 
@@ -166,9 +215,11 @@ A replay reports `jitHit` with its `name`, `steps` and `tier`. A `JIT_MISS` runs
 
 Workflows last until the process exits. Set `SLOP_JIT_PATH` to a file path to keep them. `saved:true` and `tier:"disk"` mean that this workflow is in that file. `saved:false` and `tier:"memory"` mean that it is only in this process, for example because it has a commit without an assertion. The file holds labels, parameter names and hashes, never values.
 
+Slop also remembers the role and a hash of the automation ID of each control. If a later replay finds no control with the learned label, it uses the one control that still has that ID and role, and lists it as a `~` row with `source="healed"`. It never does this for a commit.
+
 ## Output
 
-Dense MCP rows start with an `@w` window header and JSON-quoted labels and values. Codes include e (edit), b (button), c (checkbox), r (radio), o (combo), l (link) and t (text). Flags show offscreen (^), disabled (-), read-only (!), focused (*) and truncated (~). `rows` gives the rows shown and the total found, also with `returnUi:false`. Use envelope `format:"json"` for structured rows. Programmatic `connect()` defaults to JSON. `returnUi:false` suppresses successful rows. Failures include available fresh UI, limited to 48 rows: the focused control, rows that match the failed step or check, then the nearest controls. `rows=48/190` shows that there are more. Inspect with `steps:[]`, and a `filter` if you need one, to read them all. `SLOP_LEGACY=1` additionally lists `desktop_legacy`.
+Dense MCP rows start with an `@w` window header, or `@web` for `backend:"cdp"`, and JSON-quoted labels and values. Codes include e (edit), b (button), c (checkbox), r (radio), o (combo), l (link) and t (text). Flags show offscreen (^), disabled (-), read-only (!), focused (*) and truncated (~). `rows` gives the rows shown and the total found, also with `returnUi:false`. Use envelope `format:"json"` for structured rows. Programmatic `connect()` defaults to JSON. `returnUi:false` suppresses successful rows. Failures include available fresh UI, limited to 48 rows: the focused control, rows that match the failed step or check, then the nearest controls. `rows=48/190` shows that there are more. Inspect with `steps:[]`, and a `filter` if you need one, to read them all. `SLOP_LEGACY=1` additionally lists `desktop_legacy`.
 
 The response that releases a session ends with one timing row. `slop` is time spent in Slop and `between` is time spent waiting for the caller. `command:"status"` returns the same totals as `timing` until another session starts.
 

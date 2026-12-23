@@ -7,6 +7,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Automation;
 using System.Windows.Forms;
 using Map = System.Collections.Generic.Dictionary<string,object>;
@@ -485,6 +486,7 @@ namespace Slop
                 mirrors.Remove(h);
                 scanned.Remove(h);
                 pageRoots.Remove(h);
+                shapes.Remove(h);
                 if(lastWindowFrame!=null && lastWindowFrame.Window==h) ForgetFrame();
                 Capture.RetireWindow(h);
             }
@@ -545,6 +547,7 @@ namespace Slop
             targets.Clear();
             lastShell=null;
             scanned.Clear();
+            shapes.Clear();
             stableIds.Clear();
             pageRoots.Clear();
             mirrors.Clear();
@@ -556,7 +559,7 @@ namespace Slop
         }
 
         static object Describe(int id, Observed item, AutomationElement.AutomationElementInformation cur, System.Windows.Rect b,
-                               bool cachedSelection=false)
+                               ScanReader reader=null)
         {
             var result = new Map(12) {
                 {"control",id},{"type",item.Type.ProgrammaticName.Substring("ControlType.".Length)},
@@ -567,22 +570,20 @@ namespace Slop
             };
             AddSemantics(item.Element,item.Type,result);
             if(item.Name.Length>180) result["truncated"]=true;
+            if(reader==null) { ReadSelection(item,result,false); return result; }
+            bool retry;
             try
             {
-                ReadSelection(item,result,cachedSelection);
+                ReadSelection(item,result,true);
                 // Missing state is normal on buttons that don't toggle. Retry
                 // only if the provider actually exposed the matching pattern.
                 object pattern;
-                if(cachedSelection && !result.ContainsKey("selected") && !result.ContainsKey("toggle") &&
+                retry=!result.ContainsKey("selected") && !result.ContainsKey("toggle") &&
                    (item.Element.TryGetCachedPattern(SelectionItemPattern.Pattern,out pattern) ||
-                    item.Element.TryGetCachedPattern(TogglePattern.Pattern,out pattern)))
-                    ReadSelection(item,result,false);
+                    item.Element.TryGetCachedPattern(TogglePattern.Pattern,out pattern));
             }
-            catch(InvalidOperationException)
-            {
-                if(!cachedSelection) throw;
-                ReadSelection(item,result,false);
-            }
+            catch(InvalidOperationException) { retry=true; }
+            if(retry) reader.Read(delegate { ReadSelection(item,result,false); return result; });
             return result;
         }
 
@@ -1269,6 +1270,11 @@ namespace Slop
 
         const int ScanNodes = 4000;
         const int ScanMilliseconds = 2000;
+        // Nameless wrappers never become a row. They have an allowance of their
+        // own, so that thousands of them cannot crowd out the real controls.
+        const int ScanWrappers = 12000;
+        // HTML parsers stop nesting at 512 levels. Anything deeper is a loop.
+        const int ScanDepth = 512;
         static readonly AutomationProperty[] ScanProperties={
             AutomationElement.NameProperty,AutomationElement.ControlTypeProperty,
             AutomationElement.BoundingRectangleProperty,AutomationElement.IsOffscreenProperty,
@@ -1290,6 +1296,7 @@ namespace Slop
                 cache.Add(AutomationElement.IsTextPatternAvailableProperty);
                 cache.Add(AutomationElement.IsValuePatternAvailableProperty);
                 cache.Add(AutomationElement.ProcessIdProperty);
+                cache.Add(AutomationElement.FrameworkIdProperty);
                 cache.Add(SelectionItemPattern.Pattern);
                 cache.Add(SelectionItemPattern.IsSelectedProperty);
                 cache.Add(TogglePattern.Pattern);
@@ -1311,16 +1318,98 @@ namespace Slop
             catch(InvalidOperationException) { return el.Current; }
         }
 
-        static bool ScanPassword(AutomationElement el)
+        static object CachedPassword(AutomationElement el)
         {
+            try { return el.GetCachedPropertyValue(AutomationElement.IsPasswordProperty,true); }
+            catch(OperationCanceledException) { throw; }
+            catch(ElementNotAvailableException) { throw; }
+            catch(Exception) { return null; }
+        }
+
+        // Chromium's D3D host pane and Qt's Win32 title bar omit IsPassword.
+        // Only a known structural role without either field pattern can omit
+        // the property. An unreadable cache entry is not NotSupported.
+        static readonly HashSet<ControlType> StructuralRoles=new HashSet<ControlType> {
+            ControlType.Pane,ControlType.Group,ControlType.Custom,ControlType.Button,
+            ControlType.Tab,ControlType.TabItem,ControlType.Header,ControlType.HeaderItem,
+            ControlType.ToolBar,ControlType.Image,ControlType.ScrollBar,ControlType.Thumb,
+            ControlType.TitleBar,ControlType.MenuBar,ControlType.MenuItem,ControlType.Menu,
+            ControlType.StatusBar,ControlType.Separator,ControlType.CheckBox,ControlType.RadioButton
+        };
+        static bool NoFieldPatterns(AutomationElement el)
+        {
+            var text=CachedProperty(el,AutomationElement.IsTextPatternAvailableProperty);
+            var value=CachedProperty(el,AutomationElement.IsValuePatternAvailableProperty);
+            return (Equals(text,false) || text==AutomationElement.NotSupported) &&
+                   (Equals(value,false) || value==AutomationElement.NotSupported);
+        }
+        static bool StructuralRole(AutomationElement el)
+        {
+            var framework=CachedProperty(el,AutomationElement.FrameworkIdProperty) as string;
+            return (framework=="Win32" || framework=="Chrome" || framework=="Chromium" || framework=="Qt") &&
+                   StructuralRoles.Contains(CachedProperty(el,AutomationElement.ControlTypeProperty) as ControlType) &&
+                   NoFieldPatterns(el);
+        }
+
+        // Native window chrome may expose protection only through MSAA.
+        // Require an explicit state from the backing control. Never use
+        // this for an edit, a failed read or a flag lost during refresh.
+        [ComImport,Guid("618736E0-3C3D-11CF-810C-00AA00389B71"),InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
+        interface AccessibleState
+        {
+            [DispId(-5007)] object this[object child] { get; } // IAccessible.accState
+        }
+        [DllImport("oleacc.dll")]
+        static extern int AccessibleObjectFromWindow(IntPtr window,int objectId,ref Guid id,out AccessibleState accessible);
+
+        static bool NativeUnprotected(IntPtr hwnd,int child)
+        {
+            const int ClientObject=-4,Protected=0x20000000;
+            var id=typeof(AccessibleState).GUID;
+            AccessibleState accessible;
+            if(AccessibleObjectFromWindow(hwnd,ClientObject,ref id,out accessible)!=0 || accessible==null) return false;
             try
             {
-                object value=el.GetCachedPropertyValue(AutomationElement.IsPasswordProperty,true);
-                if(value is bool) return (bool)value;
+                var state=accessible[child];
+                return state is int && ((int)state & Protected)==0;
             }
-            catch(InvalidOperationException) { }
-            return el.Current.IsPassword;
+            finally { Marshal.ReleaseComObject(accessible); }
         }
+
+        static bool NativeStructure(AutomationElement el,IntPtr host,out IntPtr hwnd,out int child)
+        {
+            hwnd=host;
+            child=0;
+            var type=CachedProperty(el,AutomationElement.ControlTypeProperty) as ControlType;
+            var framework=CachedProperty(el,AutomationElement.FrameworkIdProperty) as string;
+            var handle=CachedProperty(el,AutomationElement.NativeWindowHandleProperty) as int?;
+            if(!NoFieldPatterns(el)) return false;
+            // Only HWND-backed runtime IDs, not a web or custom provider
+            // claiming the name or role of a native frame.
+            var id=CachedProperty(el,AutomationElement.RuntimeIdProperty) as int[];
+            if(id==null || id.Length<2 || id[0]!=42) return false;
+            hwnd=(IntPtr)id[1];
+            if(hwnd==IntPtr.Zero || GetAncestor(hwnd,2)!=host) return false;
+            if(framework=="Win32") return type==ControlType.Window && hwnd==host && id.Length==2 && handle==id[1];
+            if(framework!="WinForm") return false;
+            string cls=WClass(hwnd);
+            if(cls.StartsWith("WindowsForms10.LISTBOX.",StringComparison.Ordinal))
+            {
+                // The WinForms list proxy uses a zero-based row index. MSAA
+                // numbers those children from one (zero means the control).
+                if(type==ControlType.ListItem && id.Length==4 && id[2]==4 && id[3]>=0 && id[3]<int.MaxValue)
+                { child=id[3]+1; return true; }
+                return type==ControlType.List || type==ControlType.ScrollBar ||
+                    type==ControlType.Thumb || type==ControlType.Button;
+            }
+            if(handle!=id[1] || id.Length!=2) return false;
+            if(cls.StartsWith("WindowsForms10.Window.",StringComparison.Ordinal))
+                return type==ControlType.Pane || type==ControlType.Group || type==ControlType.Window;
+            return cls.StartsWith("WindowsForms10.BUTTON.",StringComparison.Ordinal) &&
+                (type==ControlType.Button || type==ControlType.CheckBox || type==ControlType.RadioButton);
+        }
+
+        static bool ScanLate(Stopwatch sw) { return sw.ElapsedMilliseconds>=ScanMilliseconds; }
 
         // Never request ValueProperty in the traversal cache. Check password status first.
         static Map ScanUI(Map a,IntPtr h,int pid,Stopwatch sw,List<object> related,
@@ -1339,13 +1428,14 @@ namespace Slop
             Map result;
             try
             {
-                result=WalkUI(a,h,pid,delegate { return sw.ElapsedMilliseconds>=ScanMilliseconds; },
+                result=WalkUI(a,h,pid,delegate { return ScanMilliseconds-sw.ElapsedMilliseconds; },
                               related,exactNames,ref bare,path,read,page,publicValues,includeText);
             }
             finally { if(read!=null) read.Join(); }
-            if(read!=null && (!read.Valid || sw.ElapsedMilliseconds>=ScanMilliseconds ||
+            if(read!=null && (!read.Valid || ScanLate(sw) ||
                Foreground()!=h || ProcessOf(h)!=pid))
             {
+                shapes.Remove(h);
                 controls.Clear();
                 return new Map {{"window",h.ToInt64()},{"controls",new List<object>()},{"partial",true},{"changed",true},{"timedOut",true},{"visibleCut",false},{"offscreenCut",false}};
             }
@@ -1354,80 +1444,381 @@ namespace Slop
             return result;
         }
 
+        // What earlier walks proved about a window's tree. It only chooses how the
+        // next walk fetches that tree, never what is in it, and it holds no
+        // provider reference. Another process or title starts over.
+        sealed class TreeShape
+        {
+            internal int Pid;
+            internal string Title;
+            // Nodes met by the last complete walk of the window and of its page.
+            internal readonly int[] Nodes=new int[2];
+            internal bool Wide; // one parent held very many children
+            internal bool Slow; // one subtree took too long for a single call
+        }
+        static readonly Dictionary<IntPtr,TreeShape> shapes=new Dictionary<IntPtr,TreeShape>();
+
+        static TreeShape ShapeOf(IntPtr h,int pid)
+        {
+            TreeShape shape;
+            string title=ReadTitle(h);
+            if(shapes.TryGetValue(h,out shape) && shape.Pid==pid && shape.Title==title) return shape;
+            shape=new TreeShape {Pid=pid,Title=title};
+            if(title==null) { shapes.Remove(h); return shape; } // no cheap way to notice another page
+            if(shapes.Count>=64) shapes.Clear();
+            return shapes[h]=shape;
+        }
+
+        // Without a name these can never become a row.
+        static readonly HashSet<ControlType> WrapperTypes=new HashSet<ControlType> {
+            ControlType.Group,ControlType.Pane,ControlType.Custom,ControlType.Image,ControlType.Separator
+        };
+        // Native parents with a modest number of children. Native lists, tables
+        // and trees can hold a hundred thousand, and an unknown type may be one.
+        static readonly HashSet<ControlType> NativeGroups=new HashSet<ControlType> {
+            ControlType.Window,ControlType.Pane,ControlType.Group,ControlType.ToolBar,ControlType.MenuBar,
+            ControlType.TitleBar,ControlType.StatusBar,ControlType.Tab
+        };
+        static readonly HashSet<ControlType> ItemContainers=new HashSet<ControlType> {
+            ControlType.List,ControlType.Tree,ControlType.DataGrid,ControlType.Table,ControlType.ComboBox
+        };
+        // One row, link or button of a page, whose whole content is small.
+        static readonly HashSet<ControlType> CompactTypes=new HashSet<ControlType> {
+            ControlType.Text,ControlType.Button,ControlType.Hyperlink,ControlType.Image,ControlType.CheckBox,
+            ControlType.RadioButton,ControlType.TabItem,ControlType.ListItem,ControlType.DataItem,ControlType.HeaderItem
+        };
+
+        // Round trips of the last walk: to move through the tree, and to read
+        // again an element whose snapshot was incomplete.
+        internal static int ScanTrips,ScanReads;
+
+        struct ScanNode
+        {
+            internal AutomationElement Element;
+            internal int Depth,Known; // Known counts the levels below it already in the snapshot
+            internal bool InList;     // below a native list, table or tree
+        }
+
+        // Fetches the children of one parent, each with every property of a scan.
+        // One call per sibling and one more per leaf used to cost two round trips
+        // for each node. Web trees come in blocks instead. A native provider must
+        // first prove, by one complete walk, that its siblings end. Even after
+        // that, no provider call can be trusted to finish in time.
+        sealed class ScanTimeout : TimeoutException { }
+        sealed class ScanReader
+        {
+            const int WideChildren=400,SlowMs=600;
+            internal readonly CacheRequest Element=ScanCache(true);
+            readonly CacheRequest level=ScanCache(true),whole=ScanCache(true);
+            readonly TreeShape shape;
+            readonly IntPtr host;
+            readonly int scope;
+            readonly bool chromium,small;
+            readonly Func<long> remaining;
+            readonly Stopwatch clock=Stopwatch.StartNew();
+            AutomationElement last;
+            AutomationElement.AutomationElementInformation info;
+            bool password,wide,slow;
+            internal bool TooDeep,Incomplete;
+
+            internal ScanReader(IntPtr h,int pid,bool page,Func<long> remaining)
+            {
+                this.remaining=remaining;
+                host=h;
+                shape=ShapeOf(h,pid);
+                wide=shape.Wide;
+                slow=shape.Slow;
+                scope=page ? 1 : 0;
+                level.TreeScope=TreeScope.Element|TreeScope.Children;
+                whole.TreeScope=TreeScope.Subtree;
+                // The host element of a Chromium window names Win32 instead.
+                chromium=WClass(h).StartsWith("Chrome_WidgetWin_",StringComparison.Ordinal);
+                small=shape.Nodes[scope]>0 && shape.Nodes[scope]<=ScanNodes;
+                ScanTrips=ScanReads=0;
+            }
+
+            long Remaining() { return Math.Min(remaining(),Session.BatchRemaining()); }
+            internal bool Done() { return Remaining()<=0; }
+
+            // UIA cannot interrupt a COM call. Bound the wait, including queue
+            // time, and never let stalled providers fill the thread pool.
+            // Workers only return local results. The caller alone updates
+            // shape, page and control state, and only before the deadline.
+            static readonly SemaphoreSlim slots=new SemaphoreSlim(2,2);
+            internal T Read<T>(Func<T> read)
+            {
+                Session.Check();
+                long until=clock.ElapsedMilliseconds+Remaining();
+                if(until<=clock.ElapsedMilliseconds || !slots.Wait(0)) throw new ScanTimeout();
+                Exception failure=null;
+                var token=Session.ScanCancellation;
+                var work=Task.Run(delegate {
+                    try
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if(clock.ElapsedMilliseconds>=until) throw new ScanTimeout();
+                        return read();
+                    }
+                    catch(Exception e) { failure=e; return default(T); }
+                    finally { slots.Release(); }
+                });
+                int left=(int)Math.Max(0,until-clock.ElapsedMilliseconds);
+                if(!work.Wait(left,token) || Done()) throw new ScanTimeout();
+                Session.Check();
+                if(failure!=null) throw failure;
+                return work.Result;
+            }
+
+            // The flags of one element. A provider reports no bounds at all for an
+            // element without an area, which web pages hold by the thousand. Each
+            // flag of the live fallback then took a call of its own, eight or nine
+            // for one element. Read them again together, or not at all when the
+            // bounds cannot matter.
+            internal AutomationElement.AutomationElementInformation Info(AutomationElement el)
+            {
+                if(el==last) return info;
+                last=el;
+                return info=Snapshot(el);
+            }
+            AutomationElement.AutomationElementInformation Snapshot(AutomationElement el)
+            {
+                object flag=CachedPassword(el);
+                password=!Equals(flag,false) && flag!=AutomationElement.NotSupported;
+                if(password)
+                {
+                    if(!Equals(flag,true))
+                    {
+                        Incomplete=true;
+                        if(!(CachedProperty(el,AutomationElement.ControlTypeProperty) is ControlType)) throw new ElementNotAvailableException();
+                    }
+                    return el.Cached;
+                }
+                try
+                {
+                    IntPtr hwnd;
+                    int child;
+                    bool native=false,structural=false;
+                    if(flag==AutomationElement.NotSupported)
+                    {
+                        if(!(CachedProperty(el,AutomationElement.ControlTypeProperty) is ControlType))
+                        {
+                            Protect();
+                            throw new ElementNotAvailableException();
+                        }
+                        if(NativeStructure(el,host,out hwnd,out child))
+                        {
+                            native=Read(()=>NativeUnprotected(hwnd,child));
+                            if(!native) { password=Incomplete=true; return el.Cached; }
+                        }
+                        else structural=StructuralRole(el);
+                    }
+                    bool missing=!native && !structural && flag==AutomationElement.NotSupported,bounds=false;
+                    foreach(var property in ScanProperties)
+                    {
+                        if(property==AutomationElement.IsPasswordProperty) continue;
+                        if(el.GetCachedPropertyValue(property,true)!=AutomationElement.NotSupported) continue;
+                        if(property==AutomationElement.IsOffscreenProperty &&
+                           ((native && el.Cached.NativeWindowHandle==host.ToInt32()) || (structural && Nameless(el.Cached)))) continue;
+                        if(property==AutomationElement.BoundingRectangleProperty) bounds=true;
+                        else missing=true;
+                    }
+                    if(!missing && (!bounds || el.Cached.IsOffscreen || Nameless(el.Cached))) return el.Cached;
+                    ScanReads++;
+                    var live=Read(()=>el.GetUpdatedCache(Element));
+                    flag=CachedPassword(live);
+                    // Never excuse a lost flag, a failed refresh or a new field role.
+                    if(structural && flag==AutomationElement.NotSupported && StructuralRole(live)) return live.Cached;
+                    password=!Equals(flag,false);
+                    if(!(flag is bool)) Incomplete=true;
+                    if(!password && !(CachedProperty(live,AutomationElement.ControlTypeProperty) is ControlType))
+                        throw new ElementNotAvailableException();
+                    return live.Cached;
+                }
+                catch(ElementNotAvailableException) { throw; }
+                catch(InvalidOperationException) { throw new ElementNotAvailableException(); }
+                catch(COMException) { }
+                password=Incomplete=true;
+                return el.Cached;
+            }
+
+            // Listing and descending must use the same password decision.
+            internal bool Password(AutomationElement el)
+            {
+                if(el!=last) Info(el);
+                return password;
+            }
+
+            internal void Protect() { password=Incomplete=passwordMet=true; }
+
+            // Call only after a walk that met every node.
+            internal void Learn(int nodes)
+            {
+                shape.Nodes[scope]=nodes;
+                shape.Wide=wide;
+                shape.Slow=slow;
+            }
+            internal void Forget() { shape.Nodes[scope]=0; }
+
+            internal IEnumerable<ScanNode> Children(ScanNode parent)
+            {
+                int known=parent.Known-1;
+                AutomationElementCollection batch=known>=0 ? parent.Element.CachedChildren : null;
+                if(batch==null && Done()) yield break;
+                if(parent.Depth>=ScanDepth && (batch==null || batch.Count!=0)) { TooDeep=true; yield break; }
+                var type=CachedProperty(parent.Element,AutomationElement.ControlTypeProperty) as ControlType;
+                string framework=CachedProperty(parent.Element,AutomationElement.FrameworkIdProperty) as string;
+                bool web=framework=="Chrome" || (chromium && parent.Depth==0);
+                var next=new ScanNode {Depth=parent.Depth+1,InList=!web && (parent.InList || ItemContainers.Contains(type))};
+                if(batch==null) batch=Fetch(parent,type,framework,web,out known);
+                if(batch!=null)
+                {
+                    next.Known=known;
+                    foreach(AutomationElement child in batch) { next.Element=child; yield return next; }
+                    yield break;
+                }
+                if(Done()) yield break;
+                var tree=TreeWalker.ControlViewWalker;
+                ScanTrips++;
+                for(next.Element=Read(()=>tree.GetFirstChild(parent.Element,Element));next.Element!=null;
+                    next.Element=Read(()=>tree.GetNextSibling(next.Element,Element)))
+                {
+                    yield return next;
+                    ScanTrips++;
+                }
+            }
+
+            // Null means that this parent must be read one sibling at a time.
+            AutomationElementCollection Fetch(ScanNode parent,ControlType type,string framework,bool web,out int known)
+            {
+                known=0;
+                if(!web && (parent.InList || shape.Nodes[scope]==0 ||
+                   !(NativeGroups.Contains(type) || (type==ControlType.Custom && framework=="Qt")))) return null;
+                var el=parent.Element;
+                // A Qt top-level window can also be fetched in one call once
+                // a complete walk has established its size. Never promote an
+                // arbitrary native parent or a list to a subtree request.
+                bool qtWindow=framework=="Qt" && type==ControlType.Window;
+                bool subtree=!slow && ((small && parent.Depth==0 && (web || qtWindow)) ||
+                    (web && shape.Nodes[scope]>0 && CompactTypes.Contains(type)));
+                long start=clock.ElapsedMilliseconds;
+                try
+                {
+                    ScanTrips++;
+                    AutomationElementCollection found;
+                    if(subtree)
+                    {
+                        found=Read(()=>el.GetUpdatedCache(whole).CachedChildren);
+                        known=int.MaxValue;
+                        slow=clock.ElapsedMilliseconds-start>=SlowMs;
+                    }
+                    else if(web && !wide && !ItemContainers.Contains(type) && type!=ControlType.Edit)
+                    {
+                        // The children and theirs, so that no leaf needs a call.
+                        found=Read(delegate {
+                            using(level.Activate()) return el.FindAll(TreeScope.Children,Automation.ControlViewCondition);
+                        });
+                        known=1;
+                        if(found.Count>WideChildren || clock.ElapsedMilliseconds-start>=SlowMs) wide=true;
+                    }
+                    else found=Read(()=>el.GetUpdatedCache(level).CachedChildren);
+                    return found;
+                }
+                catch(OperationCanceledException) { throw; }
+                catch(ScanTimeout) { throw; }
+                catch(Exception)
+                {
+                    // Some providers fail a batch over a single child. Walk this
+                    // parent as before, which also reports one that is gone.
+                    if(subtree) slow=true;
+                    known=0;
+                    return null;
+                }
+            }
+        }
+
+        static bool Nameless(AutomationElement.AutomationElementInformation cur)
+        {
+            return string.IsNullOrEmpty(cur.Name) && WrapperTypes.Contains(cur.ControlType);
+        }
+
+        // An offscreen wrapper without a name or an area. Its content can still
+        // hold offscreen controls or a password field, so it is walked last and
+        // never skipped.
+        static bool Hollow(AutomationElement el)
+        {
+            if(!Equals(CachedProperty(el,AutomationElement.IsOffscreenProperty),true) ||
+               !WrapperTypes.Contains(CachedProperty(el,AutomationElement.ControlTypeProperty) as ControlType) ||
+               !string.IsNullOrEmpty(CachedProperty(el,AutomationElement.NameProperty) as string)) return false;
+            object bounds=CachedProperty(el,AutomationElement.BoundingRectangleProperty);
+            if(!(bounds is System.Windows.Rect)) return bounds==AutomationElement.NotSupported; // empty, or never fetched
+            var b=(System.Windows.Rect)bounds;
+            return b.IsEmpty || b.Width<=0 || b.Height<=0;
+        }
+
         // Stream the selected subtree in document order for text reads.
         // Default scans stream siblings breadth-first to fill wide lists
         // before probing each row for children.
-        static IEnumerable<AutomationElement> ScanElements(IntPtr h,int pid,CacheRequest cache,Func<bool> expired,
+        static IEnumerable<AutomationElement> ScanElements(IntPtr h,int pid,ScanReader reader,
                                                            List<AutomationElement> path,NativeShell shell,bool page,bool includeText)
         {
-            AutomationElement root=page && shell==null ? CachedPage(h,pid,cache) : null;
+            AutomationElement root=page && shell==null ? CachedPage(h,pid,reader.Element,reader) : null;
             if(shell!=null)
             {
                 path=null;
-                for(int i=0;i<shell.Nodes.Length-1;i++) yield return shell.Nodes[i];
+                for(int i=0;i<shell.Nodes.Length-1;i++)
+                {
+                    yield return shell.Nodes[i];
+                    if(reader.Password(shell.Nodes[i])) yield break;
+                }
                 root=shell.Nodes[shell.Nodes.Length-1];
             }
-            else if(root==null) using(cache.Activate())
+            else if(root==null)
             {
-                root=AutomationElement.FromHandle(h);
-                if(page)
-                {
-                    var info=ScanInfo(root);
-                    if(!info.IsPassword && info.ControlType!=ControlType.Document) root=PageDocument(root,h,pid) ?? root;
-                }
+                root=reader.Read(delegate { using(reader.Element.Activate()) return AutomationElement.FromHandle(h); });
+                if(page && !reader.Password(root) && root.Cached.ControlType!=ControlType.Document)
+                    root=PageDocument(root,h,pid,reader) ?? root;
             }
             yield return root;
-            if(ScanPassword(root)) yield break;
-            var tree=TreeWalker.ControlViewWalker;
+            if(reader.Password(root)) yield break;
+            var top=new ScanNode {Element=root};
             if(includeText)
             {
                 // Visit each card's descendants before its next sibling. Keep
                 // only the current branch and never step outside the scan root.
-                var ancestors=new Stack<AutomationElement>();
-                if(expired()) yield break;
-                Session.Check();
-                var node=tree.GetFirstChild(root,cache);
-                while(node!=null)
+                var branch=new Stack<IEnumerator<ScanNode>>();
+                branch.Push(reader.Children(top).GetEnumerator());
+                while(branch.Count!=0 && !reader.Done())
                 {
-                    yield return node;
-                    if(expired()) yield break;
                     Session.Check();
-                    var child=ScanPassword(node) ? null : tree.GetFirstChild(node,cache);
-                    if(child!=null)
-                    {
-                        ancestors.Push(node);
-                        node=child;
-                        continue;
-                    }
-                    node=tree.GetNextSibling(node,cache);
-                    while(node==null && ancestors.Count!=0 && !expired())
-                    {
-                        Session.Check();
-                        node=tree.GetNextSibling(ancestors.Pop(),cache);
-                    }
+                    var siblings=branch.Peek();
+                    if(!siblings.MoveNext()) { branch.Pop(); continue; }
+                    var node=siblings.Current;
+                    yield return node.Element;
+                    if(reader.Done()) yield break;
+                    if(!reader.Password(node.Element)) branch.Push(reader.Children(node).GetEnumerator());
                 }
                 yield break;
             }
-            var parents=new Queue<AutomationElement>();
-            parents.Enqueue(root);
-            while(parents.Count!=0 && !expired())
+            Queue<ScanNode> parents=new Queue<ScanNode>(),hollow=new Queue<ScanNode>();
+            parents.Enqueue(top);
+            while(parents.Count+hollow.Count!=0 && !reader.Done())
             {
                 Session.Check();
-                var parent=parents.Dequeue();
+                var parent=(parents.Count!=0 ? parents : hollow).Dequeue();
                 if(path!=null)
                 {
-                    var kind=ScanInfo(parent).ControlType;
-                    if(path.Count<4 && (kind==ControlType.Window || kind==ControlType.Pane)) path.Add(parent);
+                    var kind=parent.Element.Cached.ControlType;
+                    if(path.Count<4 && (kind==ControlType.Window || kind==ControlType.Pane)) path.Add(parent.Element);
                     else path=null;
                 }
                 bool first=true;
-                for(var child=tree.GetFirstChild(parent,cache);child!=null;child=tree.GetNextSibling(child,cache))
+                foreach(var child in reader.Children(parent))
                 {
                     if(!first) path=null;
                     first=false;
-                    yield return child;
-                    if(expired()) yield break;
-                    if(!ScanPassword(child)) parents.Enqueue(child);
+                    yield return child.Element;
+                    if(reader.Done()) yield break;
+                    if(!reader.Password(child.Element)) (Hollow(child.Element) ? hollow : parents).Enqueue(child);
                     Session.Check();
                 }
             }
@@ -1439,7 +1830,7 @@ namespace Slop
             ControlType.ListItem,ControlType.DataItem,ControlType.Slider,ControlType.Spinner,ControlType.TreeItem
         };
 
-        static Map WalkUI(Map a,IntPtr h,int pid,Func<bool> expired,List<object> related,
+        static Map WalkUI(Map a,IntPtr h,int pid,Func<long> remaining,List<object> related,
                           HashSet<string> exactNames,ref bool bare,List<AutomationElement> path,NativeShell shell,
                           bool page,bool publicValues,bool includeText)
         {
@@ -1450,7 +1841,7 @@ namespace Slop
             // Fetch the properties every row needs with each navigation call.
             // Electron apps with the screen reader flag expose 1,000+ nodes, and
             // a cached walk reads them about three times faster than Current.
-            var cache = ScanCache(true);
+            var reader = new ScanReader(h,pid,page,remaining);
             // Stable IDs use cached runtime IDs. Only hybrid scans expose them.
             bool identities = values && a.ContainsKey("hybridIds");
 
@@ -1461,25 +1852,23 @@ namespace Slop
             int scrollLimit=!collectOffscreen ? 0 : includeText ? 220 : 120;
             var deferred=collectOffscreen && !includeText ? new List<object>() : null;
             var results = new List<object>(limit);
-            int seen=0,visibleCount=0,offscreenCount=0;
-            bool visibleCut=false,offscreenCut=false,changed=false;
+            int seen=0,wrappers=0,visibleCount=0,offscreenCount=0;
+            bool visibleCut=false,offscreenCut=false,changed=false,ended=false,timedOut=false;
             passwordMet=false;
             try
             {
-                foreach(var el in ScanElements(h,pid,cache,expired,path,shell,page,includeText))
+                foreach(var el in ScanElements(h,pid,reader,path,shell,page,includeText))
                 {
                     Session.Check();
+                    if(reader.Done()) break;
+                    if(visibleCount==limit && offscreenCount==scrollLimit) { ended=true; break; }
+                    var cur = reader.Info(el);
+                    bool password=reader.Password(el);
+                    if(password) passwordMet=true;
                     // Probe one more node so an exact fit is still complete.
-                    if(expired()) break;
-                    if(seen++>=ScanNodes) { visibleCut=true; offscreenCut=collectOffscreen; break; }
-                    if(visibleCount==limit && offscreenCount==scrollLimit)
-                    {
-                        visibleCut=true;
-                        offscreenCut=collectOffscreen;
-                        break;
-                    }
-                    var cur = ScanInfo(el);
-                    if (cur.IsPassword) { passwordMet=true; continue; }
+                    if(!password && Nameless(cur) ?
+                       wrappers++>=ScanWrappers : seen++>=ScanNodes) { ended=true; break; }
+                    if(password) continue;
                     if(bare)
                     {
                         var kind=cur.ControlType;
@@ -1527,17 +1916,18 @@ namespace Slop
                         {
                             var item = new Observed {Element=el,Name=name,Type=type,Window=h,Pid=pid};
                             int id = ScanId(h,pid,el);
-                            var row = (Map)Describe(id,item,cur,b,true);
-                            if (values)
+                            var row = (Map)Describe(id,item,cur,b,reader);
+                            if(values && (type==ControlType.Edit || type==ControlType.ComboBox))
                             {
-                                if(shell!=null && (type==ControlType.Edit || type==ControlType.ComboBox))
+                                if(shell!=null)
                                 {
                                     shell.Join();
                                     if(!shell.Valid) throw new ElementNotAvailableException();
                                 }
-                                ReadValue(el,type,row);
+                                if(!reader.Read(delegate { ReadValue(el,type,row); return TaskValueAllowed(el); }))
+                                { reader.Protect(); continue; }
                             }
-                            if(publicValues) AddFieldValue(item,row,true);
+                            if(publicValues && !AddFieldValue(item,row,reader)) { reader.Protect(); continue; }
                             if(identities && type==ControlType.Edit)
                             {
                                 var runtime=el.GetCachedPropertyValue(AutomationElement.RuntimeIdProperty,true) as int[];
@@ -1554,14 +1944,24 @@ namespace Slop
             // A disappearing subtree can hide a second match. Never treat
             // provider failure as a unique result or swallow cancellation.
             catch(OperationCanceledException) { throw; }
+            catch(ScanTimeout) { timedOut=true; }
             catch(Exception)
             {
                 changed=true;
                 if(page) pageRoots.Remove(h);
             }
             if(deferred!=null) results.AddRange(deferred);
-            bool timedOut=changed || expired();
-            var result=new Map {{"window",h.ToInt64()},{"controls",results},{"partial",timedOut || visibleCut || offscreenCut},
+            if(shell!=null) shell.Join();
+            timedOut=timedOut || changed || reader.Done() || (shell!=null && !shell.Valid);
+            if(ended || reader.TooDeep)
+            {
+                visibleCut=true;
+                offscreenCut=collectOffscreen;
+            }
+            bool partial=timedOut || visibleCut || offscreenCut || reader.Incomplete;
+            if(!partial && !bare) reader.Learn(seen+wrappers);
+            else reader.Forget();
+            var result=new Map {{"window",h.ToInt64()},{"controls",results},{"partial",partial},
                 {"timedOut",timedOut},{"visibleCut",visibleCut},{"offscreenCut",offscreenCut}};
             if(changed) result["changed"]=true;
             if(passwordMet) result["hasPassword"]=true;

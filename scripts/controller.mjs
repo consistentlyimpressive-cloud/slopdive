@@ -89,7 +89,8 @@ const operations = {
   see:'window ms max',
   state:'window title', until:'window title ms any', observe:'window mode interval x y w h version after ms settle',
   remember:'window target control frame x y', use:'window target button count modifiers',
-  look:'window title pid max limit locate', ui: 'window title limit control exact scope includeText allowOffscreen fresh', controls:'window allowOffscreen', shot: 'window display frame x y w h max crop pad control png copyToClipboard grid marks som quality',
+  look:'window title pid max limit locate', ui: 'window title limit control exact scope includeText allowOffscreen fresh', controls:'window allowOffscreen', shot: 'window display frame x y w h max crop pad control png copyToClipboard grid marks som quality settle settleMs maxSettleMs minChangeMs',
+  waitStable:'window stableMs maxMs minChangeMs',
   scrollIntoView:'window control background allowOffscreen', selectItem:'window control option exact allowOffscreen background',
   value:'window control', setValue:'window control text acceptedValues allowOffscreen background', settle:'window quietMs ms scope limit includeText fresh',
   mark: 'window display x y w h frame control crop pad', ocr:'window display x y w h max frame control crop pad title language limit uncovered fresh',
@@ -126,6 +127,11 @@ export const actionSchema = {
     icon:{type:'string',description:'findVisual. A name saved by remember with frame, x and y in this session.'},
     labels:{type:'array',maxItems:20,items:{type:'string'},description:'findVisual. Locate several labels in one OCR pass and return the lines of the region. Use [] for the lines alone.'},
     quietMs:{type:'integer',minimum:0,maximum:60000,description:'For settle, how long the UI must remain unchanged in milliseconds. Defaults to 40.'},
+    stableMs:{type:'integer',minimum:40,maximum:1000,description:'waitStable. How long the pixels must stay unchanged.'},
+    maxMs:{type:'integer',minimum:100,maximum:15000,description:'waitStable. Longest total wait.'},
+    settleMs:{type:'integer',minimum:40,maximum:1000,description:'shot with settle:true. How long the pixels must stay unchanged before the capture.'},
+    maxSettleMs:{type:'integer',minimum:100,maximum:15000,description:'shot with settle:true. Longest wait before the capture.'},
+    minChangeMs:{type:'integer',minimum:0,maximum:3000,description:'waitStable, or shot with settle:true. How long to wait for a first change.'},
     path: {type:'string',minLength:1,maxLength:1000,description:'Existing absolute local file path for native filePick.'},
     locate:{type:'string',minLength:1,maxLength:320,description:'Optional on look. Suggest an unverified point on this JPEG from an exact accessible label or local Fara. Verify it visually before any input.'},
     files:{type:'array',minItems:1,maxItems:10,items:{type:'string'},description:'picker opens these existing absolute local files via a verified foreground Open or Import dialog. Pass window, keys (ctrl+i or ctrl+o), exact dialog title and files.'},
@@ -147,6 +153,7 @@ export const actionSchema = {
     png:{type:'boolean',description:'Only for a requested screenshot file. In run, shot + window + crop client + png true saves the visible foreground client as a new full-size local PNG. Path in results.'},
     copyToClipboard:{type:'boolean',description:'Copy the captured shot or cropped region directly to the Windows clipboard for immediate Ctrl+V.'},
     ...Object.fromEntries(numeric.map(k => [k,{type:'integer'}])),
+    settle:{type:['integer','boolean'],description:'shot takes true to capture once the pixels are stable. Other actions take a time in ms.'},
     after:{type:'integer',description:'Observe wait version. In a snapshot click + look pair only, optional click delay before observation in ms (0–5000).'},
     display:{type:'integer',description:'1-based monitor. For place bounds, x,y become work area offsets. Omit for absolute placement, restore, maximize and minimize.'},
     window:{type:'integer',description:'Window ID. 0 = sole windows or title wait match earlier in this batch. Final see can reuse the preceding input window. In run, key/text can reuse a plain left click or text window immediately before it.'},
@@ -176,6 +183,10 @@ const ranges = {
   pid:[1,2147483647],version:[1,2147483647],after:[1,2147483647],interval:[40,500],quietMs:[0,60000]
 }
 export const maxActions=64
+// Allow for the longest native default when no cap is given.
+const stableDefault=15000
+// What waitStable and a settled shot use without a value of their own.
+const quietDefault=140, settleDefault=2500
 // The sequence helper expands at most 32 independent items per call. Validate
 // the entire expansion before sending a single packet, including both halves.
 function expandBatch(actions,displays) {
@@ -191,7 +202,7 @@ export function validate(actions, starting=false) {
   for (const [i,a] of actions.entries()) {
     const op = a?.op
     if (typeof op !== 'string' || !Object.hasOwn(operations,op)) throw Error('Unknown action at index ' + i)
-    if (starting && !['windows','shot','look','ui','controls','ocr','mark','state','value','settle'].includes(op) && !(op==='observe' && a.mode==='start'))
+    if (starting && !['windows','shot','look','ui','controls','ocr','mark','state','value','settle','waitStable'].includes(op) && !(op==='observe' && a.mode==='start'))
       throw Error('Start accepts only observation actions.')
     if(op==='look' && a.locate!==undefined && (typeof a.locate!=='string' || !a.locate.trim() || a.locate.length>320 || /[\x00-\x1f]/.test(a.locate)))
       throw Error('Use a single target description of 1 to 320 characters.')
@@ -219,7 +230,7 @@ export function validate(actions, starting=false) {
     for (const [k,v] of Object.entries(a)) {
       if (k === 'op') continue
       if (!fields.includes(k)) throw Error('Unexpected field for ' + op + ': ' + k)
-      const spec = actionSchema.properties[k]
+      const spec = k==='settle' ? {type:op==='shot'?'boolean':'integer'} : actionSchema.properties[k]
       if (spec.type === 'integer' ? !Number.isSafeInteger(v) : spec.type==='array' ? !Array.isArray(v) :
           typeof v !== spec.type || (spec.enum && !spec.enum.includes(v)))
         throw Error('Invalid ' + k + ' for ' + op)
@@ -230,10 +241,17 @@ export function validate(actions, starting=false) {
         op==='moveRel' && (k==='dx'||k==='dy') ? [-2147483648,2147483647] :
         spec.type==='integer' && spec.minimum!=null ? [spec.minimum,spec.maximum??Infinity] :
         k === 'ms' ? [['watch','observe','until'].includes(op)?50:['menu','picker','filePick'].includes(op)?100:0,op==='drag' ? 20000 : 5000] :
-        k === 'w' || k === 'h' ? [op==='place' ? 48 : 1,16384] : ranges[k]
+        k === 'w' || k === 'h' ? [op==='place' ? 48 : 1,16384] : op==='shot' && k==='settle' ? undefined : ranges[k]
       if (range && (v < range[0] || v > range[1])) throw Error('Out of range at action ' + (i+1) + ': ' + k)
       if (['x','y','toX','toY'].includes(k) && (v < (a.frame ? 0 : -100000) || v>100000))
         throw Error('Coordinate out of range at action ' + (i+1))
+    }
+    // Compare what the helper will use, so also a value against the default of the other one.
+    if (op==='waitStable' && (a.stableMs??quietDefault)>=(a.maxMs??settleDefault)) throw Error('stableMs must be shorter than maxMs.')
+    if (op==='shot') {
+      const extra=['settleMs','maxSettleMs','minChangeMs'].find(k=>k in a)
+      if (extra && a.settle!==true) throw Error('Use '+extra+' only with settle:true on shot.')
+      if (a.settle===true && (a.settleMs??quietDefault)>=(a.maxSettleMs??settleDefault)) throw Error('settleMs must be shorter than maxSettleMs.')
     }
     let keys = required[op]?.split(' ') ?? []
     if (op==='focus' && ['frame','x','y'].some(k=>k in a)) {
@@ -533,7 +551,9 @@ function jitOptions({jit,jitParams}) {
     throw Error('Use a jit params object with a jit workflow.')
   return {jit,jitParams}
 }
-const jitMeta=(spec,jit)=>({id:jit===true?'default':jit,scope:spec.scope??'page',titlePattern:spec.titlePattern??''})
+// A page of the Ghost Lane and a window never share a workflow. The key of a window stays as it was.
+const jitMeta=(spec,jit)=>({id:jit===true?'default':jit,scope:spec.scope??'page',titlePattern:spec.titlePattern??'',
+  ...(spec.backend==='cdp' && {backend:'cdp'})})
 function replaySteps(spec,{jit,jitParams}) {
   const miss=(message,hint)=>{throw Object.assign(Error(message),{code:'JIT_MISS',hint})}
   if(spec.steps!==undefined) throw Error('Send steps to record a workflow, or jitParams without steps to replay one.')
@@ -564,10 +584,13 @@ function recordJit(spec,jit,result) {
     const meta={...jitMeta(spec,jit),verified:true}
     const entry=jitMod.recordVerifiedMacro?.(meta,[...(spec.steps??[]),...checks])
     if(!entry) return {recorded:false}
+    // What each control was beside its label, so that a replay can survive a rename.
+    const known=result.evidence && jitMod.recordBindings?.(meta,result.evidence)
     // Saved means that this workflow is in the store file. The store drops a
     // commit without an assertion, even if the write itself succeeds.
     const saved=jitStore('saveJitStore',meta)===true
     return {recorded:true,runs:entry.runs,promoted:entry.promoted===true,params:jitKeys(entry),tier:saved?'disk':'memory',saved,
+      ...(known && {bindings:known.bindings.length}),
       ...(!jitMod.commitsGuarded(entry.template.map(row=>row.step)) && {needsAssert:true})}
   } catch { return {recorded:false} }
 }
@@ -709,6 +732,8 @@ export class Controller {
     const finalize = () => {
       if (s.finalized) return
       s.finalized = true
+      // However the session ends, its browser goes with it. stop waits for that.
+      s.browserClosed = macroMod.closeCdpSession(s.id)
       s.cancel.abort()
       s.feed.close()
       clearTimeout(timer)
@@ -765,6 +790,8 @@ export class Controller {
       for(const a of actions) {
         if(a?.op==='stroke' || a?.op==='drag') budget+=(a.ms??(a.op==='drag'?200:250))+(a.gapMs??12)
         else if(['settle','activate','reflex'].includes(a?.op) && Number.isInteger(a.ms)) budget+=a.ms
+        else if(a?.op==='waitStable') budget+=a.maxMs??stableDefault
+        else if(a?.op==='shot' && a.settle===true) budget+=a.maxSettleMs??stableDefault
       }
       options={...options,timeoutMs:Math.min(budget,options[macroBatch]??Infinity)}
     }
@@ -1013,7 +1040,7 @@ export class Controller {
       if(result.error || !result.ok) {
         if(busy) result.instruction='Control retained. Wait for the active job or collect its ticket before continuing.'
         else if(!result.rejected && !result.resumeId && !result.needsForeground && result.phase!=='compile' && result.ran!==0)
-          result.instruction='Control retained. Reinspect this session with steps:[] before continuing. Do not replay prior input.'
+          result.instruction='Control retained. Reinspect this session with steps:[]'+(result.backend==='cdp' ? ' and backend:"cdp"' : '')+' before continuing. Do not replay prior input.'
       }
     }else result.sessionState='inactive'
     if(!result.session || result.displayReset || !s?.macroRemainder) {
@@ -1050,6 +1077,7 @@ export class Controller {
         if(saved)throw Error('A resume continues its own steps. Omit jit params.')
         spec={...spec}
         spec.steps=replaySteps(spec,options)
+        options.jitBindings=jitMod.lookupBindings?.(jitMeta(spec,options.jit))
       }
       macroMod.compileMacro(spec,options)
       if(this.#child?.running || this.#child?.macroRunning)throw Error('Wait or collect the active job before running a macro.')
@@ -1753,7 +1781,7 @@ export class Controller {
     }
     if (result.shot && !result.displayReset && !result.task?.captured) {
       const {frame,width,height,window}=result.shot
-      s.lastShot={frame,width,height,window,...(Array.isArray(result.shot.marks) && {marks:structuredClone(result.shot.marks)})}
+      s.lastShot={frame,width,height,window,...(result.shot.bounds && {bounds:result.shot.bounds}),...(Array.isArray(result.shot.marks) && {marks:structuredClone(result.shot.marks)})}
       s.usedObjectiveFrame=undefined
       s.reviewFrame=undefined
     }
@@ -1788,6 +1816,9 @@ export class Controller {
           if (a.window!==undefined && a.window!==window) throw Error('Live window mismatch.')
           if (a.som || a.mark) throw Error('Numbered marks require a snapshot session.')
           if (a.op==='shot' && a.grid) throw Error('Detach with live stream:false before requesting a grid shot.')
+          // The stream has its own clock. Its next frame would not have waited for anything.
+          if (a.op==='waitStable' || a.op==='shot' && a.settle)
+            throw Error('A live view cannot wait for calm pixels. Detach with live stream:false before using waitStable or settle:true on shot.')
           if (a.op==='see' || (a.op==='shot' && !a.png && !a.copyToClipboard && !a.control && !a.w && a.display===undefined)) {
             view=true
             return {op:'sync',after:expected??frame,ms:a.op==='see'?(a.ms??1200):0}
@@ -2255,8 +2286,17 @@ export class Controller {
 
   async stop(session,cancelled=false) {
     const s = this.#child
-    if (!s) return {stopped:this.#last}
-    if (session !== undefined && s.id !== session) throw Error('Wrong session.')
+    // A Chrome that did not go away with its session stays on record. Name that session to try again.
+    const cleaned=async(id,end,closing)=>{
+      const left=await closing
+      return left && left!==true ? {...end,browserCleanup:{session:id,...left}} : end
+    }
+    if (!s) return cleaned(session,{stopped:this.#last},session!==undefined && macroMod.closeCdpSession(session))
+    if (session !== undefined && s.id !== session) {
+      const closing=await macroMod.closeCdpSession(session)
+      if (closing===false) throw Error('Wrong session.')
+      return cleaned(session,{stopped:'finished'},closing)
+    }
     if (!s.stopping) {
       s.macroRemainder=undefined
       if (cancelled) s.reason='cancelled'
@@ -2269,8 +2309,9 @@ export class Controller {
       s.feed.close()
       s.killTimer = setTimeout(() => s.proc.kill(),3000)
       s.proc.stdin.end('stop\n')
+      void macroMod.closeCdpSession(s.id)
     }
-    return s.exit.promise
+    return cleaned(s.id,await s.exit.promise,s.browserClosed)
   }
 }
 
