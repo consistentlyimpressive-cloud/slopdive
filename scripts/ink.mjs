@@ -1,16 +1,17 @@
 // Pure shot-pixel geometry. The macro owns conditions, frame selection and input.
 // Angles increase clockwise on screen. Only the snapped brush centers are bounded.
 const rad=Math.PI/180
-const maxStrokes=64, maxPoints=64, maxCoord=100000
+const maxStrokes=64, maxPoints=64, maxCoord=100000, maxShapes=32, maxDraw=4000, maxDots=32, dotMs=12
 const fields={
   ellipse:['cx','cy','rx','ry','rot','fill','step','segments'],
-  arc:['cx','cy','rx','ry','a0','a1'],
+  arc:['cx','cy','rx','ry','a0','a1','rot'],
   bezier:['p','segments'],
   pill:['x','y','w','h','r','fill','step'],
   rect:['x','y','w','h','r','fill','step'],
   poly:['p','close','fill','step'],
   hatch:['x','y','w','h','angle','step','jitter'],
-  path:['d']
+  path:['d'],
+  dot:['p']
 }
 const optional=new Set(['rot','fill','step','segments','r','close','angle','jitter'])
 
@@ -42,16 +43,29 @@ function vertices(p,min,max,path) {
 // least two different points, even when a closed outline ends on a seam.
 function writer(strokes,{ms=28,gapMs=14,button='left'},w,h,path) {
   let points=[]
-  function lift() {
-    if(points.length<2) invalid(path,'Stroke needs two different points after rounding')
+  function press(points,ms) {
     if(strokes.length>=maxStrokes) invalid(path,'Ink exceeds 64 strokes. Split the step')
     strokes.push({points,ms,gapMs,button})
+  }
+  function lift() {
+    if(points.length<2) invalid(path,'Stroke needs two different points after rounding')
+    press(points,ms)
     points=[]
   }
-  function point([u,v]) {
+  function pixel([u,v]) {
     const x=Math.round(u)+0, y=Math.round(v)+0 // normalize -0
     if(!(x>=0 && x<w && y>=0 && y<h)) invalid(path,'Point ['+x+','+y+'] is outside the frame')
-    const prev=points.at(-1)
+    return [x,y]
+  }
+  // A native stroke needs two different points, so a dab ends on the next pixel. At the
+  // right edge that is the previous one, and in a frame one pixel wide the one below or above.
+  function dot(vertex) {
+    const [x,y]=pixel(vertex)
+    if(w<2 && h<2) invalid(path,'A dot needs a frame of at least two pixels')
+    press([[x,y],w>1 ? [x+1<w?x+1:x-1,y] : [x,y+1<h?y+1:y-1]],Math.min(ms,dotMs))
+  }
+  function point(vertex) {
+    const [x,y]=pixel(vertex), prev=points.at(-1)
     if(prev && prev[0]===x && prev[1]===y) return
     if(points.length===maxPoints) {
       lift()
@@ -64,7 +78,7 @@ function writer(strokes,{ms=28,gapMs=14,button='left'},w,h,path) {
     if(close) point(p[0])
     lift()
   }
-  return {point,lift,trace}
+  return {point,lift,trace,dot}
 }
 
 // Target 0.25 px chord error before rounding. Full ellipses include all four
@@ -251,6 +265,10 @@ function shape(s,path,pen) {
   if(step<1) invalid(path+'.step','Spacing must be at least one pixel')
   let outline, join=true
   if(kind==='path') return svg(s.d,pen,path+'.d')
+  if(kind==='dot') {
+    vertices(p,1,maxDots,path+'.p')
+    return p.forEach(pen.dot)
+  }
   if(kind==='bezier') {
     vertices(p,3,4,path+'.p')
     pen.point(p[0])
@@ -266,7 +284,7 @@ function shape(s,path,pen) {
     if(rx<=0 || ry<=0) invalid(path+(rx<=0?'.rx':'.ry'),'Radii must be positive')
     if(kind==='arc') {
       if(a1===a0 || Math.abs(a1-a0)>360) invalid(path+'.a1','Expected a nonzero sweep of at most 360 degrees')
-      return pen.trace(arc(cx,cy,rx,ry,a0,a1-a0))
+      return pen.trace(arc(cx,cy,rx,ry,a0,a1-a0,s.rot))
     }
     outline=arc(cx,cy,rx,ry,0,360,s.rot,segments)
   } else {
@@ -280,10 +298,57 @@ function shape(s,path,pen) {
   pen.trace(outline,kind==='poly' ? s.close??!!s.fill : true)
 }
 
+// A line between two points on the same pixel is a dab of the brush. A poly in shapes stays strict.
+const samePixel=([[x,y],[u,v]])=>Math.round(x)===Math.round(u) && Math.round(y)===Math.round(v)
+// The compact spelling of the same shapes: "E 200,150 60,40; L 150,200 250,200". A command
+// is one capital letter and its groups. A group is a pair "x,y" or a single number.
+const forms={
+  L:{use:'L x,y x,y ...',pairs:[2,maxPoints],shape:p=>p.length===2 && samePixel(p) ? {kind:'dot',p:[p[0]]} : {kind:'poly',p}},
+  D:{use:'D x,y ...',pairs:[1,maxDots],shape:p=>({kind:'dot',p})},
+  P:{use:'P x,y x,y x,y ...',pairs:[3,maxPoints],shape:p=>({kind:'poly',p,close:true})},
+  B:{use:'B x,y cx,cy cx,cy x,y',pairs:[4,4],shape:p=>({kind:'bezier',p})},
+  E:{use:'E cx,cy rx,ry [rot]',pairs:[2,2],extra:true,shape:([[cx,cy],[rx,ry]],rot)=>({kind:'ellipse',cx,cy,rx,ry,...(rot!==undefined && {rot})})},
+  A:{use:'A cx,cy rx,ry a0,a1 [rot]',pairs:[3,3],extra:true,shape:([[cx,cy],[rx,ry],[a0,a1]],rot)=>({kind:'arc',cx,cy,rx,ry,a0,a1,...(rot!==undefined && {rot})})},
+  R:{use:'R x,y w,h [r]',pairs:[2,2],extra:true,shape:([[x,y],[w,h]],r)=>r===undefined ? {kind:'rect',x,y,w,h} : {kind:'pill',x,y,w,h,r}},
+  H:{use:'H x,y w,h angle,step',pairs:[3,3],shape:([[x,y],[w,h],[angle,step]])=>({kind:'hatch',x,y,w,h,angle,step})}
+}
+const decimal=/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/
+function readCommand(text,path) {
+  // Path data has its own reader, which also consumes every character.
+  if(/^[Mm]/.test(text)) return {kind:'path',d:text}
+  // A lowercase letter means relative coordinates in SVG, so never guess that it is a capital.
+  const form=Object.hasOwn(forms,text[0]) && forms[text[0]]
+  if(!form) invalid(path,text ? 'Unknown draw command '+JSON.stringify(text.slice(0,12))+'. Use L, D, E, A, B, R, P, H or M' : 'Empty draw command')
+  const wrong=()=>invalid(path,'Expected "'+form.use+'"')
+  const groups=text.slice(1).trim().replace(/\s*,\s*/g,',').split(/\s+/).map(group=>group.split(',').map(token=>{
+    if(!decimal.test(token)) wrong()
+    const value=Number(token)
+    number(value,path)
+    return value
+  }))
+  const extra=form.extra && groups.at(-1).length===1 ? groups.pop()[0] : undefined
+  if(groups.some(g=>g.length!==2) || groups.length<form.pairs[0] || groups.length>form.pairs[1]) wrong()
+  return form.shape(groups,extra)
+}
+function readDraw(draw,path) {
+  if(typeof draw!=='string' || !draw.trim() || draw.length>maxDraw) invalid(path,'Expected 1..'+maxDraw+' characters of draw commands')
+  // One semicolon may end the last command. Any other empty command is a mistake.
+  const commands=draw.trim().replace(/;$/,'').split(';')
+  if(commands.length>maxShapes) invalid(path,'Expected 1..'+maxShapes+' draw commands')
+  return commands.map((text,i)=>readCommand(text.trim(),path+'['+i+']'))
+}
+function expand(shapes,strokes,step,w,h,path) {
+  for(let i=0;i<shapes.length;i++) {
+    const at=path+'['+i+']'
+    shape(shapes[i],at,writer(strokes,step,w,h,at))
+  }
+  return strokes
+}
+
 function compile(step,bounds,path) {
   object(step,path)
   for(const key of Object.keys(step)) {
-    if(!['op','frame','shapes','ms','gapMs','button','when'].includes(key)) invalid(path+'.'+key,'Unexpected ink field')
+    if(!['op','frame','shapes','draw','ms','gapMs','button','when'].includes(key)) invalid(path+'.'+key,'Unexpected ink field')
   }
   if(step.op!=='ink') invalid(path+'.op','Expected ink')
   if(step.when!==undefined) object(step.when,path+'.when')
@@ -296,13 +361,36 @@ function compile(step,bounds,path) {
     for(const key of ['w','h']) integer(bounds[key],1,Number.MAX_SAFE_INTEGER,'bounds.'+key)
   }
   const w=Math.min(bounds?.w??Infinity,maxCoord+1), h=Math.min(bounds?.h??Infinity,maxCoord+1)
-  const {shapes}=step, strokes=[]
-  if(!Array.isArray(shapes) || !shapes.length || shapes.length>32) invalid(path+'.shapes','Expected 1..32 shapes')
-  for(let i=0;i<shapes.length;i++) {
-    const at=path+'.shapes['+i+']'
-    shape(shapes[i],at,writer(strokes,step,w,h,at))
+  const {shapes,draw}=step
+  if(draw!==undefined) {
+    if(shapes!==undefined) invalid(path+'.draw','Use shapes or draw, not both')
+    return expand(readDraw(draw,path+'.draw'),[],step,w,h,path+'.draw')
   }
-  return strokes
+  if(!Array.isArray(shapes) || !shapes.length || shapes.length>maxShapes) invalid(path+'.shapes','Expected 1..'+maxShapes+' shapes')
+  return expand(shapes,[],step,w,h,path+'.shapes')
+}
+
+/** Read the compact draw string into the shapes that it stands for. The result has passed
+ * every check of an ink step that does not need the size of the frame. */
+export function parseInkDraw(draw,path='draw') {
+  const shapes=readDraw(draw,path)
+  expand(shapes,[],{},maxCoord+1,maxCoord+1,path)
+  return shapes
+}
+
+/** The same drawing on an image that is k times as large. Only the angles stay as they are. */
+export function scaleInkDraw(draw,k) {
+  if(k===1) return draw
+  return draw.split(';').map(text=>{
+    const code=text.trim()[0]
+    let n=0
+    // Path data can run numbers together, as in 1.5.5, so set each one apart.
+    return text.replace(/[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/g,token=>{
+      const angle=n>=4 && 'EA'.includes(code) || n===4 && code==='H'
+      n++
+      return ' '+(angle ? token : Math.round(token*k*100)/100)
+    })
+  }).join(';')
 }
 
 /** Preflight the complete expansion and return the original macro step. */

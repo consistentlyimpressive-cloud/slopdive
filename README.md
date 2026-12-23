@@ -1,6 +1,6 @@
-# SlopDive v6.1.0
+# SlopDive v6.2.0
 
-SlopDive gives Claude Code, Codex, Antigravity, T3 Code, Cursor, and other MCP assistants fast, reliable control of your Windows desktop — plus a zero-focus-hijack Chrome DevTools Protocol (CDP) lane for heavy web apps. Ask your AI to fill out a form, drive a React SPA, move between native apps, or check what changed, and watch it work.
+SlopDive gives Claude Code, Codex, Antigravity, T3 Code, Cursor, and other MCP assistants fast, reliable control of your Windows desktop — combining a zero-focus-hijack Chrome DevTools Protocol (CDP) lane for heavy web apps, native UIA Turbo for desktop apps, and a DXGI ROI diff-crop + compact `ink` + optional local-GPU Vision Velocity lane for creative suites and canvases. Ask your AI to fill out a form, drive a React SPA, paint or wire nodes in native apps, or check what changed, and watch it work.
 
 ![Boreal Veil’s glowing cursor trail and the Stop button at the top of the screen](assets/boreal-veil-showcase.png)
 
@@ -63,6 +63,14 @@ Measured live back-to-back on the exact same maximized `3440×1440` studio windo
 | **`findVisual` template `icon` (`SlopVision.exe`)** | `55.7 ms` | `38.4 ms` | **`24.8 ms`** | **2.2× faster** |
 | **Full-frame WinRT OCR (unchanged repeat)** | `99.2 ms` | `26.0 ms` | **`21.8 ms`** | **4.5× faster** |
 | **Panel OCR (`420×900` inspector)** | `13.4 ms` | `6.4 ms` | **`6.2 ms`** | **2.2× faster** |
+
+### What's New in `v6.2.0` ("Vision Velocity")
+
+- **DXGI Dirty-Rect ROI Diff-Crop (`shot({ diff: true })`) with `fullFrame` Retention:** Compares against the last unobstructed client frame in `0.2–0.75 ms`, skips unchanged screens with **`0` image bytes** (`changed: false`), and crops localized popups/edits to the changed region only (**`90.7–94%` fewer pixels**, **`5×–8.2×` smaller JPEGs** in `6.7 ms` live). Retains the full-window coordinate frame (`fullFrame`) across ROI crops so toolbar/canvas clicks never require a full re-shot until the window moves, resizes, or resets.
+- **Compact Procedural `ink` `draw` Grammar + `D` 1 px Dabs:** Semicolon-separated shorthand (`L`, `E`, `A`, `B`, `R`, `P`, `H`, `D`, `M`) cuts drawing tool-call payloads by **`56–63%`** with exact stroke parity and `0.36 ms` compile time, plus `D x,y ...` (and `L x,y x,y`) 1-pixel brush dabs. On our apples-to-apples PhotoCraft Sid painting benchmark (exact same `gpt-6.3-astra` medium/priority model & reference), **v6.2.0 finished in `57.5 s` (`17.0 s` slop, `8` calls, `6` shots — `4` diff crops)** vs **`90.0 s`** (`v6.0.0`, **36.1% faster**) and **`124.5 s`** (`v5.2.0`, **2.16× faster**).
+- **Opt-In Local GPU Visual Grounder (`SLOP_LOCAL_GROUND=1`):** Loopback-only Ollama/local-VLM fast tier (`qwen3-vl:2b`, auto-unloads VRAM after `60 s` idle) with strict privacy preflight parity, single-flight cold loads, and automatic fallback to cloud `gemini-decision-2` on uncertainty or timeout (`800 ms` cap). On 6 real 720px studio frames (even under heavy GPU contention), `qwen3-vl:2b` answered at **`127.6 ms` median** (`106–154 ms`, **`6.1×` faster than cloud** at `779.1 ms`, `4/4` precision with `2` honest abstentions seamlessly caught by cloud for `6/6` combined).
+- **Visual Landmark Playbook (`vjit`) & Compile-Error Session Safety:** Resolution-scaled pixel-center visual recipes (`Capture.Pair()` exact match, `0.01 ms` hot snapshot compile, 2-run streak promotion, lockfile + reparse-point guards, strict key allowlist), plus retained sessions stay open if a macro hits a pre-execution compile typo before step 0 — all inside the **5,989-character** MCP tool schema.
+- **Independent Security & Systems Audit:** Full 21-finding audit pass (`H1–H11`, `M1–M8`, `L1–L2`) hardening shared privacy preflight, local-model locality verification, full-width commit-label OCR checks on diff crops, cross-macro `visualDepended` persistence, unobstructed diff guards, and bounded `FindColor` memory.
 
 ### What's New in `v6.1.0`
 

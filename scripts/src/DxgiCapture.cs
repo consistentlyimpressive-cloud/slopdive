@@ -52,15 +52,41 @@ namespace Slop
             const int Capacity=16;
             static long origin;
             readonly Rectangle[][] damage=new Rectangle[Capacity][];
+            // Records of a present that refreshed more than its damage names.
+            readonly bool[] partial=new bool[Capacity];
             // Every history counts from its own range, so a sequence of a
             // lost duplication reads as unknown damage in the next one.
             long sequence=Interlocked.Add(ref origin,1L<<32);
-            internal Stamp Advance(long present,Rectangle[] changed)
+            internal Stamp Advance(long present,Rectangle[] changed,bool incomplete=false)
             {
                 lock(damage)
                 {
                     damage[++sequence%Capacity]=changed;
+                    partial[sequence%Capacity]=incomplete;
                     return new Stamp(this,sequence,present);
+                }
+            }
+            // The bounds of all damage inside box after from. False if any of it
+            // is unknown. Slop's own border can never be what changed.
+            internal bool TryUnion(long from,long to,Rectangle box,Rectangle[] halo,out Rectangle union)
+            {
+                union=Rectangle.Empty;
+                lock(damage)
+                {
+                    if(from>to || to>sequence || sequence-from>Capacity) return false;
+                    for(long i=from+1;i<=to;i++)
+                    {
+                        var rects=damage[i%Capacity];
+                        if(rects==null || partial[i%Capacity]) return false;
+                        foreach(var rect in rects)
+                        {
+                            var part=Rectangle.Intersect(rect,box);
+                            if(part.Width<=0 || part.Height<=0 ||
+                               (halo!=null && Array.Exists(halo,edge=>edge.Contains(part)))) continue;
+                            union=union.IsEmpty ? part : Rectangle.Union(union,part);
+                        }
+                    }
+                    return true;
                 }
             }
             internal bool Changed(long from,long to,Rectangle box)
@@ -91,6 +117,10 @@ namespace Slop
             internal bool ChangedSince(long before,Rectangle screen)
             {
                 return before!=sequence && history.Changed(before,sequence,screen);
+            }
+            internal bool TryUnion(long before,Rectangle screen,Rectangle[] halo,out Rectangle union)
+            {
+                return history.TryUnion(before,sequence,screen,halo,out union);
             }
             internal bool ChangedSince(Stamp before,Rectangle screen)
             {
@@ -185,27 +215,36 @@ namespace Slop
             lock(gate) barrier=Stopwatch.GetTimestamp();
         }
 
+        internal struct WindowGuard
+        {
+            internal P Handle;
+            internal int Pid;
+            internal long Sequence;
+        }
+
         // An unchanged output can outlive the foreground window or the crop
         // it described. Keep the fence across timeouts and pointer-only polls.
-        static bool TrackTarget(Rectangle box)
+        static bool TrackTarget(Rectangle box,WindowGuard? guard)
         {
             P front=Desktop.Foreground();
             int pid;
             if(front==P.Zero || GetWindowThreadProcessId(front,out pid)==0 || pid==0)
             {
                 // Restoring even the previous foreground is another transition.
-                foreground=P.Zero;
-                foregroundPid=0;
-                target=box;
+                front=P.Zero;
+                pid=0;
                 barrier=Stopwatch.GetTimestamp();
-                return false;
             }
-            if(!target.IsEmpty && (front!=foreground || pid!=foregroundPid || box!=target))
+            else if(!target.IsEmpty && (front!=foreground || pid!=foregroundPid || box!=target))
                 barrier=Stopwatch.GetTimestamp();
             foreground=front;
             foregroundPid=pid;
             target=box;
-            return true;
+            // A known focus loss must abort the read even if focus comes
+            // back before a GDI fallback could finish.
+            if(guard.HasValue && (front!=guard.Value.Handle || pid!=guard.Value.Pid))
+                throw new InvalidOperationException("The foreground window or its owner changed during capture.");
+            return front!=P.Zero;
         }
 
         // Retire every output after a display change. Caller holds the gate.
@@ -288,9 +327,10 @@ namespace Slop
 
         // Caller owns desktop, foreground and geometry guards on both sides.
         // Spanning windows use one BitBlt: independent presents don't describe
-        // a single instant across displays. A timeout can reuse only a seeded
-        // image and only beyond the caller's presentation barrier.
-        internal static Lease TryAcquire(Rectangle box,long after=0)
+        // a single instant across displays. For a guarded shot compare the
+        // whole box, as damage metadata can leave out a change. On timeout
+        // only a sequence already verified for this window is safe to reuse.
+        internal static Lease TryAcquire(Rectangle box,long after=0,WindowGuard? guard=null)
         {
             if(box.Width<=0 || box.Height<=0) return null;
             lock(gate)
@@ -301,7 +341,7 @@ namespace Slop
                     dispatched=Session.Dispatches;
                     barrier=Math.Max(barrier,after>0 ? after : Stopwatch.GetTimestamp());
                 }
-                if(!TrackTarget(box)) return null;
+                if(!TrackTarget(box,guard)) return null;
                 P monitor=P.Zero;
                 try
                 {
@@ -309,10 +349,14 @@ namespace Slop
                     if(output==null) return null;
                     // Many drivers send a pointer shape before the first
                     // desktop image. Release it before the bounded seed retry.
-                    output.Poll();
+                    bool ignored;
+                    var previous=output.Version;
+                    if(guard.HasValue && previous!=null) output.Poll(box,out ignored);
+                    else output.Poll();
                     if(output.Version==null) output.Poll();
                     var version=output.Version;
-                    if(!TrackTarget(box) || version==null || version.Present<=Math.Max(after,barrier)) return null;
+                    if(!TrackTarget(box,guard) || version==null || version.Present<=Math.Max(after,barrier)) return null;
+                    if(guard.HasValue && version==previous && version.Sequence!=guard.Value.Sequence) return null;
                     return new Lease(output.Shadow,output.Bounds,box,version);
                 }
                 catch(Exception e)
@@ -369,6 +413,32 @@ namespace Slop
             }
         }
 
+        // The bounds of everything that changed inside screenArea after sinceSeq,
+        // the sequence of an earlier lease. Unlike ProbeChange, this takes no new
+        // image: after an acquisition it covers at least that image. False, with
+        // overflow, means that any pixel can differ: the journal no longer
+        // reaches back, or its duplication or display is gone.
+        internal static bool TryChangedBounds(Rectangle screenArea,long sinceSeq,out Rectangle screenUnion,
+                                              out long latestSeq,out bool overflow)
+        {
+            screenUnion=Rectangle.Empty;
+            latestSeq=0;
+            overflow=true;
+            if(screenArea.Width<=0 || screenArea.Height<=0) return false;
+            lock(gate)
+            {
+                if(!Usable()) return false;
+                foreach(var output in outputs.Values)
+                {
+                    if(output.Version==null || !output.Bounds.Contains(screenArea)) continue;
+                    latestSeq=output.Version.Sequence;
+                    overflow=!output.Version.TryUnion(sinceSeq,screenArea,Session.HaloBounds,out screenUnion);
+                    break;
+                }
+                return !overflow;
+            }
+        }
+
         const int NotFound=unchecked((int)0x887A0002), More=unchecked((int)0x887A0003),
             AccessLost=unchecked((int)0x887A0026), Timeout=unchecked((int)0x887A0027),
             Disconnected=unchecked((int)0x887A0028), AccessDenied=unchecked((int)0x80070005);
@@ -419,7 +489,7 @@ namespace Slop
         delegate void CopyPart(P self,P to,int sub,int x,int y,int z,P from,int sourceSub,ref Box box);
         delegate int Map(P self,P resource,int sub,int read,int flags,out Mapping m);
         delegate void Unmap(P self,P resource,int sub);
-        [DllImport("msvcrt.dll",CallingConvention=CallingConvention.Cdecl)] static extern int memcmp(ref int a,P b,P bytes);
+        [DllImport("msvcrt.dll",CallingConvention=CallingConvention.Cdecl)] internal static extern int memcmp(ref int a,P b,P bytes);
         [DllImport("dxgi.dll")] static extern int CreateDXGIFactory1(ref Guid id,out P factory);
         [DllImport("d3d11.dll")] static extern int D3D11CreateDevice(P adapter,int type,P sw,int flags,P levels,int count,int sdk,out P dev,out int level,out P ctx);
 
@@ -581,7 +651,8 @@ namespace Slop
                     }
                     finally { unmap(context,stage,0); }
                     masked=info.masked!=0;
-                    Version=history.Advance(info.present,damage);
+                    // A full unverified refresh can also hold what its metadata omits.
+                    Version=history.Advance(info.present,damage,!verify && full);
                 }
                 finally
                 {

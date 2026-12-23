@@ -12,7 +12,7 @@ import { workflowSchema } from './workflow.mjs'
 import { routineFields } from './routines.mjs'
 
 const control = new Controller()
-const VERSION='6.1.0'
+const VERSION='6.2.0'
 const macroExample='{"command":"macro","keepSession":true,"macro":{"window":10,"scope":"window","steps":[]}}'
 const legacyTool = {
   name:'desktop_legacy',
@@ -82,17 +82,19 @@ const stepSchema={type:'object',required:['op'],properties:{
   button:actionSchema.properties.button,double:{type:'boolean'},dx:{type:'integer'},dy:{type:'integer'},
   direction:fieldsOf('scroll').direction,amount:{type:'integer'},
   action:str,find:{type:'string'},times:int,
-  allowOffscreen:{type:'boolean'},unique:{type:'boolean'},tol:int,untilText:{type:'string'},
-  // Advertised only while the macro engine accepts them too.
+  untilText:{type:'string'},
+  // The rare allowOffscreen, unique, tol and output are left out here to save room. The engine
+  // still takes them. Advertised only while the macro engine accepts them too.
   stableFrames:fieldsOf('reflex').stableFrames,
   icon:str,
   visualFallback:bool,
-  frame:{type:'integer'},points:{type:'array',items:{type:'array',items:{type:'integer'}},description:'2-64 [x,y].'},x:{type:'integer'},y:{type:'integer'},background:{type:'boolean'},
-  som:bool,settle:bool,mark:int,gapMs:int,
-  shapes:{type:'array',items:{},description:'kind: ellipse, arc, bezier, rect, pill, poly, hatch, path.'},
+  frame:{type:'integer'},points:{type:'array',items:{type:'array',items:{type:'integer'}}},x:{type:'integer'},y:{type:'integer'},background:{type:'boolean'},
+  // A shot takes true. A watch takes a time in ms.
+  som:bool,settle:{anyOf:[bool,int]},diff:bool,diffPad:int,mark:int,gapMs:int,
+  draw:{type:'string',description:'ink: E cx,cy rx,ry; L x,y x,y. Also A B H M P R.'},shapes:options,
   test:{type:'object'},maxIterations:int,body:nested,then:nested,else:nested,checks:nested,dialog:str,stableMs:int,maxMs:int,
   color:str,region,options,
-  output:str,when:{type:'object'},repeat:{type:'object',properties:{times:{type:'integer',maximum:25},until:{type:'object'}}}
+  when:{type:'object'},repeat:{type:'object',properties:{times:{type:'integer',maximum:25},until:{type:'object'}}}
 }}
 const checkSchema=macroSchema.properties.verify.items
 // The engine checks the full nested schemas, ranges and field combinations.
@@ -105,15 +107,15 @@ const frontierMacroSchema={type:'object',additionalProperties:false,properties:{
   window:int,pid:int,ms:int,titlePattern:str,includeText:bool,allowLocalFara:bool,returnUi:bool,dismiss:{type:'array',items:str},
   verify:{type:'array',items:{type:'object',properties:{...checkSchema.properties,ms:int,control:int,name:str,format:str,region,options},required:checkSchema.required}},
   shot:{anyOf:[shotFlag,plainShot]},
-  filter:str,fresh:bool,
-  steps:{type:'array',maxItems:macroSchema.properties.steps.maxItems,items:stepSchema,description:'Omit to inspect. Commit by exact label after verified fills, never in repeat, until or via visual. Visual checks: question in value, region [x,y,w,h]. until runs body, branch then or else, by test.'}
+  filter:str,fresh:bool,vjit:{type:'object'},
+  steps:{type:'array',maxItems:macroSchema.properties.steps.maxItems,items:stepSchema,description:'Omit to inspect. Commit by exact label after verified fills, never in repeat, until or via visual. Visual: question in value, region [x,y,w,h].'}
 }}
 const recovery={format:{type:'string',enum:['dense','json']},resume:{type:'string',description:'Single-use ID. Omit macro.'},
-  replace:{type:'object',required:['op'],description:'New first step on resume.'},
+  replace:{type:'object',required:['op'],description:'First step on resume.'},
   jit:{description:'Learn verified steps. Replay with params, no steps.',anyOf:[{type:'boolean'},{type:'object',properties:{name:{type:'string'},params:{type:'object'}}}]}}
 Object.assign(legacyTool.inputSchema.properties,recovery)
 const envelopeFields=['session','finish','keepSession','finishOnSuccess','autoStart',...Object.keys(recovery)]
-const tool={name:'desktop',description:`SlopDive ${VERSION}. Act and verify via macro. backend:"cdp" drives its own headless Chrome, persistent keeps logins. No UIA: shot som+settle, then mark. End with finish:true or stop. Never replay uncertain input.`,
+const tool={name:'desktop',description:`SlopDive ${VERSION}. Act and verify via macro. backend:"cdp" drives its own headless Chrome, persistent keeps logins. No UIA: shot som+settle, mark, then diff shots. End with finish:true or stop. Never replay uncertain input.`,
   inputSchema:{type:'object',additionalProperties:false,required:['command'],properties:{
     command:{type:'string',enum:['macro','run','stop','status']},macro:frontierMacroSchema,
     actions:{type:'array',maxItems:64,items:{type:'object',required:['op'],properties:{op:actionSchema.properties.op}}},
@@ -284,7 +286,7 @@ function measure(args,r,started) {
 }
 function validateMacroEnvelope(args) {
   const flags=['finish','keepSession','finishOnSuccess','autoStart']
-  const extra=Object.keys(args).filter(k=>!['command','macro',...envelopeFields].includes(k))
+  const extra=Object.keys(args).filter(k=>!['command','macro','vjit',...envelopeFields].includes(k))
   if(extra.length){
     const fields=extra.map(k=>JSON.stringify(k)).join('/')
     if(extra.includes('app'))
@@ -298,6 +300,7 @@ function validateMacroEnvelope(args) {
   if('replace' in args && (!args.resume || typeof args.replace?.op!=='string')) throw Error('Use one replacement step with resume.')
   if(!args.resume && (!args.macro || typeof args.macro!=='object' || Array.isArray(args.macro)))
     throw Error('Expected a "macro" object. Example: '+macroExample)
+  if('vjit' in args && (!args.vjit || typeof args.vjit!=='object' || Array.isArray(args.vjit))) throw Error('Use vjit:{"name":"grade"} with steps, or add params to replay it.')
   if('session' in args && (typeof args.session!=='string' || !args.session))throw Error('Expected an active session ID.')
   for(const key of flags)if(key in args && typeof args[key]!=='boolean')throw Error(key+' must be boolean.')
 }
@@ -329,8 +332,8 @@ async function call(id, args) {
       try{validateMacroEnvelope(args)}
       catch(err){r=await control.rejectMacro(owned,err,args.finish)}
       if(!r){
-        const {macro,finish,keepSession,finishOnSuccess,autoStart,format,resume,replace,jit}=args
-        r=await control.macro(owned,macro,{finish,keepSession,finishOnSuccess,autoStart,format:format??'dense',resume,replace,jit,signal:inFlightAbort.signal})
+        const {macro,finish,keepSession,finishOnSuccess,autoStart,format,resume,replace,jit,vjit}=args
+        r=await control.macro(owned,macro,{finish,keepSession,finishOnSuccess,autoStart,format:format??'dense',resume,replace,jit,...(vjit && {vjit}),signal:inFlightAbort.signal})
       }
       macroErrorHint(r)
       measure(owned===args.session ? args : {...args,session:owned},r,started)
@@ -339,7 +342,7 @@ async function call(id, args) {
     }
     // Status always returns JSON, whatever the format.
     const formatted=args.format!==undefined && args.command!=='status'
-    if(args.macro!==undefined || args.resume!==undefined || args.replace!==undefined || args.jit!==undefined || formatted)throw Error('Use macro options only with command macro.')
+    if(args.macro!==undefined || args.resume!==undefined || args.replace!==undefined || args.jit!==undefined || args.vjit!==undefined || formatted)throw Error('Use macro options only with command macro.')
     if(args.keepSession!==undefined)throw Error('Use boolean keepSession only with command macro.')
     if(args.command!=='workflow' && args.workflow!==undefined)throw Error('Use workflow options only with command workflow.')
     if(args.autoStart!==undefined && (args.command!=='workflow' || typeof args.autoStart!=='boolean'))

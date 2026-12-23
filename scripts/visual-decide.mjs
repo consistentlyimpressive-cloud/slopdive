@@ -77,7 +77,8 @@ const bareCode=text=>/^\W*\d(?:[ -]?\d){5,7}\W*$/.test(visible(text))
 
 const rectOf=r=>{
   const [x,y,w,h]=Array.isArray(r)?r:[r?.x??r?.left,r?.y??r?.top,r?.w??r?.width,r?.h??r?.height]
-  return [x,y,w,h].every(Number.isFinite) && w>0 && h>0 ? {x,y,w,h} : undefined
+  if(![x,y,w,h].every(Number.isFinite)) return
+  return Number.isFinite(x+w) && Number.isFinite(y+h) && x+w>x && y+h>y ? {x,y,w,h} : undefined
 }
 const overlaps=(a,b)=>a.x<b.x+b.w && b.x<a.x+a.w && a.y<b.y+b.h && b.y<a.y+a.h
 const contains=(a,b,pad=0)=>b.x>=a.x-pad && b.y>=a.y-pad && b.x+b.w<=a.x+a.w+pad && b.y+b.h<=a.y+a.h+pad
@@ -86,7 +87,8 @@ const contains=(a,b,pad=0)=>b.x>=a.x-pad && b.y>=a.y-pad && b.x+b.w<=a.x+a.w+pad
 function isProtected(c) {
   const labels=[c.name,c.label,c.ariaLabel,c.hint,c.placeholder,c.context,c.description,c.inputType]
   const editable=c.type==='Edit' || c.type==='ComboBox' || c.writable
-  return c.password || c.isPassword || c.hasPassword || c.sensitive || c.isSensitive || c.protected ||
+  return c.password || c.isPassword || c.hasPassword || typeof c.type==='string' && /password/i.test(c.type) ||
+    c.sensitive || c.isSensitive || c.protected ||
     c.redacted || c.isRedacted || c.value==='[redacted]' || namesSecret(c.automationId) ||
     [...labels,c.value].some(sensitive) || editable && protectedValue(c) ||
     labels.some(t=>typeof t==='string' && (editable?/\bcards?\b/:/^\W*cards?\W*$/).test(wordsOf(visible(t))))
@@ -122,21 +124,78 @@ function screenOf({ocr},[x,y,w,h],scaled) {
   const at=rectOf(ocr.bounds)
   if(!at || at.x===x && at.y===y || at.x===0 && at.y===0) return
   if(scaled ? !sameShape(at,w,h) : (at.w!==w || at.h!==h)) return
-  return ocr.lines.map(line=>rectOf(line.bounds)).every(box=>!box || contains(at,box,2)) ? at : undefined
+  return ocr.lines.map(line=>rectOf(line?.bounds)).every(box=>!box || contains(at,box,2)) ? at : undefined
 }
 
 // The native side reads and encodes one capture of exactly this region. Allow one
 // pixel of rounding, and never an image of another size or shape.
 const captureMax=1024
-function shows(peek,image,[x,y,w,h],scaled) {
-  const from=peek.source
-  if(!(from?.x===x && from.y===y && from.w===w && from.h===h)) return false
-  const at=scaled ? rectOf(peek.ocr?.bounds) : undefined
+function encodedSize(w,h) {
+  const scale=Math.min(1,captureMax/Math.max(w,h))
+  return [w,h].map(n=>Math.max(1,Math.round(n*scale)))
+}
+const reset=o=>o?.displayReset || o?.displayRecovered
+const incomplete=o=>o?.ok===false || o?.complete===false || o?.timeout===true ||
+  ['error','failed','partial','timedOut','cut','visibleCut','offscreenCut','changed','stale','truncated'].some(k=>o?.[k])
+const refused=reason=>({ok:false,reason})
+const labelsOf=c=>typeof c==='object' && c!==null ?
+  [c.when,c.label,c.name,c.text,c.id,c.mark].filter(v=>v!=null).map(String) : [String(c)]
+const sensitiveLabel=(text,strict)=>sensitive(text) || strict && bareCode(text)
+
+// Do this part before even requesting pixels. Check it again with the capture
+// so an intervening change to the scan cannot remove a veto.
+function checkRequest({ui,question,options,region,window,strict,requireUi}) {
+  if(reset(ui)) return refused('display-reset')
+  if(!int(window,1)) return refused('capture-failed')
+  if(!Array.isArray(region) || region.length!==4 || !Array.from(region).every(n=>int(n,0)) ||
+    region[2]<16 || region[3]<16 || !withinCloudCap(region[2],region[3])) return refused('invalid-region')
+  if(typeof strict!=='boolean' || typeof requireUi!=='boolean' || typeof question!=='string' ||
+    options!=null && !Array.isArray(options)) return refused('invalid-input')
+  if(sensitiveLabel(question,strict) || options?.some(o=>labelsOf(o).some(t=>sensitiveLabel(t,strict)))) return refused('sensitive-text')
+  const controls=Array.isArray(ui?.controls)?Array.from(ui.controls):null
+  const row=c=>c && typeof c==='object' && !Array.isArray(c)
+  if(ui?.window!==undefined && ui.window!==window || strict && requireUi &&
+    (!controls || incomplete(ui) || !controls.every(row))) return refused('ui-unavailable')
+  const guarded=(controls??[]).filter(c=>row(c) && c.offscreen!==true && isProtected(c)).map(c=>rectOf(c.rect??c.bounds??c))
+  const covers=area=>guarded.some(box=>!box || !area || overlaps(box,area))
+  if(ui?.hasPassword || covers(rectOf(region))) return refused('protected-region')
+  return {ok:true,covers:guarded.length ? covers : null}
+}
+
+/**
+ * Screen one native peek before inference, independently of model selection,
+ * credentials and app policy. expectedSize is the expected encoded [width,height]
+ * (or {width,height}) for a frame whose pixels may map to a larger screen area.
+ * Relaxed captures may lack UIA, OCR and source metadata. Known secrets still veto.
+ */
+export function checkVisualPrivacy({ui=null,peek=null,question='',options=null,region=null,window=null,
+  strict=true,requireUi=true,expectedSize=null}={}) {
+  if(reset(peek) || reset(peek?.ocr)) return refused('display-reset')
+  const request=checkRequest({ui,question,options,region,window,strict,requireUi})
+  if(!request.ok) return request
+  if(!peek?.data || peek.error || peek.skipped || peek.stopped || peek.window!==window) return refused('capture-failed')
+  if(peek.hasPassword || peek.ocr?.hasPassword) return refused('protected-region')
+  if(strict && peek.strict!==true) return refused('unverified-capture')
+  let image
+  try { image=frameOf(peek.data) } catch { return refused('invalid-crop') }
+  if(!image.cloudSize) return refused('invalid-crop')
+  const [x,y,w,h]=region, {source:from,ocr,width,height}=peek
+  if((strict || from!=null) && !(from?.x===x && from.y===y && from.w===w && from.h===h)) return refused('crop-mismatch')
+  const scaled=expectedSize!=null, at=scaled && rectOf(ocr?.bounds)
   const [sw,sh]=at && sameShape(at,w,h) ? [at.w,at.h] : [w,h]
-  if(!withinCloudCap(sw,sh)) return false
-  const scale=Math.min(1,captureMax/Math.max(sw,sh))
-  const near=(n,size)=>int(n,1) && Math.abs(n-Math.max(1,Math.round(size*scale)))<=1
-  return near(peek.width,sw) && near(peek.height,sh) && image.width===peek.width && image.height===peek.height
+  const matches=([ew,eh])=>int(ew,1) && int(eh,1) && Math.abs(width-ew)<=1 && Math.abs(height-eh)<=1
+  if(image.width!==width || image.height!==height || !withinCloudCap(sw,sh) || !matches(encodedSize(sw,sh)) ||
+    scaled && !matches(Array.isArray(expectedSize)?expectedSize:[expectedSize.width??expectedSize.w,expectedSize.height??expectedSize.h]))
+    return refused('crop-mismatch')
+
+  // Only a finished reading can establish that the captured pixels contain no text.
+  const lines=Array.isArray(ocr?.lines)?Array.from(ocr.lines):null
+  const readable=line=>typeof line?.text==='string'
+  if(strict && (!lines || incomplete(ocr) || !lines.every(line=>readable(line) && !incomplete(line)))) return refused('unverified-text')
+  const {texts,order,all}=readings(strict?lines:(lines??[]).filter(readable))
+  if(all.some(sensitive) || mostlyCode(texts) || mostlyCode(order)) return refused('sensitive-text')
+  if(request.covers?.(lines && screenOf(peek,region,scaled))) return refused('protected-region')
+  return {ok:true,reason:null,ocrText:texts.join('\n')}
 }
 
 const literal=(text,max)=>text.length>0 && text.length<=max && !/[\x00-\x1f\x7f]/.test(text)
@@ -178,56 +237,27 @@ export async function evaluateVisualCheck({run,window,frame,app,ui,question,regi
     const choices=options===undefined?undefined:choicesOf(options)
     if(typeof run!=='function' || !int(window,1) || frame!==undefined && !int(frame,1) || !int(timeoutMs,1) || timeoutMs>30000 ||
       !literal(ask,320) || options!==undefined && !choices) return none('invalid-input')
-    if(!Array.isArray(region) || region.length!==4 || !Array.from(region).every(n=>int(n,0)) ||
-      region[2]<16 || region[3]<16 || !withinCloudCap(region[2],region[3])) return none('invalid-region')
-    const relaxed=relaxedMode(env)
-    if(!relaxed && ([ask,...(choices??[]).flatMap(o=>[o.when,String(o.id)])].some(sensitive) ||
-      choices?.some(o=>bareCode(o.when)))) return none('sensitive-text')
-
-    const [x,y,w,h]=region, place=[x,y,w,h]
-    let guarded=[]
-    const covers=area=>guarded.some(box=>!box || overlaps(box,area))
-    if(!relaxed) {
-      // A scan that is cut or late can miss the one field that matters.
-      if(!Array.isArray(ui?.controls) || ['error','partial','timedOut','visibleCut','changed','stale','truncated'].some(k=>ui[k]) ||
-        ui.window!==undefined && ui.window!==window || !Array.from(ui.controls).every(c=>c && typeof c==='object')) return none('ui-unavailable')
-      guarded=ui.controls.filter(c=>c.offscreen!==true && isProtected(c)).map(c=>rectOf(c.rect??c.bounds??c))
-      // Test the plain numbers now, and the true place on screen after the capture.
-      if(ui.hasPassword || covers({x,y,w,h})) return none('protected-region')
-    }
-
+    const strict=!relaxedMode(env), place=Array.isArray(region)?[...region]:null
+    const privacy={ui,question:ask,options,region:place,window,strict,requireUi:true}
+    const before=checkRequest(privacy)
+    if(!before.ok) return none(before.reason)
     let r
-    try { r=await run({op:'peek',window,...(frame?{frame}:{}),region:[x,y,w,h],max:captureMax,...(!relaxed && {strict:true})}) }
+    try { r=await run({op:'peek',window,...(frame?{frame}:{}),region:[...place],max:captureMax,...(strict && {strict:true})}) }
     catch { /* Reported below, without the details of the exception. */ }
     if(signal?.aborted) return none('cancelled')
-    const peek=r?.peek
+    const peek=r?.peek && {...r.peek}
     // After a reset, even one that ended well, the pixels and the scan can differ.
-    if([r,peek].some(o=>o?.displayReset || o?.displayRecovered)) return none('display-reset')
-    if(!peek?.data || r.error || r.skipped || r.stopped || peek.error || peek.window!==window) return none('capture-failed')
-    if(!relaxed && peek.strict!==true) return none('unverified-capture')
-    let image
-    try { image=frameOf(peek.data) } catch { return none('invalid-crop') }
-    if(!image.cloudSize) return none('invalid-crop')
-    if(!relaxed && !shows(peek,image,place,frame!==undefined)) return none('crop-mismatch')
-
-    if(!relaxed) {
-      // This is the text of the very pixels that would be sent. No text is a fact
-      // only if the reader finished. An error or a cut reading never counts as one.
-      const {ocr}=peek
-      if(!Array.isArray(ocr?.lines) || ocr.partial || ocr.timedOut || ocr.error ||
-        !Array.from(ocr.lines).every(line=>typeof line?.text==='string')) return none('unverified-text')
-      const {texts,order,all}=readings(ocr.lines)
-      if(all.some(sensitive) || mostlyCode(texts) || mostlyCode(order)) return none('sensitive-text')
-      if(guarded.length) {
-        const screen=screenOf(peek,place,frame!==undefined)
-        if(!screen || covers(screen)) return none('protected-region')
-      }
-    }
+    if(reset(r) || reset(peek)) return none('display-reset')
+    if(r?.error || r?.skipped || r?.stopped) return none('capture-failed')
+    const at=frame && rectOf(peek?.ocr?.bounds)
+    const expectedSize=at && sameShape(at,place[2],place[3]) ? encodedSize(at.w,at.h) : null
+    const checked=checkVisualPrivacy({...privacy,peek,expectedSize})
+    if(!checked.ok) return none(checked.reason)
 
     // A letter stands for each option, so an id is never sent.
     const items=choices?.map((o,i)=>({id:letters[i],when:o.when}))
     const {check}=typeof decider==='function'?{check:decider}:decider??deciderFor(env)
-    const result=await check({image:image.image,region:place,
+    const result=await check({image:Buffer.from(peek.data?.data??peek.data,'base64'),region:place,
       questions:[{id:'check',ask,kind:items?'choice':'bool',...(items && {options:items})}],
       tier:'cloud',allowCloud:true,budgetMs:timeoutMs,signal})
     if(signal?.aborted) return none('cancelled')
@@ -244,11 +274,10 @@ export async function evaluateVisualCheck({run,window,frame,app,ui,question,regi
 // Check the label before truncation or adding coordinates. A center can locate
 // an option but only a contained box in image pixels can vouch for its text.
 function describe(c,region,relaxed) {
-  const labels=typeof c==='string'?[c]:[c?.when,c?.label,c?.name,c?.text].filter(v=>v!=null).map(String)
-  const raw=labels[0]??''
-  if(!relaxed && labels.some(t=>sensitive(t) || bareCode(t))) return null
+  const raw=typeof c==='string'?c:String(c?.when??c?.label??c?.name??c?.text??'')
+  if(labelsOf(c).some(t=>sensitiveLabel(t,!relaxed))) return null
   const text=sanitizeText(raw,typeof c==='string'?200:140,false)
-  if(!relaxed && text!==raw && (sensitive(text) || bareCode(text))) return null
+  if(text!==raw && sensitiveLabel(text,!relaxed)) return null
   const [x,y,w,h]=region
   const box=rectOf(c?.rect??c?.bounds??c)
   const at=box?[box.x+box.w/2,box.y+box.h/2]:[c?.x,c?.y]

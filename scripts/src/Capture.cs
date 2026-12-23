@@ -97,6 +97,12 @@ namespace Slop
         static IntPtr owner;
         static Rectangle ownerBounds;
         static int ownerPid;
+        // Only the coordinate transform of a delivered full client survives
+        // a diff crop. The bitmap, digest and watch grid still belong to frame.
+        static int fullFrame,fullOwnerPid,fullDisplayRevision;
+        static IntPtr fullOwner;
+        static Rectangle fullOwnerBounds,fullClientBounds,fullSource;
+        static Size fullPixels;
         static byte[] lastDigest;
         static readonly ImageCodecInfo Jpeg = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
 
@@ -106,6 +112,7 @@ namespace Slop
         }
         static void ClearSnapshot()
         {
+            fullFrame=0;
             snapshot=null;
             lastDigest=null;
             owner=IntPtr.Zero;
@@ -116,6 +123,7 @@ namespace Slop
         internal static void ClearForDisplayReset()
         {
             mark=null;
+            seen=null;
             DxgiCapture.Clear();
             FrameBuffer.Clear();
             ClearSnapshot();
@@ -123,40 +131,86 @@ namespace Slop
         internal static void RetireWindow(IntPtr window)
         {
             if(mark!=null && mark.Area.Target==window) mark=null;
+            if(seen!=null && seen.Area.Target==window) seen=null;
             if(owner==window) ClearSnapshot();
         }
-        internal static void RequireFrame(Map a)
+        static bool MatchesFull(Region area)
         {
-            if (snapshot == null || frame == 0 || Opt.Num(a,a.ContainsKey("sourceFrame")?"sourceFrame":"frame",1,int.MaxValue) != frame ||
-                (a.ContainsKey("frame") && Opt.Num(a,"frame",1,int.MaxValue)!=frame))
+            return fullFrame>0 && fullOwner==area.Target && fullOwnerPid==area.Pid &&
+                fullOwnerBounds==area.Bounds && fullClientBounds==area.ClientBounds && fullSource==area.Box &&
+                fullDisplayRevision>=0 && fullDisplayRevision==Session.DisplayRevision;
+        }
+        // A second coordinate system cannot stand in for the latest image
+        // in consumers such as watch, objective binding or a pixel search.
+        static bool CoordinateRequest(Map a)
+        {
+            if(!a.ContainsKey("frame") || a.ContainsKey("mark") || a.ContainsKey("control")) return false;
+            switch(Opt.Str(a,"op",""))
+            {
+                case "": return a.ContainsKey("x"); // Direct translation, including stroke vertices.
+                case "click": case "drag": case "stroke": case "move": return true;
+                default: return false;
+            }
+        }
+        internal static bool RequireFrame(Map a)
+        {
+            int id=Opt.Num(a,a.ContainsKey("sourceFrame")?"sourceFrame":"frame",1,int.MaxValue);
+            bool retained=id!=frame;
+            if (snapshot==null || frame==0 || (retained && (id!=fullFrame || !snapshot.Area.DiffCrop || !CoordinateRequest(a))) ||
+                (a.ContainsKey("frame") && Opt.Num(a,"frame",1,int.MaxValue)!=id))
                 throw new Exception("Stale screenshot. Use the latest frame or absolute coordinates.");
-            if (owner != IntPtr.Zero && (Desktop.ProcessOf(owner) != ownerPid || Desktop.Bounds(owner) != ownerBounds))
-                throw new Exception("The captured window moved or changed. Take a new shot.");
+            var area=snapshot.Area;
+            try
+            {
+                if (owner != IntPtr.Zero && (Desktop.ProcessOf(owner) != ownerPid || Desktop.Bounds(owner) != ownerBounds))
+                    throw new Exception("The captured window moved or changed. Take a new shot.");
+                area.CheckClient();
+                area.CheckTitle();
+                // Check the entire compared area, including points outside the
+                // crop. A transient obstruction must retire both ids for good.
+                if(area.DiffCrop)
+                {
+                    if(seen==null || seen.Frame!=frame || !seen.SameWindow(area) ||
+                       (retained && !MatchesFull(seen.Area)) || !ClearView(owner,ownerPid,seen.Area.Box) ||
+                       !Desktop.OnDisplays(seen.Area.Box))
+                        throw new Exception("The compared window changed or is covered.");
+                }
+                // A standalone shot keeps its existing input guards, but it
+                // cannot become a second coordinate frame after losing focus.
+                else if(fullFrame>0 && (!MatchesFull(area) || !ClearView(owner,ownerPid,area.Box))) fullFrame=0;
+            }
+            catch(Exception e)
+            {
+                InvalidateDiff();
+                if(!area.DiffCrop || e is OperationCanceledException) throw;
+                throw new Exception("Stale screenshot. "+e.Message,e);
+            }
             if(owner!=IntPtr.Zero && a.ContainsKey("window") && Desktop.Window(a)!=owner)
                 throw new Exception("The frame belongs to another window. Inspect the intended window.");
-            snapshot.Area.CheckClient();
-            snapshot.Area.CheckTitle();
+            return retained;
         }
         public static void Translate(Map a)
         {
             if (!a.ContainsKey("frame")) return;
-            RequireFrame(a);
+            bool retained=RequireFrame(a);
             if(owner!=IntPtr.Zero) a["window"]=owner.ToInt32();
-            Pair(a,"x","y");
-            if (a.ContainsKey("toX") || a.ContainsKey("toY")) Pair(a,"toX","toY");
+            Pair(a,"x","y",retained);
+            if (a.ContainsKey("toX") || a.ContainsKey("toY")) Pair(a,"toX","toY",retained);
         }
         internal static void TranslateFocus(Map a,IntPtr host)
         {
-            RequireFrame(a);
+            bool retained=RequireFrame(a);
             if(owner!=host || owner==IntPtr.Zero)
                 throw new Exception("Use a screenshot of the same window for point focus.");
-            Pair(a,"x","y");
+            Pair(a,"x","y",retained);
         }
-        static void Pair(Map a,string x,string y)
+        static void Pair(Map a,string x,string y,bool retained)
         {
-            int px = Opt.Num(a,x,0,pixels.Width-1), py = Opt.Num(a,y,0,pixels.Height-1);
-            a[x] = source.X + (int)((px + 0.5) * source.Width / pixels.Width);
-            a[y] = source.Y + (int)((py + 0.5) * source.Height / pixels.Height);
+            var size=retained ? fullPixels : pixels;
+            var box=retained ? fullSource : source;
+            int px = Opt.Num(a,x,0,size.Width-1), py = Opt.Num(a,y,0,size.Height-1);
+            a[x] = box.X + (int)((px + 0.5) * box.Width / size.Width);
+            a[y] = box.Y + (int)((py + 0.5) * box.Height / size.Height);
         }
 
         static Rectangle Area(Map a,Region region)
@@ -205,7 +259,8 @@ namespace Slop
             internal readonly Rectangle? ClientBounds;
             public readonly int Pid;
             internal readonly string LookTitle;
-            internal bool PeekUnobstructed;
+            internal readonly bool DiffCrop;
+            internal bool PeekUnobstructed,DiffUnobstructed;
             bool expired, clientExpired;
             public Region(Map a, bool changed,Desktop.WindowIdentity? verified=null)
             {
@@ -215,7 +270,7 @@ namespace Slop
                     RequireFrame(a);
                     Target=owner;
                     ClientBounds=snapshot.Area.ClientBounds;
-                    if(Target!=IntPtr.Zero) Pid=Desktop.ProcessOf(Target);
+                    Pid=ownerPid;
                 }
                 else if(a.ContainsKey("window"))
                 {
@@ -229,7 +284,7 @@ namespace Slop
                 }
                 if (Target!=IntPtr.Zero)
                 {
-                    Bounds=Desktop.Bounds(Target);
+                    Bounds=a.ContainsKey("frame") ? ownerBounds : Desktop.Bounds(Target);
                     if(a.ContainsKey("lookPid") && Pid!=Opt.Num(a,"lookPid",1,int.MaxValue))
                         throw new Exception("The look window changed before capture.");
                     if(a.ContainsKey("lookTitle")) LookTitle=Opt.Str(a,"lookTitle");
@@ -237,13 +292,15 @@ namespace Slop
                 }
                 Box=Area(a,this);
             }
-            public Region(Region original,Rectangle cropped)
+            public Region(Region original,Rectangle cropped,bool diffCrop=false)
             {
+                DiffCrop=diffCrop;
                 Target=original.Target; Bounds=original.Bounds; Pid=original.Pid;
                 ClientBounds=original.ClientBounds;
                 LookTitle=original.LookTitle;
                 Box=cropped;
                 PeekUnobstructed=original.PeekUnobstructed && original.Box.Contains(cropped);
+                DiffUnobstructed=original.DiffUnobstructed && original.Box.Contains(cropped);
             }
             internal void CheckClient()
             {
@@ -272,11 +329,23 @@ namespace Slop
             }
             // Only a verified foreground client can supply retained peek pixels.
             // An ordinary shot may still show a covered or non-client window.
-            bool ClearForPeek()
+            bool FitsPeek()
             {
                 return Target!=IntPtr.Zero && (long)Box.Width*Box.Height<=10000000 &&
-                    Desktop.Foreground()==Target && (ClientBounds ?? Desktop.Client(Target)).Contains(Box) &&
-                    Desktop.CoveringWindow(Target,Box,true)==IntPtr.Zero;
+                    (ClientBounds ?? Desktop.Client(Target)).Contains(Box);
+            }
+            bool ClearForPeek()
+            {
+                return FitsPeek() && Desktop.Foreground()==Target && Desktop.CoveringWindow(Target,Box,true)==IntPtr.Zero;
+            }
+            bool ClearForFrame(bool diff,Region settleTarget)
+            {
+                if(settleTarget!=null && (Target!=settleTarget.Target || Pid!=settleTarget.Pid))
+                    throw new Exception("The foreground window changed owner during settle. Refresh windows.");
+                if(Target!=IntPtr.Zero && ClearView(Target,Pid,Box,settleTarget!=null) && Desktop.OnDisplays(Box)) return true;
+                if(diff || Target!=IntPtr.Zero) InvalidateDiff();
+                if(diff) throw new Exception("Diff needs an unobstructed foreground window. Check for a covering window or a change of owner.");
+                return false;
             }
             public void Copy(Bitmap image,bool uncovered=false)
             {
@@ -293,25 +362,25 @@ namespace Slop
             {
                 Acquire(buffer,uncovered,uncovered,0);
             }
-            internal void Acquire(FrameBuffer buffer,bool uncovered,bool forceGdi,long after,bool forFrame=false,Region settleTarget=null)
+            internal void Acquire(FrameBuffer buffer,bool uncovered,bool forceGdi,long after,bool forFrame=false,Region settleTarget=null,
+                                  bool diff=false)
             {
+                DiffUnobstructed=PeekUnobstructed=false;
                 Session.CheckDisplay();
                 Check();
                 if(uncovered) CheckUncovered(this);
-                bool clear=forFrame && (uncovered || ClearForPeek());
-                if(settleTarget!=null) CheckSettleTarget(settleTarget);
-                buffer.Acquire(Box,forceGdi || uncovered,after);
+                bool clear=forFrame && !uncovered && ClearForFrame(diff,settleTarget);
+                // A timeout can otherwise return pixels from a rejected read
+                // or a different reader of this monitor's duplication.
+                DxgiCapture.WindowGuard? guard=null;
+                if(clear) guard=new DxgiCapture.WindowGuard {Handle=Target,Pid=Pid,
+                    Sequence=seen!=null && seen.Matches(this) ? seen.Sequence : 0};
+                buffer.Acquire(Box,forceGdi || uncovered,after,guard);
                 Session.CheckDisplay();
-                if(settleTarget!=null) CheckSettleTarget(settleTarget);
+                DiffUnobstructed=forFrame && !uncovered && ClearForFrame(diff,settleTarget) && clear;
                 Check();
                 if(uncovered) CheckUncovered(this);
-                PeekUnobstructed=clear && (uncovered || ClearForPeek());
-            }
-            void CheckSettleTarget(Region original)
-            {
-                if(Target!=original.Target || Pid!=original.Pid)
-                    throw new Exception("The foreground window changed owner during settle. Refresh windows.");
-                if(Target!=IntPtr.Zero) RequireSettleView(Target,Pid,Box);
+                PeekUnobstructed=forFrame && (uncovered || (DiffUnobstructed && FitsPeek()));
             }
             public Bitmap Buffer() { return new Bitmap(Box.Width,Box.Height,PixelFormat.Format24bppRgb); }
         }
@@ -397,13 +466,13 @@ namespace Slop
             {
                 Acquire(box,false,0);
             }
-            internal void Acquire(Rectangle box,bool forceGdi,long after)
+            internal void Acquire(Rectangle box,bool forceGdi,long after,DxgiCapture.WindowGuard? guard=null)
             {
                 if(disposed) throw new ObjectDisposedException("FrameBuffer");
                 if(lease!=null) { lease.Dispose(); lease=null; }
                 if(!sample && !forceGdi && box.Size==size)
                 {
-                    lease=DxgiCapture.TryAcquire(box,after);
+                    lease=DxgiCapture.TryAcquire(box,after,guard);
                     if(lease!=null) return;
                 }
                 if(!sample) DxgiCapture.Fence();
@@ -626,6 +695,7 @@ namespace Slop
         }
         internal static Region PeekArea(Map a,bool strict,out Rectangle requested)
         {
+            fullFrame=0;
             bool framed=a.ContainsKey("frame");
             if(framed)
             {
@@ -645,6 +715,7 @@ namespace Slop
         // image. Return the requested part of the same pixels.
         static Bitmap Observe(Region area,Rectangle part,FrameBuffer buffer)
         {
+            fullFrame=0;
             DwmFlush();
             Session.CheckDisplay();
             // Passive lookup permits a click-through display HUD on both
@@ -765,6 +836,15 @@ namespace Slop
             internal int Count,First,Left,Top,Right,Bottom;
             internal long SumX,SumY;
         }
+        // Shared across bands. Including list slack, the flat copy, roots
+        // and shapes, 256K runs need at most about 20 MiB of working storage.
+        const int MaxColorRuns=1<<18;
+        static void AddRun(List<Run> runs,ref int count,int y,int from,int to)
+        {
+            if(Interlocked.Increment(ref count)>MaxColorRuns)
+                throw new InvalidOperationException("Color search is too fragmented. Use a smaller region or a narrower tolerance.");
+            runs.Add(new Run {Row=y,From=from,To=to});
+        }
 
         // The largest 4-connected area of a color, then its rival if that is at
         // least half as large. The answers are those of ColorRule.Find with
@@ -776,6 +856,7 @@ namespace Slop
             int blue=(rule.rgb&255)-tol,green=((rule.rgb>>8)&255)-tol,red=(rule.rgb>>16)-tol;
             uint span=(uint)(2*tol);
             var halo=Session.HaloBounds;
+            var cancel=Session.ScanCancellation;
             var bands=new List<Run>[Raster.Bands(r.Size,h)];
             using(var raster=new Raster(image)) Raster.Each(bands.Length,i=>
             {
@@ -784,6 +865,7 @@ namespace Slop
                 var row=new byte[w*size];
                 for(int y=(int)((long)h*i/bands.Length);y<end;y++)
                 {
+                    cancel.ThrowIfCancellationRequested();
                     Marshal.Copy(raster.Row(0,y),row,0,row.Length);
                     if(halo!=null) foreach(var edge in halo)
                     {
@@ -797,12 +879,12 @@ namespace Slop
                     {
                         if((uint)(row[p]-blue)<=span && (uint)(row[p+1]-green)<=span && (uint)(row[p+2]-red)<=span)
                         { if(from<0) from=x; }
-                        else if(from>=0) { found.Add(new Run {Row=y,From=from,To=x}); from=-1; }
+                        else if(from>=0) { AddRun(found,ref count,y,from,x); from=-1; }
                     }
-                    if(from>=0) found.Add(new Run {Row=y,From=from,To=w});
+                    if(from>=0) AddRun(found,ref count,y,from,w);
                 }
             });
-            foreach(var band in bands) count+=band.Count;
+            cancel.ThrowIfCancellationRequested();
             var runs=new Run[count];
             count=0;
             foreach(var band in bands) { band.CopyTo(runs,count); count+=band.Count; }
@@ -811,7 +893,7 @@ namespace Slop
             var root=new int[count];
             for(int i=0,above=0;i<count;i++)
             {
-                if((i&65535)==0) Session.Check();
+                if((i&4095)==0) cancel.ThrowIfCancellationRequested();
                 root[i]=i;
                 while(runs[above].Row<runs[i].Row-1 || (runs[above].Row==runs[i].Row-1 && runs[above].To<=runs[i].From)) above++;
                 for(int j=above;j<i && runs[j].Row==runs[i].Row-1 && runs[j].From<runs[i].To;j++)
@@ -823,6 +905,7 @@ namespace Slop
             var shapes=new Shape[count];
             for(int i=0;i<count;i++)
             {
+                if((i&4095)==0) cancel.ThrowIfCancellationRequested();
                 int k=root[i]=Root(root,i),y=runs[i].Row,from=runs[i].From,to=runs[i].To,n=to-from;
                 if(k==i) shapes[k]=new Shape {First=y*w+from,Left=from,Top=y,Right=to,Bottom=y};
                 shapes[k].Count+=n;
@@ -835,6 +918,7 @@ namespace Slop
             int best=-1,rival=-1;
             for(int i=0;i<count;i++)
             {
+                if((i&4095)==0) cancel.ThrowIfCancellationRequested();
                 if(shapes[i].Count<rule.min) continue;
                 if(best<0 || shapes[i].Count>shapes[best].Count) { rival=best; best=i; }
                 else if(rival<0 || shapes[i].Count>shapes[rival].Count) rival=i;
@@ -859,6 +943,7 @@ namespace Slop
             int distance=int.MaxValue;
             for(int i=id;i<runs.Length;i++)
             {
+                if((i&4095)==0) Session.ScanCancellation.ThrowIfCancellationRequested();
                 if(root[i]!=id) continue;
                 int x=Math.Max(runs[i].From,Math.Min(cx,runs[i].To-1)),d=Math.Abs(x-cx)+Math.Abs(runs[i].Row-cy);
                 if(d>=distance) continue;
@@ -1057,16 +1142,19 @@ namespace Slop
             }
         }
 
-        // Unlike PNG export, a settled shot can be a frame crop or include
-        // non-client pixels. Guard exactly the pixels about to be read.
-        static void RequireSettleView(IntPtr window,int pid,Rectangle box)
+        // Unlike PNG export, a diff or settled shot can include non-client
+        // pixels. Guard exactly the box about to be read.
+        static bool ClearView(IntPtr window,int pid,Rectangle box,bool settling=false)
         {
-            if(Desktop.ProcessOf(window)!=pid || Desktop.Foreground()!=window || !Desktop.IsWindowEnabled(window))
-                throw new Exception("The foreground window or its owner changed during settle. Inspect the window.");
-            if(Desktop.ActivePopup(window)!=IntPtr.Zero || Desktop.CoveringWindow(window,box)!=IntPtr.Zero)
-                throw new Exception("The window was covered during settle. Inspect the obstruction before retrying.");
-            if(Desktop.Foreground()!=window || Desktop.ProcessOf(window)!=pid)
-                throw new Exception("The foreground window or its owner changed during settle. Inspect the window.");
+            bool front=Desktop.ProcessOf(window)==pid && Desktop.Foreground()==window && Desktop.IsWindowEnabled(window);
+            if(front && (Desktop.ActivePopup(window)!=IntPtr.Zero || Desktop.CoveringWindow(window,box)!=IntPtr.Zero))
+            {
+                if(settling) throw new Exception("The window was covered during settle. Inspect the obstruction before retrying.");
+                return false;
+            }
+            if(front && Desktop.Foreground()==window && Desktop.ProcessOf(window)==pid) return true;
+            if(settling) throw new Exception("The foreground window or its owner changed during settle. Inspect the window.");
+            return false;
         }
 
         // Return as soon as a client stops changing. Before its first change,
@@ -1076,7 +1164,7 @@ namespace Slop
                                                    Func<bool> isCancelled,Func<bool> isWindowAlive)
         {
             return WaitForSettle(delegate { return Desktop.Client(hwnd); },minChangeMs,stableMs,maxMs,isCancelled,isWindowAlive,
-                                 box=>RequireSettleView(hwnd,pid,box));
+                                 box=>ClearView(hwnd,pid,box,true));
         }
         internal static SettleResult WaitForSettle(Func<Rectangle> view,int minChangeMs,int stableMs,int maxMs,
                                                    Func<bool> isCancelled,Func<bool> isWindowAlive,Action<Rectangle> guard=null)
@@ -1300,10 +1388,13 @@ namespace Slop
             // Even a failed private lookup invalidates the old image.
             // Mark/Watch baselines are separate from coordinate frames.
             bool lookup=a.ContainsKey("lookupGuard"), evidence=a.ContainsKey("uncovered");
+            bool diff=Opt.Flag(a,"diff");
+            if(!diff) fullFrame=0;
             if(lookup || evidence)
             {
                 ClearSnapshot();
                 Desktop.ForgetFrame();
+                if(diff) throw new ArgumentException("Use diff without lookupGuard or uncovered.");
             }
             if(evidence && (!(a["uncovered"] is bool) || !(bool)a["uncovered"] ||
                settled!=null || Live.Active || Opt.Str(a,"crop","")!="client" ||
@@ -1319,15 +1410,14 @@ namespace Slop
             }
             bool save=a.ContainsKey("png") && (bool)a["png"];
             bool copy=a.ContainsKey("copyToClipboard") && (bool)a["copyToClipboard"];
-            bool showGrid=a.ContainsKey("grid") && (bool)a["grid"];
             if(settled!=null)
             {
-                if(!save && !copy && settled.Matches(a))
-                    return Encode(a,settled.Area,settled.Buffer.Image,false,settled.Grid,showGrid,settled.Buffer);
+                if(!save && !copy && !diff && settled.Matches(a))
+                    return EncodeShot(a,settled.Area,settled.Buffer.Image,settled.Buffer,settled.Grid);
                 settled.Dispose();
             }
             long after=changed ? Stopwatch.GetTimestamp() : 0;
-            var area=new Region(a,changed,verified);
+            var area=ShotArea(a,changed,verified);
             var client=area;
             if(save && copy && (a.ContainsKey("control") || a.ContainsKey("x")))
             {
@@ -1340,25 +1430,308 @@ namespace Slop
             using (var buffer=new FrameBuffer(area.Box.Size))
             {
                 if(save) RequireForeground(client);
-                area.Acquire(buffer,evidence,save || copy || evidence,after,forFrame:true,settleTarget:settleTarget);
-                var full=buffer.Image;
-                if(save || copy)
+                area.Acquire(buffer,evidence,save || copy || evidence,after,forFrame:true,settleTarget:settleTarget,diff:diff);
+                Func<Region,Bitmap,object> deliver=(view,image)=>
                 {
-                    var result=new Map{{"width",full.Width},{"height",full.Height}};
-                    if(save)
+                    if(save || copy)
                     {
-                        RequireForeground(client);
-                        result["png"]=SavePng(client,full);
+                        var result=new Map{{"width",image.Width},{"height",image.Height}};
+                        if(save)
+                        {
+                            RequireForeground(client);
+                            result["png"]=SavePng(client,image);
+                        }
+                        if(copy)
+                        {
+                            CopyBitmapToClipboard(image,onDispatch);
+                            result["clipboardCopied"]=true;
+                        }
+                        results.Add(result);
                     }
-                    if(copy)
-                    {
-                        CopyBitmapToClipboard(full,onDispatch);
-                        result["clipboardCopied"]=true;
-                    }
-                    results.Add(result);
-                }
-                return Encode(a,area,full,a.ContainsKey("frame") && !a.ContainsKey("x"),showGrid:showGrid,buffer:buffer);
+                    return EncodeShot(a,view,image,buffer);
+                };
+                return diff ? Difference(a,area,buffer,deliver) : deliver(area,buffer.Image);
             }
+        }
+
+        // Only an actual shot can seed or advance the caller's diff. Internal
+        // observations also publish coordinate frames, but deliver no image.
+        static object EncodeShot(Map a,Region view,Bitmap image,FrameBuffer buffer,Changes grid=null)
+        {
+            int before=frame;
+            bool diff=Opt.Flag(a,"diff");
+            var result=Encode(a,view,image,!diff && snapshot!=null && a.ContainsKey("frame") && !a.ContainsKey("x"),
+                              grid,Opt.Flag(a,"grid"),buffer);
+            if(frame==before || !view.DiffUnobstructed) return result;
+
+            bool client=view.ClientBounds==view.Box && !a.ContainsKey("x") && !a.ContainsKey("control");
+            var known=seen;
+            // A failed copy must not pass for pixels that the caller has.
+            seen=null;
+            if((diff && known==null) || (client && (known==null || !known.Matches(view))))
+                known=new Seen(view,image,a);
+            else if(known!=null) known.Update(view,image,a);
+            if(known!=null && known.Updated==frame && (diff || known.Matches(view)) && buffer.Version!=null)
+                known.Sequence=buffer.Version.Sequence;
+            seen=known;
+            if(client && seen!=null && seen.Frame==frame && seen.Matches(view))
+            {
+                fullOwner=owner;
+                fullOwnerPid=ownerPid;
+                fullOwnerBounds=ownerBounds;
+                fullClientBounds=view.ClientBounds.Value;
+                fullSource=source;
+                fullPixels=pixels;
+                fullDisplayRevision=Session.DisplayRevision;
+                if(fullDisplayRevision>=0) fullFrame=frame;
+            }
+            return result;
+        }
+
+        // The delivered pixels of one verified window area, in BGRX.
+        sealed class Seen
+        {
+            internal readonly Region Area;
+            readonly int display=Session.DisplayRevision;
+            readonly int[] pixels;
+            // The DXGI image these pixels equal, or zero if there is none.
+            internal long Sequence;
+            // The latest frame id that updated them.
+            internal int Updated;
+            // The latest delivered frame of this area and what it showed.
+            internal int Frame;
+            internal Rectangle Shown;
+            internal Size View;
+
+            bool som,grid,marks;
+            internal Seen(Region area,Bitmap image,Map options)
+            {
+                Area=area;
+                pixels=new int[checked(area.Box.Width*area.Box.Height)];
+                Update(area,image,options);
+            }
+            internal bool SameWindow(Region other)
+            {
+                return other.Target==Area.Target && other.Pid==Area.Pid && other.Bounds==Area.Bounds &&
+                    other.ClientBounds==Area.ClientBounds && other.LookTitle==Area.LookTitle && display==Session.DisplayRevision;
+            }
+            internal bool Matches(Region other) { return SameWindow(other) && other.Box==Area.Box; }
+            internal bool NeedsAnnotation(Map a)
+            {
+                return (Opt.Flag(a,"som") && !som) || (Opt.Flag(a,"grid") && !grid) ||
+                    (Opt.Flag(a,"marks") && (!marks || a.ContainsKey("boxes")));
+            }
+            internal void RenewFrame()
+            {
+                Frame=frame;
+                som=false; // A new coordinate frame has no numbered target table.
+            }
+            // Call after the frame was published.
+            internal void Update(Region view,Bitmap image,Map options)
+            {
+                if(!SameWindow(view) || !Area.Box.Contains(view.Box)) return;
+                var box=view.Box;
+                using(var raster=new Raster(image))
+                {
+                    int bands=Raster.Bands(box.Size,box.Height);
+                    Raster.Each(bands,i=>Copy(raster,view.Box.Location,Band(box,i,bands)));
+                }
+                Updated=frame;
+                Sequence=0;
+                Frame=frame; Shown=source; View=Capture.pixels;
+                som=Opt.Flag(options,"som");
+                grid=Opt.Flag(options,"grid");
+                marks=Opt.Flag(options,"marks") && !options.ContainsKey("boxes");
+            }
+            static Rectangle Band(Rectangle r,int i,int bands)
+            {
+                return Rectangle.FromLTRB(r.Left,r.Top+(int)((long)r.Height*i/bands),r.Right,r.Top+(int)((long)r.Height*(i+1)/bands));
+            }
+            int Index(int x,int y) { return (y-Area.Box.Top)*Area.Box.Width+x-Area.Box.Left; }
+
+            void Copy(Raster image,Point origin,Rectangle part)
+            {
+                var row=image.Bytes==4 ? null : new byte[part.Width*3];
+                for(int y=part.Top;y<part.Bottom;y++)
+                {
+                    var from=image.Row(part.Left-origin.X,y-origin.Y);
+                    int to=Index(part.Left,y);
+                    if(row==null) { Marshal.Copy(from,pixels,to,part.Width); continue; }
+                    Marshal.Copy(from,row,0,row.Length);
+                    for(int p=0;p<row.Length;p+=3) pixels[to++]=row[p]|row[p+1]<<8|row[p+2]<<16;
+                }
+            }
+
+            // Exact screen bounds of all pixels in part that differ from image,
+            // which shows the whole area. Leave out Slop's own border, if
+            // captures contain it.
+            internal Rectangle Changed(Bitmap image,Rectangle part)
+            {
+                var found=Rectangle.Empty;
+                using(var raster=new Raster(image)) foreach(var piece in BesideHalo(part))
+                {
+                    int bands=Raster.Bands(piece.Size,piece.Height);
+                    var changed=new Rectangle[bands];
+                    Raster.Each(bands,i=>changed[i]=Scan(raster,Band(piece,i,bands)));
+                    foreach(var r in changed) if(!r.IsEmpty) found=found.IsEmpty ? r : Rectangle.Union(found,r);
+                }
+                return found;
+            }
+            Rectangle Scan(Raster image,Rectangle part)
+            {
+                int size=image.Bytes,left=part.Width,right=0,top=0,bottom=0;
+                byte[] row=null;
+                for(int y=part.Top;y<part.Bottom;y++)
+                {
+                    int at=Index(part.Left,y);
+                    var now=image.Row(part.Left-Area.Box.Left,y-Area.Box.Top);
+                    if(size==4 && DxgiCapture.memcmp(ref pixels[at],now,(IntPtr)(part.Width*4))==0) continue;
+                    if(row==null) row=new byte[part.Width*size];
+                    Marshal.Copy(now,row,0,row.Length);
+                    // The fourth byte has no meaning.
+                    int a=0,b=part.Width-1,p=0;
+                    while(a<=b && (((row[p]|row[p+1]<<8|row[p+2]<<16)^pixels[at+a])&0xffffff)==0) { a++; p+=size; }
+                    if(a>b) continue;
+                    p=b*size;
+                    while((((row[p]|row[p+1]<<8|row[p+2]<<16)^pixels[at+b])&0xffffff)==0) { b--; p-=size; }
+                    if(right==0) top=y;
+                    left=Math.Min(left,a); right=Math.Max(right,b+1); bottom=y+1;
+                }
+                return right==0 ? Rectangle.Empty : Rectangle.FromLTRB(part.Left+left,top,part.Left+right,bottom);
+            }
+            static List<Rectangle> BesideHalo(Rectangle part)
+            {
+                var pieces=new List<Rectangle>{part};
+                var halo=Session.HaloBounds;
+                if(halo!=null) foreach(var edge in halo)
+                    for(int i=pieces.Count-1;i>=0;i--)
+                    {
+                        var r=pieces[i];
+                        var hole=Rectangle.Intersect(r,edge);
+                        if(hole.Width<=0 || hole.Height<=0) continue;
+                        pieces.RemoveAt(i);
+                        foreach(var rest in new[]{Rectangle.FromLTRB(r.Left,r.Top,r.Right,hole.Top),
+                            Rectangle.FromLTRB(r.Left,hole.Top,hole.Left,hole.Bottom),
+                            Rectangle.FromLTRB(hole.Right,hole.Top,r.Right,hole.Bottom),
+                            Rectangle.FromLTRB(r.Left,hole.Bottom,r.Right,r.Bottom)})
+                            if(rest.Width>0 && rest.Height>0) pieces.Add(rest);
+                    }
+                return pieces;
+            }
+        }
+        static Seen seen;
+
+        internal static void InvalidateDiff()
+        {
+            fullFrame=0;
+            seen=null;
+            if(snapshot!=null && snapshot.Area.DiffCrop) ClearSnapshot();
+        }
+        internal static int LatestFrame { get { return frame; } }
+        // A request that fails after its image was published returns no image.
+        internal static void Undelivered(int before)
+        {
+            if(frame>before) ClearSnapshot();
+            if(seen!=null && seen.Updated>before) InvalidateDiff();
+        }
+
+        // The area of a shot. A diff of the latest frame covers everything that
+        // frame was compared with, even if its image showed only the change.
+        internal static Region ShotArea(Map a,bool changed,Desktop.WindowIdentity? verified)
+        {
+            var area=new Region(a,changed,verified);
+            if(seen!=null && area.Target!=IntPtr.Zero && !seen.SameWindow(area)) InvalidateDiff();
+            return Opt.Flag(a,"diff") && a.ContainsKey("frame") && seen!=null && seen.Frame==frame
+                ? new Region(area,seen.Area.Box) : area;
+        }
+        internal static Map Row(object shot)
+        {
+            var row=shot as Map;
+            if(row!=null) return row;
+            row=new Map();
+            foreach(var property in shot.GetType().GetProperties()) row[property.Name]=property.GetValue(shot,null);
+            return row;
+        }
+
+        // The changed pixels with some context, at least 64 wide and high
+        // where the area allows it.
+        static Rectangle Around(Rectangle changed,int pad,Rectangle area)
+        {
+            changed.Inflate(pad,pad);
+            changed.Intersect(area);
+            int w=Math.Max(changed.Width,Math.Min(64,area.Width)),h=Math.Max(changed.Height,Math.Min(64,area.Height));
+            return new Rectangle(Math.Max(area.Left,Math.Min(area.Right-w,changed.Left-(w-changed.Width)/2)),
+                Math.Max(area.Top,Math.Min(area.Bottom-h,changed.Top-(h-changed.Height)/2)),w,h);
+        }
+        static Bitmap Cut(Bitmap full,Region area,Rectangle part)
+        {
+            part.Offset(-area.Box.X,-area.Box.Y);
+            return full.Clone(part,full.PixelFormat);
+        }
+
+        // Deliver only what changed since the caller's last image of this area,
+        // as a frame of its own, or nothing at all.
+        static object Difference(Map a,Region area,FrameBuffer buffer,Func<Region,Bitmap,object> deliver)
+        {
+            int pad=Math.Max(0,Math.Min(300,Opt.Num(a,"diffPad",fallback:48)));
+            var full=buffer.Image;
+            long sequence=buffer.Version==null ? 0 : buffer.Version.Sequence,latest;
+            var box=area.Box;
+            Map reply;
+            if(seen!=null && !seen.Matches(area)) InvalidateDiff();
+            if(!area.DiffUnobstructed || !MatchesFull(area)) fullFrame=0;
+            // Another shot has retired the frame of the last image. Its marks
+            // cannot be renewed, so a som shot has to start over.
+            bool retired=seen!=null && (snapshot==null || seen.Frame!=frame);
+            if(retired && Opt.Flag(a,"som")) seen=null;
+            if(seen==null)
+            {
+                reply=Row(deliver(area,full));
+                reply["diff"]=true;
+                reply["diffFallback"]="first";
+                return reply;
+            }
+            // Damage only narrows the search. The pixels decide.
+            Rectangle search;
+            bool overflow;
+            if(sequence==0 || !DxgiCapture.TryChangedBounds(box,seen.Sequence,out search,out latest,out overflow)) search=box;
+            var changed=search.IsEmpty ? search : seen.Changed(full,search);
+            if(changed.IsEmpty)
+            {
+                if(seen.NeedsAnnotation(a))
+                {
+                    reply=Row(deliver(area,full));
+                    reply["diff"]=reply["changed"]=true;
+                    reply["diffFallback"]="annotate";
+                    return reply;
+                }
+                // Give the last image a current id, so its coordinates still work.
+                if(retired) using(var part=Cut(full,area,seen.Shown))
+                {
+                    Publish(new Region(area,seen.Shown,diffCrop:seen.Shown!=box),part,new Changes(part,seen.Shown.Location),seen.View,new byte[0]);
+                    seen.RenewFrame();
+                }
+                seen.Sequence=sequence;
+                reply=new Map{{"frame",frame},{"window",area.Target.ToInt64()},{"diff",true},{"changed",false},{"width",0},{"height",0}};
+                if(MatchesFull(area)) reply["fullFrame"]=fullFrame;
+                return reply;
+            }
+            var crop=Around(changed,pad,box);
+            double share=crop.Width*(double)crop.Height/(box.Width*(double)box.Height);
+            bool whole=share>=0.55;
+            using(var part=whole ? null : Cut(full,area,crop))
+                reply=Row(whole ? deliver(area,full) : deliver(new Region(area,crop,diffCrop:true),part));
+            reply["diff"]=true;
+            reply["changed"]=true;
+            if(whole) reply["diffFallback"]="full";
+            else
+            {
+                if(MatchesFull(area)) reply["fullFrame"]=fullFrame;
+                reply["cropBounds"]=new[]{crop.X-box.X,crop.Y-box.Y,crop.Width,crop.Height};
+                reply["fullBounds"]=new[]{0,0,box.Width,box.Height};
+                reply["savedPixelsPct"]=Math.Round(100*(1-share),1);
+            }
+            return reply;
         }
         static void GridLabel(Graphics g,Font font,Brush chip,Brush ink,StringFormat format,
                               Size size,int value,bool horizontal)
@@ -1489,6 +1862,7 @@ namespace Slop
         // Make one verified view the latest coordinate frame.
         static void Publish(Region area,Bitmap full,Changes grid,Size view,byte[] digest)
         {
+            if(!area.DiffCrop) fullFrame=0;
             var next=new Baseline(area,grid);
             // NoteFrame retains only window views of at most ten million pixels.
             using(var retained=area.Target!=IntPtr.Zero && (long)full.Width*full.Height<=10000000 ? Detached(full) : null)

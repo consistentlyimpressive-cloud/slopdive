@@ -1,6 +1,6 @@
-﻿# Macro reference (SlopDive v6.1.0)
+﻿# Macro reference (SlopDive v6.2.0)
 
-Call `desktop` with `command:"macro"`. Put `session`, `keepSession`, `finish`, `resume`, `replace`, `format` and `jit` at the envelope. A new macro session stays open across calls by default until `finish:true`, `command:"stop"`, or an explicit `keepSession:false` (with an automatic 90s idle release failsafe). A retained session owns desktop control.
+Call `desktop` with `command:"macro"`. Put `session`, `keepSession`, `finish`, `resume`, `replace`, `format` and `jit` at the envelope. A new macro session stays open across calls by default until `finish:true`, `command:"stop"`, or an explicit `keepSession:false` (with an automatic 90s idle release failsafe). If the compiler refuses a step before anything ran, a retained session called with `keepSession:true` stays open even with `finish:true`. Correct the step and send the macro again. A retained session owns desktop control.
 
 ## Observe and act
 
@@ -56,6 +56,22 @@ A shot takes the same wait with `settle:true` and the optional `settleMs`, `maxS
 {"command":"macro","session":"SESSION","macro":{"window":10,"steps":[{"op":"click","frame":7,"mark":3},{"op":"shot","som":true,"settle":true,"maxSettleMs":4000}]}}
 ```
 
+## Look only at what changed
+
+Add `diff:true` to a shot of a window that you have already seen. Slop compares it with your last image of that window. An ordinary shot of the client area seeds this comparison if nothing covers the window, so the first `diff:true` after it can already be small. A zoom or a shot with `crop:"full"` does not seed it.
+
+- Nothing changed: `@shot unchanged frame=12`. No image is sent, and that frame stays valid with its marks.
+- One area changed: you get only that area, with a margin of `diffPad` pixels (0-300, default 48). The header says `crop=420,260,300,180 saved=94%`. The crop is in window pixels. The new `frame`, its `marks`, `region` and every `x` and `y` count from the top left of the small image. The header also says `fullFrame=12` while your last whole image is still good. Use that number as `frame` to `click`, `drag`, `stroke` or `ink` anywhere in the window, by the pixels of that image: `frame=13 fullFrame=12` takes points in either one. Marks, `region` and input without a `frame` always mean the latest image. Any other look at the window ends the older frame, such as a whole shot, `findVisual`, a visual check or a `scroll`. So does a window that moves, changes size or gets covered.
+- The first shot, a moved or resized window, or a change of more than about half of it: you get the whole image. JSON names the reason in `diffFallback`. It is `unseen` if Slop took an image of that window in between that you never received. It is `annotate` if nothing changed but the frame had no numbered marks for your `som:true`.
+
+`diff` works with `som`, `settle` and `max`. It does not work with `x,y,w,h`, on a live stream or with `backend:"cdp"`. It also refuses `png` and `copyToClipboard`, because a file or a paste should get the whole picture. Export a shot without `diff`.
+
+Input without a `frame` uses the latest image that you received. If Slop has taken one for itself since, as `scroll` does, take a new shot first.
+
+```json
+{"command":"macro","session":"SESSION","macro":{"window":10,"steps":[{"op":"click","frame":7,"mark":3},{"op":"shot","diff":true,"som":true,"settle":true}]}}
+```
+
 ## Web pages without the desktop
 
 Set `backend:"cdp"` on the macro to work in a private Chrome of this session. It is headless unless you pass `headless:false`. Input goes to the page itself, so the focus, pointer and clipboard of the user stay free. By default the profile is fresh and empty; pass `persistent:true` (or set `SLOP_CDP_PERSISTENT=1` / `SLOP_CDP_PROFILE`) to reuse a dedicated SlopDive profile (`~/.slop/cdp-profile`, always separate from the user's own Chrome) across sessions. Use the desktop backend for the user's own browser.
@@ -77,7 +93,11 @@ Use `type:"visual"` in `assert`, `when`, `repeat.until` or `verify` for a revers
 {"command":"macro","macro":{"window":10,"steps":[{"op":"assert","type":"visual","value":"Is the lamp lit?","region":[100,60,80,60]}]}}
 ```
 
-A negative answer fails an assertion or skips a conditional step. With 2-16 `options` (strings or objects with `id` and `when`), a confident selection passes and `visual.value` reports its ID. A disabled, blocked or uncertain decision stops the macro with the reason. Visual checks never clear field locks, authorize a commit or provide proof for JIT replay. The optional `ms` limits the model request.
+A negative answer fails an assertion or skips a conditional step. With 2-16 `options` (strings or objects with `id` and `when`), a confident selection passes and `visual.value` reports its ID. A disabled, blocked or uncertain decision stops the macro with the reason. Visual checks never clear field locks, authorize a commit or provide proof for JIT replay. After one, that window refuses pixel input, Enter and commits until an `assert` or `verify` without a visual check passes in it. This also holds for later macros of the session. The optional `ms` limits each model request.
+
+A vision model on this machine can answer first. Set `SLOP_LOCAL_GROUND=1` for Ollama, or `SLOP_LOCAL_VLM_URL` to its loopback address, and optionally `SLOP_LOCAL_VLM_MODEL`. It needs no cloud settings. With the cloud enabled too, the local model gets 800 ms in all for its probe, the capture and the answer, and the cloud is asked only if it is offline, still loading, late or unsure. `visual.source` is `local-gpu` or `cloud`. The same rules hold for both: the crop passes the same privacy check first, an answer never authorizes a commit, and a chosen mark is read again before the click. That reading covers the whole width of the window, and it must find a harmless label at the mark itself.
+
+Slop sends local images only to a loopback address. What the server there does with them is up to that server. For Ollama, Slop checks the metadata that Ollama gives about the model and skips a remote or cloud one. A server with the OpenAI API, such as llama-server or LM Studio, gives no such proof. Slop asks it only with `SLOP_LOCAL_VLM_TRUST_OPENAI=1`, and then you trust that server to keep the images on this machine.
 
 Ask several questions about one region together. An `assert` takes up to 16 `checks` in place of `type` and `value`. Visual checks of the same region in `checks`, in `verify` or in consecutive `assert` steps share one capture and one request, up to 8 at a time.
 
@@ -138,13 +158,31 @@ Consecutive unguarded frame strokes and pixel drags can share one native packet 
 
 ### Draw shapes with ink
 
-Use the current brush and the latest shot of this window. One `ink` step takes 1-32 shapes and produces up to 64 native strokes. The compiler checks the brush centers against the frame before input. Leave room for brush width. Each stroke takes the optional `ms`, `gapMs` and `button` settings. The defaults are 28 ms, 14 ms and left. Ink never enters the JIT cache. A partial pass reports `inkCompleted` and does not count as a completed macro step.
+Use the current brush and the latest shot of this window. One `ink` step takes 1-32 shapes and produces up to 64 native strokes. The compiler checks the brush centers against the frame before input. Leave room for brush width. Each stroke takes the optional `ms`, `gapMs` and `button` settings. The defaults are 28 ms, 14 ms and left. Ink never enters the `jit` cache, but `vjit` can learn it from `draw`. A partial pass reports `inkCompleted` and does not count as a completed macro step.
 
 ```json
 {"command":"macro","session":"SESSION","macro":{"window":10,"steps":[{"op":"ink","frame":7,"ms":30,"gapMs":14,"shapes":[{"kind":"ellipse","cx":100,"cy":80,"rx":42,"ry":30},{"kind":"path","d":"M80 85 Q100 100 120 85"}]}],"shot":true}}
 ```
 
 For `ellipse` use `cx,cy,rx,ry` and optional rotation `rot`. For `arc` add start and end angles `a0,a1` in clockwise degrees. A `rect` or `pill` takes `x,y,w,h` and optional corner radius `r`. Use `p` for the points of a `poly` or a quadratic or cubic `bezier`. Add `fill:true` and optional scan spacing `step` to closed shapes. A `hatch` takes a rectangle, `angle` and `step`. A `path` takes SVG commands M, L, H, V, Q, C and Z in `d`, including their lowercase forms.
+
+Instead of `shapes`, pass the same shapes as a short string in `draw`. Separate up to 32 commands with semicolons. The limit is 4,000 characters. Coordinates are absolute.
+
+| Command | Shape |
+| --- | --- |
+| `L x,y x,y ...` | open line through 2-64 points |
+| `D x,y ...` | a dab of the brush at each of 1-32 points, such as an eye or a highlight |
+| `P x,y x,y x,y ...` | closed polygon |
+| `B x,y cx,cy cx,cy x,y` | cubic curve |
+| `E cx,cy rx,ry [rot]` | ellipse |
+| `A cx,cy rx,ry a0,a1 [rot]` | arc in clockwise degrees |
+| `R x,y w,h [r]` | rectangle, with rounded corners if `r` is given |
+| `H x,y w,h angle,step` | hatching |
+| `M ...` | SVG path data, as in `path` |
+
+```json
+{"command":"macro","session":"SESSION","macro":{"window":10,"steps":[{"op":"ink","frame":7,"draw":"E 200,150 60,40; A 200,150 30,20 20,160; L 150,200 250,200; M 80 85 Q 100 100 120 85"}],"shot":{"diff":true}}}
+```
 
 ### Find a target without a control
 
@@ -216,6 +254,21 @@ A replay reports `jitHit` with its `name`, `steps` and `tier`. A `JIT_MISS` runs
 Workflows last until the process exits. Set `SLOP_JIT_PATH` to a file path to keep them. `saved:true` and `tier:"disk"` mean that this workflow is in that file. `saved:false` and `tier:"memory"` mean that it is only in this process, for example because it has a commit without an assertion. The file holds labels, parameter names and hashes, never values.
 
 Slop also remembers the role and a hash of the automation ID of each control. If a later replay finds no control with the learned label, it uses the one control that still has that ID and role, and lists it as a `~` row with `source="healed"`. It never does this for a commit.
+
+### Visual workflows
+
+`jit` needs labelled controls. For an app that has none, such as Resolve or Photoshop, put `vjit` inside `macro`. It learns clicks by frame or mark, drags, `ink` with `draw`, `key`, `type` and waits, as fractions of the window. So a replay also works after the window has moved or grown.
+
+1. Send the full steps with `"vjit":{"name":"grade"}`. The steps need the frame of a client shot of a window that is wholly on the screen. End with an `assert` that is not visual, or pass one in `verify`. The result has a `vjit` row. It says `promoted:true` after two identical verified runs in a row, or gives the `reason` why nothing was learned.
+2. Replay with `params` and no steps, on a window of the same app. Typed text becomes a parameter: `text1`, `text2`, or the name under which you pass the same text in `params` while learning. A replay does not repeat your checks, so pass `verify` with it.
+
+```json
+{"command":"macro","session":"SESSION","macro":{"window":10,"vjit":{"name":"grade","params":{}},"verify":[{"type":"titleIncludes","value":"Resolve"}],"shot":{"diff":true,"settle":true}}}
+```
+
+Nothing is learned from a run that fails, sees only a part of the window, meets a password or PIN field, or types a secret, a code or an address. The same goes for an `assert`, `waitFor` or `watch` before a later input, because a replay cannot repeat it. Such a run also ends the row of verified runs.
+
+A replay takes its own shot and works in that one window. Before each press and each stroke it reads the place again. Text or a UI Automation name must say what is there. It stops at a commit, at a place that nothing names or where a learned mark label is gone. A key needs a whole view of the window with a safe, labelled control in focus. A replay never commits, presses Enter, Space, Escape or Delete, or follows a popup. If a step fails, the workflow is forgotten, so take a new shot and send the full steps. A `JIT_MISS` sends no input. Workflows last until the process exits, or in the file at `SLOP_VJIT_PATH`.
 
 ## Output
 

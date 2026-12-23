@@ -1272,6 +1272,7 @@ test('visual fallback handles expired control IDs and never retries a rejected f
   const f=fixture()
   f.before=([a])=>{
     if(a.op==='ui' && a.control===99) return {completed:0,error:'stale control'}
+    if(a.op==='ocr') return {completed:1,foreground:10,results:[{lines:[{text:'Blue icon'}],partial:false}]}
     if(a.op==='click') return {completed:0,error:'stale frame'}
   }
   const faraClient={infer:async()=>({raw:'{"x":300,"y":204}'})}
@@ -1281,6 +1282,9 @@ test('visual fallback handles expired control IDs and never retries a rejected f
 })
 test('visual click grounds only unmatched selectors and binds pixels to the client frame',async()=>{
   const f=fixture()
+  f.before=([a])=>{
+    if(a.op==='ocr') return {completed:1,foreground:10,results:[{lines:[{text:'Blue icon'}],partial:false}]}
+  }
   const faraClient={infer:async({messages})=>{
     assert.equal(messages[1].content[0].image_url.url,'data:image/jpeg;base64,anBlZw==')
     assert.match(messages[1].content[1].text,/blue icon/)

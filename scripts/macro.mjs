@@ -9,10 +9,10 @@ import {compileWorkflow} from './workflow.mjs'
 import {privateField,protectedValue as sensitiveField,redactCodes} from './web-surface.mjs'
 import {actionSchema,Controller,maxActions,validate as validateActions} from './controller.mjs'
 import {validateInkStep,compileInk} from './ink.mjs'
-import {chooseCandidate,cloudDecideEnabled,evaluateVisualCheck} from './visual-decide.mjs'
+import {appAllowedForCloud,checkVisualPrivacy,chooseCandidate,cloudDecideEnabled,evaluateVisualCheck} from './visual-decide.mjs'
 import {createDecider} from './decide.mjs'
 
-import {healBinding,isCommitText,commitsGuarded,jitHit,maxSteps,usesVisual} from './workflow-jit.mjs'
+import {healBinding,isCommitText,commitsGuarded,jitHit,maxSteps,safeJitName,structuralBinding,usesVisual} from './workflow-jit.mjs'
 
 const now = () => performance.now()
 function requireThat(condition,message) { if (!condition) throw Error(message) }
@@ -105,7 +105,8 @@ const operations={
   open:appFields,launch:appFields,window:{window:id,pid:id,titlePattern:label,scope},
   navigate:{url:{...str,minLength:8,maxLength:2048},newTab:bool,ms:{...id,minimum:500,maximum:30000}},
   shot:{quality:{...id,minimum:40,maximum:95},marks:bool,som:bool,crop:{...str,enum:['client','full']},x:coord,y:coord,w:size,h:size,
-    max:{...id,minimum:128,maximum:4096},png:bool,copyToClipboard:bool,grid:bool,settle:bool,settleMs:calm,maxSettleMs:calmMax,minChangeMs:reaction},
+    max:{...id,minimum:128,maximum:4096},png:bool,copyToClipboard:bool,grid:bool,settle:bool,settleMs:calm,maxSettleMs:calmMax,minChangeMs:reaction,
+    diff:bool,diffPad:{...id,minimum:0,maximum:300}},
   click:{hold,frame:id,mark,x:coord,y:coord,...selector,intent:label,visual:label,region,
     visualFallback:{...bool,description:'If UIA does not expose the target at all, click its unique on-screen text. Never for a commit.'},button:{...str,enum:['left','right','middle']},count:{...id,maximum:3},double:bool},
   fill:{...selector,value:str,text:str,format,multiline:bool,replace:{...bool,default:true},enter:{...bool,default:false},verify:{...bool,default:true}},
@@ -120,7 +121,7 @@ const operations={
   waitFor:{...selector,title:label,untilText:label,absent:bool,ms,visualFallback:bool,region:pixelSearch.region},
   drag:{...selector,value:label,frame:id,mark,gapMs,x:coord,y:coord,dx:coord,dy:coord,visualFallback:bool,
     button:{...str,enum:['left','right','middle']},ms:{...id,maximum:20000}},
-  ink:{frame:id,gapMs,shapes:{type:'array',minItems:1,maxItems:32,items:{type:'object'}},button:{...str,enum:['left','right','middle']},ms:{...id,maximum:5000}},
+  ink:{frame:id,gapMs,shapes:{type:'array',minItems:1,maxItems:32,items:{type:'object'}},draw:{...label,maxLength:4000},button:{...str,enum:['left','right','middle']},ms:{...id,maximum:5000}},
   stroke:{frame:id,gapMs,points:{type:'array',minItems:2,maxItems:64,items:strokePoint},button:{...str,enum:['left','right','middle']},ms:{...id,maximum:5000}},
   key:{hold,...selector,keys:label,key:label,value:label},
   scrollIntoView:selector,
@@ -140,10 +141,10 @@ const operations={
   branch:{test:condition,then:nested,else:nested},
   dismiss:{dialog:optionLabel,target:selector.target,ms}
 }
-const required={fillForm:['fields'],extract:['target','into'],open:['app'],launch:['app'],window:['window'],navigate:['url'],wait:['ms'],type:['text'],local:['goal'],ink:['shapes'],stroke:['points'],
+const required={fillForm:['fields'],extract:['target','into'],open:['app'],launch:['app'],window:['window'],navigate:['url'],wait:['ms'],type:['text'],local:['goal'],stroke:['points'],
   until:['test','maxIterations','body'],branch:['test','then'],dismiss:['dialog','target']}
 const targets=['name','target','control']
-const groups={click:[[...targets,'frame','mark','intent','visual']],hover:[[...targets,'mark']],fill:[targets,['value','text']],toggle:[targets,['desired','on','checked']],
+const groups={ink:[['shapes','draw']],click:[[...targets,'frame','mark','intent','visual']],hover:[[...targets,'mark']],fill:[targets,['value','text']],toggle:[targets,['desired','on','checked']],
   scrollIntoView:[targets],scroll:[['direction','dx','dy']],
   key:[['keys','key','value']],select:[targets,['option','value']],filePick:[['files','path']],waitFor:[[...targets,'role','type','title','untilText']],drag:[[...targets,'x','mark'],['value','dx','dy']],findVisual:[['text','color','icon']]}
 const repeatLimit={...id,maximum:25}
@@ -162,13 +163,14 @@ export const macroSchema=object({
   allowLocalFara:{...bool,default:true},autoStart:bool,
   fresh:{...bool,description:'Take the first UI scan from the live tree, not from cached rows.'},
   ms:{...ms,default:60000},returnUi:{...bool,default:true},
-  backend:{...str,enum:['desktop','cdp']},headless:bool,persistent:bool
+  backend:{...str,enum:['desktop','cdp']},headless:bool,persistent:bool,
+  vjit:object({name:label,params:{type:'object',additionalProperties:{...label,maxLength:65536}}},['name'])
 },[])
 // The Ghost Lane has one tab of its own Chrome. It has no pixels of a window, no host keyboard
 // and no cloud view, so everything that needs one of those stays on the desktop.
 const webOpen=object({op:{...str,enum:['open']},url:operations.navigate.url,app:label,ms,when:{anyOf:[condition,object({check:condition},['check'])]}},['op'])
 const webOps=new Set(['open','navigate','click','fill','fillForm','select','toggle','scroll','waitFor','wait','waitStable','assert','shot','extract','until','branch','dismiss'])
-const desktopOnly=['repeat','frame','mark','x','y','w','h','region','hold','intent','visual','visualFallback','som','marks','grid','copyToClipboard']
+const desktopOnly=['repeat','frame','mark','x','y','w','h','region','hold','intent','visual','visualFallback','som','marks','grid','copyToClipboard','diff','diffPad']
 
 // Generate exact presentations from intent. Never normalize an observed value.
 function displays(x,f) {
@@ -287,6 +289,62 @@ const panelRead=(s,window)=>({op:'findVisual',window,labels:[s.target??[]].flat(
   ...Object.fromEntries(['frame','region','limit'].filter(k=>k in s).map(k=>[k,s[k]]))})
 const picks=s=>s?.op==='click' && !!s.region
 const pixel=s=>s && (s.mark || picks(s) || s.frame && s.op==='click' || s.op==='drag' && s.x!==undefined || heldKey(s) || ['watch','ocr','reflex','findVisual','activate','pageText','moveRel','shot','stroke','ink'].includes(s.op))
+const pairOfNumbers=(b,n)=>Array.isArray(b) && b.length===n && b.every(Number.isFinite)
+/** What later steps need to know of an image. area is the part of the client area that it
+ * shows, in client pixels, if the image is known to show that. A diff shows only what changed. */
+export function frameInfo(shot,action) {
+  const {frame,fullFrame,window,width,height,bounds,marks,cropBounds,fullBounds,clientBounds}=shot
+  // The whole image before a diff, whose points the helper still accepts.
+  const older=Number.isSafeInteger(fullFrame) && fullFrame!==frame && {fullFrame}
+  // Nothing changed and nothing was sent. Only the caller can still know that older image.
+  if(shot.changed===false) return {frame,window,...older}
+  const info={frame,window,width,height,...older,...(Array.isArray(marks) && {marks})}
+  const crop=pairOfNumbers(cropBounds,4) && cropBounds[2]>0 && cropBounds[3]>0 ? cropBounds : undefined
+  const whole=pairOfNumbers(fullBounds,4) ? fullBounds.slice(2) : bounds ? [bounds.w,bounds.h] : [width,height]
+  const same=(w,h)=>!!bounds && Math.abs(bounds.w-w)<=1 && Math.abs(bounds.h-h)<=1
+  // The place on screen decides which control is under a point. So the bounds of a crop must be
+  // those of the crop. Without a place, every check of a point covers the whole window.
+  if(!crop || same(crop[2],crop[3])) { if(bounds) info.bounds=bounds }
+  else if(same(...whole)) info.bounds={x:bounds.x+crop[0],y:bounds.y+crop[1],w:crop[2],h:crop[3]}
+  if(action?.op==='shot' && action.window && action.crop==='client' && action.x===undefined && whole.every(n=>n>0)) {
+    const [x,y,w,h]=crop??[0,0,...whole]
+    info.area={x,y,w,h,fw:whole[0],fh:whole[1]}
+  } else if(crop && !(crop[2]===whole[0] && crop[3]===whole[1]) || action?.x!==undefined) info.cropped=true
+  // Only a part of the client is on the screen, so a fraction of the image is none of the client.
+  const client=Array.isArray(clientBounds) ? clientBounds.slice(2) : clientBounds ? [clientBounds.w,clientBounds.h] : whole
+  if(shot.clipped===true || whole[0]<client[0]-1 || whole[1]<client[1]-1) info.clipped=true
+  return info
+}
+// A window is a little larger than its client area on the left, on the right and below. With much
+// more than a border there, a part of the client area is off the screen.
+function clippedBy(win,{bounds:at,area}={}) {
+  if(!(win?.w>0 && win.h>0) || !at || !area) return false
+  const x=at.x-area.x, y=at.y-area.y
+  return x-win.x>40 || win.x+win.w-x-area.fw>40 || win.y+win.h-y-area.fh>40
+}
+// The same drawing on another image. x and y give the new position of a pixel, and kx and ky scale
+// a size. The angles stay as they are.
+function moveInkDraw(draw,{x,y,kx,ky}) {
+  const at=[x,y], k=[kx,ky], short=n=>String(Math.round(n*100)/100)
+  const kinds={E:'xywha',A:'xywhaaa',R:'xywhs',H:'xywhas'}, number=/[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/gi
+  return draw.split(';').map(text=>{
+    const code=text.trim()[0]
+    let n=0
+    if(!/^m$/i.test(code)) return text.replace(number,token=>{
+      const kind=kinds[code]?.[n]??'xy'[n%2], v=Number(token)
+      n++
+      return kind==='a' ? token : kind==='s' ? short(v*Math.min(kx,ky)) : 'xy'.includes(kind) ? short(at['xy'.indexOf(kind)](v)) : short(v*k['wh'.indexOf(kind)])
+    })
+    // A small letter is relative, except for the first point of the path.
+    let letter='', total=0
+    return (text.match(/[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?|[a-z]/gi)??[]).map(token=>{
+      if(/^[a-z]$/i.test(token)) { letter=token; n=0; return token }
+      const upper=letter.toUpperCase(), axis=upper==='H' ? 0 : upper==='V' ? 1 : n%2, v=Number(token)
+      n++
+      return short(total++<2 || letter===upper ? at[axis](v) : v*k[axis])
+    }).join(' ')
+  }).join(';')
+}
 // Input at the pixels of one frame, so it belongs to the one window in that image.
 const framed=s=>pixel(s) && ['click','hover','drag','stroke','ink'].includes(s.op)
 // A visual decision cannot authorize input whose effect has no independent
@@ -304,6 +362,12 @@ const loopOps=new Set(['click','hover','fill','toggle','select','fillForm','scro
 const maxDepth=2
 const hasLineBreak=value=>typeof value==='string' && /[\r\n]/.test(value)
 const hasLabel=text=>typeof text==='string' && /[\p{L}\p{N}]/u.test(text)
+// Whether the visual workflows may store this text: no commit, code, address or secret.
+const publicLabel=label=>hasLabel(label) && !!structuralBinding({type:'Text',label,automationId:'anchor'})
+// The same rule for a text that they type. A label is short, so look at a long text in parts.
+const plainText=text=>typeof text==='string' && (text.match(/[^]{1,300}(?=\s|$)|[^]{1,300}/gu)??[]).every(part=>!hasLabel(part) || publicLabel(part))
+// These confirm or dismiss something, or press what has the focus.
+const activationKey=/(?:^|\+)(?:enter|return|space(?:bar)?|esc(?:ape)?|apps|menu)$/i
 function validateFormat(value,format,path) {
   try { displays(value,format) }
   catch(e) { invalid(path,e.message,'INVALID_FORMAT') }
@@ -479,6 +543,10 @@ function compileStep(s,i,path='macro.steps['+i+']',inside) {
     const timing=['settleMs','maxSettleMs','minChangeMs'].find(k=>k in s)
     check(s.settle || !timing,timing,'Settle times need settle:true')
     check(!s.settle || (s.settleMs??140)<(s.maxSettleMs??2500),'settleMs','settleMs must be shorter than maxSettleMs')
+    check(s.diff || !('diffPad' in s),'diffPad','diffPad needs diff:true')
+    check(!s.diff || !coords.length,'diff','diff finds the changed area itself. Omit x, y, w and h')
+    // The picture of a diff is a crop or nothing at all, which is not what a file or a paste should get.
+    for(const key of ['png','copyToClipboard']) check(!s.diff || !s[key],key,'A diff:true shot has only what changed, so it cannot be combined with '+key+'. Export a whole shot without diff')
     return s
   }
   if(s.op==='waitStable') {
@@ -619,6 +687,13 @@ export function compileMacro(spec,options={}) {
     if(spec.autoStart!=null && options.autoStart!=null && spec.autoStart!==options.autoStart)
       invalid('macro.autoStart','Conflicting autoStart options')
     spec.verify?.forEach((s,i)=>validateCheck(s,'macro.verify['+i+']'))
+    if(spec.vjit) {
+      const {name,params}=spec.vjit
+      if(web) invalid('macro.vjit','A visual workflow needs a desktop window','UNSUPPORTED_BACKEND')
+      if(!safeJitName(name) || !publicLabel(name)) invalid('macro.vjit.name','Names have up to 64 letters, digits, dots, dashes or underscores, and no commit, code or account data','INVALID_FIELD')
+      // A name alone never turns a look at a window into input.
+      if(!params && !spec.steps?.length) invalid('macro.vjit','Send steps to learn a visual workflow, or params without steps to replay one','INVALID_FIELD','Use "params":{} if it takes none.')
+    }
     if(jitHit(spec.steps) && !commitsGuarded([...steps,...(spec.verify??[]).map(v=>({op:'assert',...v}))]))
       invalid('macro.steps','A replayed commit needs an expected assertion value','JIT_UNGUARDED_COMMIT',
         'Record the workflow with an assert step next to each commit, or pass verify with the replay.')
@@ -1001,7 +1076,22 @@ function cloudDecider(env=process.env) {
   return cloudDeciders.get(env)
 }
 
+// SLOP_VJIT_PATH keeps visual workflows across processes. Without it they last as long as this
+// one. Like the other workflows, they stay in memory under node:test.
+const visualStores=new WeakMap()
+async function visualStore(given) {
+  if(typeof given?.record==='function') return given
+  const mod=given ?? await import('./visual-jit.mjs')
+  const file=process.env.NODE_TEST_CONTEXT ? undefined : process.env.SLOP_VJIT_PATH || undefined
+  if(!visualStores.has(mod)) visualStores.set(mod,new Map())
+  const stores=visualStores.get(mod)
+  if(!stores.has(file)) stores.set(file,mod.createVisualJitStore({file}))
+  return stores.get(file)
+}
+
 export async function executeMacro(controller, session, spec, options = {}) {
+  const asked=options.vjit ?? (options.jit?.visual ? {name:options.jit.name,...(options.jit.params && {params:options.jit.params})} : undefined)
+  if(asked && spec && !spec.vjit) spec={...spec,vjit:asked}
   if(spec?.backend==='cdp') return executeWebMacro(session,spec,options)
   const start=now()
   const out={ok:false,verified:false,session,window:spec?.window??null,title:'',stepsExecuted:0,
@@ -1017,7 +1107,41 @@ export async function executeMacro(controller, session, spec, options = {}) {
   }
   const replay=jitHit(spec?.steps)
   if(replay) out.jitHit={...replay}
+  // A visual workflow learns the steps that it gets. Without steps it replays what it knows.
+  const {vjit}=spec??{}, lesson=vjit && spec.steps?.length ? {steps:[]} : undefined
+  let recalled=0, anchors=[]
+  // Why this run must not teach anything. The first reason stays, whatever happens later.
+  let vjitDisqualified
+  const disqualify=why=>{ if(lesson) vjitDisqualified??=why }
+  for(const value of Object.values(vjit?.params??{})) if(typeof value==='string') supplied.add(value)
   let compiled,dismissals=0,dispatched=false,visualDepended=false
+  // Windows where only a visual check confirmed the state, as {pid,popups} by window. The controller
+  // keeps this list for its session, so it also holds for the macros after this one, and after a failure.
+  const doubts=options.visualDepended instanceof Map ? options.visualDepended : new Map()
+  const doubtOf=win=>{
+    const doubt=win && doubts.get(win.window)
+    return doubt && (doubt.pid==null || win.pid==null || doubt.pid===win.pid) ? doubt : undefined
+  }
+  const addDoubt=({window,pid})=>doubts.set(window,{pid,popups:new Set()})
+  function depend() {
+    visualDepended=true
+    if(owner) addDoubt(owner)
+  }
+  const depended=()=>visualDepended || !!doubtOf(owner)
+  // Only a fresh check of the same window that needs no picture ends the doubt about it.
+  function clearDoubt() {
+    visualDepended=false
+    if(doubtOf(owner)) doubts.delete(owner.window)
+  }
+  // A popup is a part of the window that opened it, so it takes over the doubt about that one, once.
+  function inherit(win,popup) {
+    const doubt=popup?.window && doubtOf(win)
+    if(!doubt || doubt.popups.has(popup.window)) return
+    doubt.popups.add(popup.window)
+    addDoubt(popup)
+  }
+  // The number of inputs when a check without a picture last passed.
+  let provedAt
   // One lock per input that was not read back: {id,window,pid,control,field,state,web}.
   // A web lock is strict everywhere. So is one from a caller that gives no scope.
   const given=(Array.isArray(options.unverified) ? options.unverified : options.unverified===true ? [{web:true}] : [])
@@ -1027,6 +1151,17 @@ export async function executeMacro(controller, session, spec, options = {}) {
   let locks=given.filter(l=>!l.cdp)
   // proved holds the IDs of the locks whose own field a passing check has just read.
   let typed,proved=new Set(),lastInput,lastFrame=options.lastFrame
+  // A diff sends only a crop, but the whole image before it can stay good for a click, a drag or a
+  // stroke. Only one that the caller already had when this macro began can be meant by its number.
+  let lastFull=options.lastFullFrame, had=[options.lastFullFrame,options.lastFrame].filter(Boolean)
+  const imageOf=frame=>frame===undefined ? undefined : [lastFrame,lastFull].find(f=>f?.frame===frame)
+  // Above zero while the engine takes an image for itself. The caller never sees its frame, so no
+  // step without a frame of its own may use that one.
+  let quiet=0
+  async function privately(work) {
+    quiet++
+    try { return await work() } finally { quiet-- }
+  }
   // Fields that this step wrote to: {c,shared,ok}. ok means that the value was read back.
   let wrote=[]
   const needsText=v=>['textNear','anyTextIncludes'].includes(v?.type)
@@ -1078,6 +1213,8 @@ export async function executeMacro(controller, session, spec, options = {}) {
   let baseline,listed=false,follows=false,justListed
   // Only the latest image is known to show a window. Other input at a frame never follows a popup.
   const framedIn=(s,window)=>lastFrame?.window===window && (s.frame??lastFrame.frame)===lastFrame.frame
+  // The same, but also with the older whole image. Marks and regions count only in the latest one.
+  const shownIn=(s,window)=>[s.frame===undefined ? lastFrame : imageOf(s.frame)].find(f=>f?.window===window)
   // The helper stops at 60 windows. A full list cannot show that a window is new.
   const windowIds=list=>Array.isArray(list) && list.length<60 ? new Set(list.map(w=>w.window)) : undefined
   const followable=s=>!!s && !switchesOwner(s) && s.op!=='filePick'
@@ -1132,11 +1269,14 @@ export async function executeMacro(controller, session, spec, options = {}) {
       owner.opening={baseline}
     }
     const image=r.shot?.frame ? r.shot : [r.findVisual,...Array.isArray(r.results)?r.results:[]].findLast(x=>x?.frame && x.width)
-    if(image && (r.shot || image.frame!==lastFrame?.frame)) {
-      lastFrame={frame:image.frame,width:image.width,height:image.height,window:image.window??actions[0].window,
-        ...(image.bounds && {bounds:image.bounds}),...(Array.isArray(image.marks) && {marks:image.marks})}
+    const other=!!image && image.frame!==lastFrame?.frame
+    if(other || r.shot?.frame) lastFull=quiet ? undefined : had.find(f=>f.frame===r.shot?.fullFrame && f.window===r.shot.window)
+    // An unchanged window keeps its frame, with the size, place and marks that it had.
+    if(other || r.shot?.frame && r.shot.changed!==false) {
+      lastFrame={...frameInfo(image,r.shot && actions.findLast(a=>a.op==='shot')),window:image.window??actions[0].window,...(quiet && {internal:true})}
       if(image.frame!==out.shot?.frame) delete out.marks
     }
+    for(const row of Array.isArray(r.results) ? r.results.flat() : []) if(row?.popup) inherit(row,row.popup)
     const recovering=resetPending
     if(r.stopped) {
       out.stopped=r.stopped
@@ -1146,7 +1286,8 @@ export async function executeMacro(controller, session, spec, options = {}) {
     const reset=r.displayReset || r.peek?.displayReset
     if(reset) {
       invalidate()
-      lastFrame=undefined
+      lastFrame=lastFull=undefined
+      had=[]
       writeBarrier++
       resetPending=true
       out.displayReset=true
@@ -1209,6 +1350,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     win.app??=st.app
     win.className??=st.className
     win.title??=caption(st.title)
+    if(st.bounds) win.bounds=st.bounds
     if(win.pattern) {
       let title=st.title??await refreshTitle(win)
       if(st.title!=null && !title.trim() && !win.app) title=await refreshTitle(win)
@@ -1292,9 +1434,13 @@ export async function executeMacro(controller, session, spec, options = {}) {
       // rows and labels, so it never proves that something is missing.
       if(settling && cut(result) && (result.timedOut || !result.visibleCut)) result.brief=true
     }
+    if(st.bounds) win.bounds=st.bounds
+    if(incomplete(result)) disqualify('A view of the window was incomplete')
+    if(view.hasPassword || result.controls.some(privateRow)) disqualify('The window shows a private field')
     if(win===owner) { ui=result; dirty=bypassMirror=false }
     return result
   }
+  const privateRow=c=>protectedValue(c) || privateField(titleOf(c)) || ['Edit','ComboBox'].includes(c.type) && sensitiveField(c)
   // Older state/ui responses omit titles. Only explicit title conditions
   // need to recheck a cached title after the initial lookup.
   async function refreshTitle(win) {
@@ -1654,33 +1800,57 @@ export async function executeMacro(controller, session, spec, options = {}) {
   // A match covers only the words that carry the target, so "Order" can lie on
   // "Place Order". Read its whole line from the same image before any click.
   // Without a target, every line at that height must be free of commits.
-  async function confirmLine(target,{frame,y,h=0,width,height,text,fresh,blank,onRead}) {
+  // speaks says which lines name the very place of the press. Then a line elsewhere proves nothing.
+  async function confirmLine(target,{frame,y,h=0,width,height,text,fresh,blank,speaks,spoken,onRead}) {
     const refuse='Commit requires an exact UIA label. '+(target===undefined ? 'That point' : 'The visual match for '+target)+' is on a line with a commit'
     requireThat(!isCommitText(text),refuse)
     const margin=Math.max(16,2*h), top=Math.max(0,y-margin)
     const strip=width>0 && height>top?{x:0,y:top,w:width,h:Math.min(height,y+margin)-top}:{}
-    const {lines,partial}=(await run({op:'ocr',frame,...strip,...(fresh && {fresh})})).results?.[0]??{}
-    onRead?.()
+    const {lines,partial}=(await run({op:'ocr',...(wholeStrip(frame,y,margin) ?? {frame,...strip}),...(fresh && {fresh})})).results?.[0]??{}
+    onRead?.(lines)
     // The reader always returns every line. Anything else cannot clear a click.
     const readable=Array.isArray(lines) && partial!==true && lines.every(line=>typeof line?.text==='string')
     const labels=readable?lines.filter(line=>target===undefined ? line.text.trim() : readsAs(line.text,target)):[]
-    requireThat(labels.length || blank && readable,target===undefined ? 'Unverified prior fill. The line at that point is unreadable' : 'Unconfirmed visual match for '+target)
+    requireThat(labels.length || (blank || speaks) && readable,target===undefined ? 'Unverified prior fill. The line at that point is unreadable' : 'Unconfirmed visual match for '+target)
     requireThat(!labels.some(line=>isCommitText(line.text) || lines.some(other=>other!==line && wrapped(line,other))),refuse)
+    requireThat(!speaks || spoken || labels.some(speaks),'Commit requires an exact UIA label. Nothing at that point says what it is: its label is missing or unreadable')
+    return labels
   }
+  // The place on screen of a box of this frame. OCR and UIA name their places on screen too.
+  function onScreen(frame,{x,y,w=0,h=0}) {
+    const {bounds:at,width,height}=imageOf(frame)??{}
+    if(at?.w>0 && at.h>0 && width>0 && height>0) return {x:at.x+x*at.w/width,y:at.y+y*at.h/height,w:w*at.w/width,h:h*at.h/height}
+  }
+  // The picture of a diff or a zoom is only a part of the window, so its edge can hide the rest of a
+  // line, such as "Place" of "Place order". Read the whole width of the client area then, by its
+  // place on screen. The helper reads no text at an older frame, so that one needs its place as well.
+  // Undefined means that the frame itself is that wide.
+  function wholeStrip(frame,y,margin) {
+    const image=imageOf(frame), {bounds:at,width,height,area,cropped}=image??{}
+    if(!(image && image===lastFull) && !cropped && !(area && (area.x>0 || area.w<area.fw))) return
+    const place=onScreen(frame,{x:0,y}), scale=place && at.h/height
+    // The client area, or else the window around it.
+    const full=place && (area ? {x:at.x-area.x*at.w/area.w,y:at.y-area.y*at.h/area.h,w:area.fw*at.w/area.w,h:area.fh*at.h/area.h} : owner.bounds)
+    requireThat(full?.w>0 && full.h>0,'The line at that point is unreadable in a part of the window. Take a new shot of the whole window')
+    const [left,right,top,bottom]=[full.x,full.x+full.w,Math.max(full.y,place.y-margin*scale),Math.min(full.y+full.h,place.y+margin*scale)].map(Math.round)
+    requireThat(bottom>top,'That point is outside of the window. Take a new shot of the whole window')
+    return {x:left,y:top,w:right-left,h:bottom-top}
+  }
+  // Whether a line lies on this place or right beside it. Without places, only the known label counts.
+  // The helper always sends them. An older adapter that has none at all gets by with any readable line,
+  // but never for a press that nobody watches.
+  const adjoins=(a,b)=>a.x<=b.x+b.w+16 && a.x+a.w>=b.x-16 && a.y<=b.y+b.h+16 && a.y+a.h>=b.y-16
+  const namesPlace=(place,label,watched)=>line=>hasLabel(line?.text) && (place && line.bounds ? adjoins(line.bounds,place) :
+    legacy && watched && !line.bounds || hasLabel(label) && readsAs(line.text,label))
   // The app can redraw on its own since the frame was taken, so read what is on screen now.
-  const confirmPoint=(frame,y,more)=>confirmLine(undefined,{frame,y,fresh:true,...(lastFrame?.frame===frame && {width:lastFrame.width,height:lastFrame.height}),...more})
-  // A model picked this place from a picture, and the label of a mark is as old as that
-  // picture. So ask UIA and OCR what is there now, whatever the mark was called. An icon has no
-  // text to read. Then a control that UIA names there must speak for it.
-  async function confirmChoice(frame,box) {
-    const refuse='Commit requires an exact UIA label. The place that the model chose is on a commit'
-    const {bounds:at,width,height}=lastFrame?.frame===frame ? lastFrame : {}
-    await scan()
+  const confirmPoint=(frame,y,more)=>confirmLine(undefined,{frame,y,fresh:true,...(image=>image && {width:image.width,height:image.height})(imageOf(frame)),...more})
+  // What UIA has at a box of this frame, after a fresh scan. Throws for a commit.
+  function rowsAt(frame,box,what='The place that the model chose') {
+    const refuse='Commit requires an exact UIA label. '+what+' is on a commit'
     const rows=ui.controls.filter(c=>!c.offscreen && !['Document','Window','Dialog'].includes(c.type) && hasLabel(titleOf(c)))
     const commits=c=>[c.name,c.label].some(isCommitText)
     // Without its place on screen the box can lie on any row.
-    const placed=at?.w>0 && at.h>0 && width>0 && height>0
-    const real=placed && {x:at.x+box.x*at.w/width,y:at.y+box.y*at.h/height,w:box.w*at.w/width,h:box.h*at.h/height}
+    const real=onScreen(frame,box), placed=!!real
     const on=placed ? rows.filter(c=>{
       const p=boxOf(c)
       return p && p.x<=real.x+real.w && p.x+p.w>=real.x && p.y<=real.y+real.h && p.y+p.h>=real.y
@@ -1690,15 +1860,69 @@ export async function executeMacro(controller, session, spec, options = {}) {
     requireThat(!small.some(commits),refuse)
     const lines=placed ? small.map(c=>({text:titleOf(c),bounds:boxOf(c)})) : []
     requireThat(!lines.some(line=>lines.some(other=>other!==line && wrapped(line,other))),refuse)
+    return {small,placed}
+  }
+  // A model picked this place from a picture, and the label of a mark is as old as that
+  // picture. So ask UIA and OCR what is there now, whatever the mark was called. One of them must
+  // name that very place. A far line of the same strip says nothing about it.
+  async function confirmChoice(frame,box,label) {
+    await scan()
+    const {small,placed}=rowsAt(frame,box), commits=c=>[c.name,c.label].some(isCommitText)
     const spoken=placed && !incomplete(ui) && small.some(c=>interactiveTypes.has(c.type))
     let answered=false
-    try { await confirmPoint(frame,box.y+Math.floor(box.h/2),{h:Math.ceil((box.h/2+8)/2),blank:spoken,onRead:()=>{ answered=true }}) }
+    try { await confirmPoint(frame,box.y+Math.floor(box.h/2),{h:Math.ceil((box.h/2+20)/2),spoken,speaks:namesPlace(onScreen(frame,box),label,true),onRead:()=>{ answered=true }}) }
     catch(e) {
       guard()
       // The real controller always answers. An older adapter can lack a text reader. Then a
-      // whole UIA view without a single commit has to do, and nothing less.
-      if(!legacy || answered || e.response || resetPending || incomplete(ui) || ui.controls.some(commits)) throw e
+      // whole UIA view that names the place, without a single commit, has to do.
+      if(!legacy || !spoken || answered || e.response || resetPending || incomplete(ui) || ui.controls.some(commits)) throw e
     }
+  }
+  const blind=()=>!trail.length && index<recalled
+  // A replay presses places that nobody has looked at. So UIA and a fresh reading must both find
+  // no commit there, one of them must say what is there, and a label that was learned with the
+  // place must still be on it. Nothing to read and nothing in UIA is no proof of anything. A drawing
+  // starts on a canvas, so there a named area around the point is enough.
+  async function clearPlaces(frame,places,{anchor,drawing=false}={}) {
+    await scan()
+    const what='A learned place', found=places.map(([x,y])=>rowsAt(frame,{x,y},what))
+    const named=(at,i)=>{
+      if(incomplete(ui) || weak() || !found[i].placed) return false
+      if(found[i].small.length) return true
+      const p=onScreen(frame,{x:at[0],y:at[1]})
+      return drawing && ui.controls.some(c=>{
+        const b=boxOf(c)
+        return !c.offscreen && b?.w>0 && b.h>0 && !['Window','Dialog'].includes(c.type) && hasLabel(titleOf(c)) && norm(titleOf(c))!==norm(ui.title) &&
+          ![c.name,c.label].some(isCommitText) && p.x>=b.x && p.x<b.x+b.w && p.y>=b.y && p.y<b.y+b.h
+      })
+    }
+    const order=places.map((at,i)=>({at,i})).sort((a,b)=>a.at[1]-b.at[1])
+    let read=[]
+    while(order.length) {
+      // One look covers all rows within 96 pixels.
+      const band=order.filter(({at})=>at[1]<=order[0].at[1]+96), top=band[0].at[1], bottom=band.at(-1).at[1]
+      order.splice(0,band.length)
+      const open=band.filter(({at,i})=>!named(at,i)).map(({at})=>namesPlace(onScreen(frame,{x:at[0],y:at[1]}),anchor))
+      const lines=await confirmPoint(frame,Math.floor((top+bottom)/2),{h:Math.ceil((bottom-top)/4)+8,speaks:()=>false,spoken:true})
+      requireThat(open.every(speaks=>lines.some(speaks)),'Nothing at a learned place says what it is, so it is unreadable')
+      read=lines
+    }
+    if(!anchor) return
+    const place=onScreen(frame,{x:places[0][0],y:places[0][1]})
+    const there=({bounds:b})=>!place || !b || place.x>=b.x-24 && place.x<=b.x+b.w+24
+    requireThat(found[0].small.some(c=>norm(titleOf(c))===norm(anchor)) || read.some(line=>readsAs(line.text,anchor) && there(line)),
+      'The label at a learned place has changed')
+  }
+  // A replay sends a shortcut to whatever has the focus. So a whole view of the window must show
+  // which control that is. An unknown one could be a button, or a field that takes the key as text.
+  async function clearFocus(keys) {
+    requireThat(!activationKey.test(keys),'A replay cannot press '+keys)
+    await scan()
+    requireThat(!incomplete(ui) && !weak(),'A replay needs a whole view of the window before a key')
+    const focused=ui.controls.filter(c=>c.focused && fresh(c))
+    requireThat(!focused.some(c=>[c.name,c.label].some(isCommitText)),'Commit requires an exact UIA label. The focus is on a commit')
+    requireThat(focused.length && focused.every(c=>hasLabel(titleOf(c)) && enabled(c) && !c.truncated && !privateRow(c)),
+      'A replay needs one safe control with a label in focus before a key')
   }
   // A popup that a step followed has a parent. A caller can also name a popup by its own ID.
   // While it is in front, the row of its owner names it, so look once before the first pixel input.
@@ -1725,7 +1949,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     const {window}=owner
     requireThat(!isCommitText(s.target),'Commit requires an exact UIA label')
     await gate(true)
-    const r=await run({op:'findVisual',window,text:s.target,unique:true})
+    const r=await privately(()=>run({op:'findVisual',window,text:s.target,unique:true}))
     const hit=r.results?.[0]??r.findVisual, seen=Array.isArray(hit?.candidates)?hit.candidates:[]
     // The search also matches part of a longer word, such as "Save" in "Saved".
     const actual=typeof hit?.text==='string'?hit.text:s.target
@@ -1743,14 +1967,15 @@ export async function executeMacro(controller, session, spec, options = {}) {
   }
 
   function frameOf(s,what) {
-    const frame=s.frame??(lastFrame?.window===owner.window ? lastFrame.frame : undefined)
-    requireThat(frame,what+' needs a frame. Take a shot or use findVisual first')
+    const frame=s.frame??(lastFrame?.window===owner.window && !lastFrame.internal ? lastFrame.frame : undefined)
+    requireThat(frame,what+' needs a frame'+(lastFrame?.internal ? ' that you have seen' : '')+'. Take a shot or use findVisual first')
     return frame
   }
   // The button goes down at the first point and up at the last, so those two lines decide what it can press.
   async function guardFrame(frame) {
-    const guarded=await gate(true) || await inPopup()
-    requireThat(lastFrame?.frame!==frame || !lastFrame.window || lastFrame.window===owner.window,'The frame belongs to another window. Take a new shot of this one')
+    const guarded=await gate(true) || await inPopup(), image=imageOf(frame)
+    requireThat(!image?.window || image.window===owner.window,'The frame belongs to another window. Take a new shot of this one')
+    requireThat(!image?.internal || blind(),'You have not seen the image of that frame. Take a new shot')
     return guarded
   }
   async function clearEnds(frame,...rows) {
@@ -1758,7 +1983,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
   }
   function drawAction(s,frame) {
     const common={window:owner.window,frame,...(s.button && {button:s.button}),...(s.ms && {ms:s.ms}),
-      ...(s.gapMs!==undefined && {gapMs:s.gapMs})}
+      ...(s.gapMs!==undefined && {gapMs:s.gapMs}),...(blind() && {requireActive:true})}
     if(s.points) return {op:'stroke',...common,points:s.points}
     return {op:'drag',...common,x:s.x,y:s.y,toX:s.x+(s.dx??0),toY:s.y+(s.dy??0)}
   }
@@ -1798,24 +2023,25 @@ export async function executeMacro(controller, session, spec, options = {}) {
   }
   async function draw(s,steps) {
     const ink=s.op==='ink', frame=frameOf(s,ink?'Ink':s.points?'A stroke':'A drag by x and y')
-    const same=framedIn(s,owner.window)
-    if(ink) requireThat(same,'Ink needs the current frame of this window')
-    const actions=ink ? compileInk(s,{w:lastFrame.width,h:lastFrame.height}).map(path=>drawAction(path,frame)) :
+    const bounds=shownIn(s,owner.window), same=!!bounds
+    if(ink) requireThat(same && bounds.width>0 && bounds.height>0,'Ink needs the current frame of this window')
+    const actions=ink ? compileInk(s,{w:bounds.width,h:bounds.height}).map(path=>drawAction(path,frame)) :
       [drawAction(s,frame)]
-    const bounds=same?lastFrame:undefined
     requireThat(inFrame(actions[0],bounds),'Gesture leaves the frame')
-    if(await guardFrame(frame)) {
-      // On a popup or with a scoped lock, inspect each path immediately
+    const guarded=await guardFrame(frame), replayed=blind()
+    if(guarded || replayed) {
+      // On a popup, with a scoped lock or in a replay, inspect each path immediately
       // before sending it. Earlier paths can change the next line.
       for(const [i,a] of actions.entries()) {
-        const rows=a.points?[a.points[0][1],a.points.at(-1)[1]]:[a.y,a.toY]
-        await clearEnds(frame,...rows)
+        const ends=a.points?[a.points[0],a.points.at(-1)]:[[a.x,a.y],[a.toX,a.toY]]
+        if(replayed) await clearPlaces(frame,ends,{drawing:true})
+        else await clearEnds(frame,...ends.map(([,y])=>y))
         await drawPacket([a],ink,i,actions.length)
       }
       return
     }
     const eligible=t=>t && !t.when && !t.repeat && !t.optional && !t.role && t.exact===undefined && (t.button??'left')==='left' &&
-      (t.op==='stroke' || t.op==='drag' && t.x!==undefined) && (t.frame??(same?frame:undefined))===frame
+      (t.op==='stroke' || t.op==='drag' && t.x!==undefined) && (t.frame??(same?lastFrame.frame:undefined))===frame
     // Legacy run adapters may still have an outstanding UIA view. Retire
     // it with one input before switching to pure frame packets.
     const canBatch=!legacy || options.runBatch || !ui
@@ -1852,7 +2078,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     }
     if(action.op==='drag') requireThat(inFrame({...action,x,y},lastFrame),'Drag leaves the frame')
     const guarded=await guardFrame(frame)
-    if(chosen) await confirmChoice(frame,box)
+    if(chosen) await confirmChoice(frame,box,box.label)
     else if(guarded || s.op==='click' && (locks.length || !hasLabel(box.label)))
       await clearEnds(frame,y,action.toY??y)
     await run({...action,window,frame})
@@ -1870,8 +2096,14 @@ export async function executeMacro(controller, session, spec, options = {}) {
     requireThat(marks.length<=16,'Expected up to 16 marks in that region, found '+marks.length+'. Use a smaller region')
     requireThat(!touched.some(m=>isCommitText(m.label)),'Commit requires an exact UIA label. That region has a commit in it')
     if(!owner.app && cloudDecideEnabled(options.env)) await refreshTitle(owner)
-    const answer=await chooseCandidate({...visualInput(s,frame),ask:s.visual,
+    // The local model gets the region as its whole image, so its marks count from that corner.
+    const near=await askLocal(s,frame,(tier,input)=>tier.groundTarget({...input,width:w,height:h,query:s.visual,
+      candidates:marks.map(m=>({mark:m.id,name:m.label??m.kind,rect:{x:m.x-x,y:m.y-y,w:m.w,h:m.h}}))}),
+      r=>r.ok && marks[r.index] && (r.mark===undefined || String(r.mark)===String(marks[r.index].id)) && {value:marks[r.index].id,index:r.index},
+      {options:marks.map(m=>String(m.label??m.kind??''))})
+    let answer=near?.ok ? near : await chooseCandidate({...visualInput(s,frame),ask:s.visual,
       candidates:marks.map(({id,label,kind,x,y,w,h})=>({mark:id,name:label??kind,rect:{x,y,w,h}}))})
+    if(near && answer.reason==='cloud-disabled') answer=near
     visualAnswer(answer)
     const mark=marks[answer.index]
     requireThat(answer.ok && mark,'No mark chosen')
@@ -1907,7 +2139,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     }
     if(!s.visualFallback) return false
     await gate(true)
-    const r=await run({...panelRead({target:labels},window),unique:true})
+    const r=await privately(()=>run({...panelRead({target:labels},window),unique:true}))
     const image=r.results?.[0]??r.findVisual, points=[]
     for(const target of labels) {
       const hit=image?.targets?.find(t=>t.target===target)
@@ -1930,7 +2162,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       if(s.optional) return false
       throw Error('Local Fara disabled for visual click')
     }
-    const {shot}=await run({op:'shot',window,crop:'client',max:1024})
+    const {shot}=await privately(()=>run({op:'shot',window,crop:'client',max:1024}))
     requireThat(shot?.window===window && shot.frame && shot.data,'Missing visual click frame')
     let point
     try {
@@ -2001,7 +2233,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
   // An option can commit just like a button. It needs its exact visible label and the same gates.
   function allowOption(label,s) {
     if(!isCommitText(label)) return
-    requireThat(norm(label)===norm(s.option) && !s.repeat && !guardedBlocks && (s.when?.check??s.when)?.type!=='visual' && !visualDepended,
+    requireThat(norm(label)===norm(s.option) && !s.repeat && !guardedBlocks && (s.when?.check??s.when)?.type!=='visual' && !depended(),
       'Commit cannot be selected without its exact label, or in repeat, until or a visual branch')
     requireThat(!commitBlocked(),'Commit blocked by unverified input. Verify with assert fieldEquals before committing.')
   }
@@ -2285,13 +2517,18 @@ export async function executeMacro(controller, session, spec, options = {}) {
   // The crop that the last visual question was about, so a loop can tell whether it changed.
   let cropKey
   // No cloud settings, credentials or classifier callbacks come from the macro.
-  function visualInput(v,frame=lastFrame?.window===owner.window ? lastFrame.frame : undefined) {
+  function visualInput(v,frame=lastFrame?.window===owner.window && !lastFrame.internal ? lastFrame.frame : undefined) {
     const {window}=owner
     return {
       run:async action=>{
         requireThat(!out.displayReset && owner.window===window,'Visual check lost its window')
+        // The cloud judges the same pixels that the local model could not tell.
+        const key=action.op==='peek' && 'peek '+JSON.stringify([action.window,action.frame,action.region,action.max,action.strict])
+        const held=key && sight.get(key)
+        if(held && now()-held.at<1000) return held.r
         const r=await run(action)
         if(r.peek?.data) cropKey=createHash('sha256').update(r.peek.data).digest('hex')
+        if(key && eyes?.tier) sight.set(key,{r,at:now()})
         return r
       },
       window,frame,app:owner.app,ui,region:v.region,
@@ -2301,7 +2538,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
   }
   function visualAnswer(answer) {
     // A negative condition can also decide which later steps run.
-    visualDepended=true
+    depend()
     guard()
     if(out.displayReset) throw resetError()
     out.visual=answer
@@ -2311,16 +2548,113 @@ export async function executeMacro(controller, session, spec, options = {}) {
   }
   // Answers about pixels that nothing has touched since, by question.
   const sight=new Map(), sightKey=v=>JSON.stringify([v.region,v.value,v.options])
+  const cloudReady=()=>cloudDecideEnabled(options.env) && appAllowedForCloud(owner.app,options.env)
+  // With a cloud to fall back on, the probe, the capture and the answer of the local model
+  // share these 800 ms.
+  const localLimit=()=>cloudReady() ? now()+800 : Infinity
+  // Undefined means that the work took too long, whether or not it noticed that itself.
+  async function within(ms,work) {
+    const timer=new AbortController()
+    try { return await Promise.race([work,delay(ms,undefined,{signal:timer.signal})]) } finally { timer.abort() }
+  }
+  // The opt-in model on this machine: {tier}, {reason} if it is on but cannot answer, or {}.
+  let eyes
+  async function localEyes(until=localLimit()) {
+    if(eyes) return eyes
+    const {env=process.env,localGrounder}=options
+    const left=Math.floor(Math.min(until,deadline)-now())
+    eyes={}
+    try {
+      const tier=localGrounder??(env.SLOP_LOCAL_GROUND || env.SLOP_LOCAL_VLM_URL ? await import('./local-ground.mjs') : undefined)
+      if(tier && (tier.localGroundEnabled?.(env)??true)) {
+        const found=!tier.probeLocalGround ? {ok:true} :
+          left<1 ? undefined : await within(left,tier.probeLocalGround({env,signal,deadlineMs:Date.now()+left}))
+        eyes=found?.ok===true ? {tier} : {reason:!found ? 'timeout' : found.protocol ? 'no-vision-model' : 'unreachable'}
+      }
+    } catch { eyes={reason:'unavailable'} }
+    guard()
+    return eyes
+  }
+  // A frame can be smaller than what it shows. Then its region covers more pixels on the screen, and
+  // the reading says how many. The image of them has at most 1024 pixels on its longer side.
+  function cropSize(frame,peek,[,,w,h]) {
+    const at=frame && peek?.ocr?.bounds
+    if(!at || !(at.w>=w && at.h>=h && Math.abs(at.w*h-at.h*w)<=Math.max(at.w,at.h)*2)) return null
+    const k=Math.min(1,1024/Math.max(at.w,at.h))
+    return [at.w,at.h].map(n=>Math.max(1,Math.round(n*k)))
+  }
+  // Ask the local model about what is on screen now. It is fast or it is skipped: with a cloud
+  // to fall back on, it has a short time in all and has to be sure. An answer is evidence like any
+  // other visual one. It never clears a press. Undefined means that there is no such model.
+  async function askLocal(v,frame,ask,accept,{until=localLimit(),options:choices=v.options}={}) {
+    const {tier,reason}=await localEyes(until), spare=cloudReady(), env=options.env??process.env
+    const none=(reason='unavailable',source='none')=>({ok:null,value:null,confidence:0,source,ms:0,reason:String(reason).slice(0,80)})
+    if(!tier) return reason && none(reason)
+    const {run,window,frame:at,region,timeoutMs,signal}=visualInput(v,frame)
+    let r, refused
+    try {
+      const {peek}=await run({op:'peek',window,...(at && {frame:at}),region,max:1024,strict:true})
+      // A server on this machine is still another program. So the same privacy rules hold as for the
+      // cloud, whether or not that one is enabled, and they come before any request to the model.
+      const pre=checkVisualPrivacy({ui,peek,question:v.visual??v.value,options:choices??null,region,window,
+        strict:env.SLOP_DECIDE_STRICT!=='0',requireUi:true,expectedSize:cropSize(at,peek,region)})
+      const ms=Math.min(timeoutMs,Math.floor(until-now()))
+      if(!pre.ok) refused=pre.reason
+      else if(peek.strict!==true) refused='unverified-capture'
+      else r=ms<1 ? none('timeout') : await within(ms,ask(tier,{image:peek.data,timeoutMs:ms,deadlineMs:Date.now()+ms,signal,env:options.env}))??none('timeout')
+    } catch { r=none('capture-failed') }
+    guard()
+    if(out.displayReset) throw resetError()
+    if(refused) return none(refused,'local')
+    if(spare && ['timeout','loading','unreachable','no-vision-model','invalid-url'].includes(r.reason)) eyes={reason:r.reason}
+    if(typeof r.ok!=='boolean') return none(r.reason)
+    // Only the local tier can say that an answer is its own. Never put its name on any other one.
+    if(r.source!=='local-gpu') return none('unexpected-source')
+    const confidence=r.confidence>0 && r.confidence<=1 ? r.confidence : 0
+    const answer=accept(r)
+    if(!answer) return none('invalid-response')
+    // A server without scores gives no measure of doubt. Then the cloud decides, if there is one.
+    if(!confidence && spare) return none('unscored')
+    return {ok:r.ok,...answer,confidence,source:r.source,ms:Number.isFinite(r.ms) ? Math.round(r.ms) : 0}
+  }
+  async function checkLocally(v,until) {
+    const key='local '+sightKey(v), known=sight.get(key)
+    if(known) return known
+    const answer=await askLocal(v,undefined,
+      (tier,input)=>tier.checkLocalVisual({...input,question:v.value,...(v.options && {options:v.options})}),
+      r=>v.options ? r.ok && v.options.some(o=>(o?.id??o)===r.value) && {value:r.value} : {value:r.ok},{until})
+    if(answer) sight.set(key,answer)
+    return answer
+  }
   async function visualCheck(v) {
     guard()
-    visualDepended=true
+    depend()
     if(!owner.app && cloudDecideEnabled(options.env)) await refreshTitle(owner)
-    const answer=sight.get(sightKey(v))??await evaluateVisualCheck({...visualInput(v),question:v.value,options:v.options})
+    let answer=sight.get(sightKey(v))
+    if(!answer) {
+      const near=await checkLocally(v)
+      answer=typeof near?.ok==='boolean' ? near : await evaluateVisualCheck({...visualInput(v),question:v.value,options:v.options})
+      if(near && answer.reason==='cloud-disabled') answer=near
+    }
     return visualAnswer(answer)
   }
   // Questions about one region share one capture and one request, up to 8 at a time. Each one
   // still passes every privacy check of its own, and one that is refused does not hold up the rest.
   async function lookTogether(checks) {
+    let until=localLimit() // The first question shares its time with the probe.
+    if((await localEyes(until)).tier) {
+      depend()
+      if(!owner.app && cloudDecideEnabled(options.env)) await refreshTitle(owner)
+      // One after the other. The cloud gets all of the rest in one request, so do not hold it up.
+      const spare=cloudReady(), end=now()+(spare ? 1500 : Infinity)
+      for(const v of checks) {
+        if(v.type!=='visual' || sight.has(sightKey(v)) || now()>end) continue
+        const near=await checkLocally(v,until)
+        until=undefined
+        if(typeof near?.ok==='boolean') sight.set(sightKey(v),near)
+      }
+      if(!spare) return
+    }
     const groups=[]
     for(const v of checks) {
       const last=groups.at(-1)
@@ -2331,7 +2665,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     }
     for(const group of groups.filter(g=>g.length>1)) {
       guard()
-      visualDepended=true
+      depend()
       if(!owner.app && cloudDecideEnabled(options.env)) await refreshTitle(owner)
       const input=visualInput(group[0]), queue=[]
       const decide=typeof input.decider==='function' ? input.decider : (input.decider??cloudDecider(options.env)).check
@@ -2462,6 +2796,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       throw Error('Verification failed: '+failures.map(v=>v.type).join(', '))
     }
     locks=locks.filter(l=>!proved.has(l.id))
+    if(checks.some(v=>v.type!=='visual')) provedAt=inputs
   }
   function safeCheck(v) {
     const safe=hideInput(v,supplied)
@@ -2831,9 +3166,10 @@ export async function executeMacro(controller, session, spec, options = {}) {
           const {results:[list]}=await run({op:'windows',pid:owner.pid})
           popup=list.find(w=>w.window===st.foreground && known && !known.has(w.window))
         }
-        if(popup && popup.window!==owner.window && popup.pid===owner.pid && !webClass.test(popup.className??'') && (!framed(next) || framedIn(next,popup.window)) &&
+        if(popup && popup.window!==owner.window && popup.pid===owner.pid && !webClass.test(popup.className??'') && (!framed(next) || shownIn(next,popup.window)) &&
           (st.foreground==null || st.foreground===popup.window)) {
           for(let up=owner.parent;up;up=up.owner.parent) if(up.owner.window===popup.window) return false
+          inherit(owner,popup) // The list of windows can name a popup that no state did.
           owner={window:popup.window,pid:popup.pid,title:caption(popup.title),className:popup.className,app:owner.app,contentApp:owner.contentApp,scope:'window',parent}
           break
         }
@@ -3000,7 +3336,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     requireThat(c,'Missing target '+[s.target].flat().join(' or ')+' in dialog '+s.dialog)
     requireThat(!c.truncated,'Dismiss needs a whole label')
     requireDecline(titleOf(c),[c.name,...(whole ? [ui.title] : row ? [titleOf(row)] : []),...rows.filter(d=>!secret(d) && member(d)).map(titleOf)])
-    requireThat(!visualDepended || hasLabel(c.name),'A visual check cannot authorize an opaque press')
+    requireThat(!depended() || hasLabel(c.name),'A visual check cannot authorize an opaque press')
     report({op:'dismiss',target:[s.target].flat().find(t=>[c.name,titleOf(c)].some(n=>norm(n)===norm(t)))},c)
     out.uiaDirectHits++
     const {window,pid}=owner
@@ -3037,15 +3373,16 @@ export async function executeMacro(controller, session, spec, options = {}) {
     if(s.op==='until') return runUntil(s,control)
     if(s.op==='branch') return runBranch(s,control,after)
     if(s.op==='ink') out.inkCompleted=0
-    if(visualDepended) requireThat(!opaquePress(s),'A visual check cannot authorize an opaque press')
+    if(depended()) requireThat(!opaquePress(s),'A visual check cannot authorize an opaque press')
     if(s.op==='shot') {
       const {x,y,w,h,png,max=png?undefined:1024,copyToClipboard}=s
       const calm=s.settle ? stillFor(s,'settleMs','maxSettleMs') : {}
       const owed=settleOwed
       settleOwed=ui=undefined
       dirty=false
-      const take=()=>run({op:'shot',...(s.settle && {settle:true,...calm}),...(x===undefined ? {window,crop:s.crop??'client'} : {x,y,w,h}),
-        ...(max && {max}),...(png && {png}),...(copyToClipboard && {copyToClipboard}),...(s.grid && {grid:true}),...(s.marks && {marks:true}),...(s.som && {som:true}),...(s.quality && {quality:s.quality})})
+      const take=(whole=false)=>run({op:'shot',...(s.settle && {settle:true,...calm}),...(x===undefined ? {window,crop:s.crop??'client'} : {x,y,w,h}),
+        ...(max && {max}),...(png && {png}),...(copyToClipboard && {copyToClipboard}),...(s.grid && {grid:true}),...(s.marks && {marks:true}),...(s.som && {som:true}),...(s.quality && {quality:s.quality}),
+        ...(s.diff && !whole && {diff:true,...(s.diffPad!==undefined && {diffPad:s.diffPad})})})
       let r
       try { r=await take() }
       catch(e) { guard(); if(!owed || resetPending || e.code==='DISPLAY_RESET') throw e }
@@ -3062,6 +3399,20 @@ export async function executeMacro(controller, session, spec, options = {}) {
         }
       }
       requireThat(r.shot,'Missing screenshot')
+      // Nothing changed since an image that has no numbers, or whose numbers are gone. Then the
+      // answer names no mark that a later step could use, so take a whole numbered image.
+      if(r.shot.changed===false && s.diff && s.som && !(lastFrame?.frame===r.shot.frame && lastFrame.marks?.length)) {
+        r=await take(true)
+        requireThat(r.shot?.data,'Missing screenshot')
+        r.shot={...r.shot,diff:true,diffFallback:'annotate'}
+      }
+      if(r.shot.changed===false) {
+        // No image comes with this answer. The one that it confirms may still be waiting here.
+        requireThat(s.diff && r.shot.frame,'Missing screenshot')
+        if(!out.shot?.data || out.shot.frame!==r.shot.frame) { delete out.marks; out.shot=r.shot }
+        else if(r.shot.fullFrame===undefined) delete out.shot.fullFrame
+        return
+      }
       out.shot=r.shot
       if(s.som) {
         const {marks,...shot}=r.shot
@@ -3097,7 +3448,14 @@ export async function executeMacro(controller, session, spec, options = {}) {
       requireThat(!action.window || action.window===window,'Window mismatch')
       // Neither can be checked for a commit, so any lock on this process blocks both.
       if(['activate','reflex'].includes(s.op)) requireThat(!locks.some(l=>l.web || near(l)) && (!locks.length || nativeApp(owner)),'Unverified prior fill')
-      if(s.op==='click' && await guardFrame(s.frame)) await confirmPoint(s.frame,s.y)
+      if(s.op==='click') {
+        requireThat(inFrame({points:[[s.x,s.y]]},imageOf(s.frame)),'Click leaves the frame')
+        const guarded=await guardFrame(s.frame)
+        if(blind()) {
+          await clearPlaces(s.frame,[[s.x,s.y]],{anchor:anchors[index]})
+          action.requireActive=true
+        } else if(guarded) await confirmPoint(s.frame,s.y)
+      }
       const result=await send([action])
       if(s.op==='activate' && (result.needsForeground || result.results?.[0]?.activated===false)) {
         // Only the caller may choose to take the foreground. Never fall back here.
@@ -3167,7 +3525,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       },s.ms??4000,'Wait condition not met',s.optional)
     }
     if(s.op==='filePick' && !s.trigger && owner.pid) return filePick(s)
-    const localProof=visualDepended && s.op==='assert' && !usesVisual(s)
+    const localProof=depended() && s.op==='assert' && !usesVisual(s)
     if(localProof) await scan()
     else if(!ui || dirty || weak() && !suggests(s)) await scan(owner,true,false,deadline,!dirty && suggests(s))
     if(s.op==='fillForm') return fillForm(s)
@@ -3192,14 +3550,14 @@ export async function executeMacro(controller, session, spec, options = {}) {
     if(s.op==='dismiss') return dismiss(s)
     if(s.op==='assert') {
       await verify(s.checks??[s],usesVisual(s) ? assertsAhead(steps) : [])
-      if(localProof && !weak()) visualDepended=false
+      if(localProof && !weak()) clearDoubt()
       return
     }
     if(s.op==='drag') return drag(s)
     if(s.op==='filePick') return filePick(s)
     if(s.op==='scroll') {
       for(let i=0;i<(s.times??1);i++) {
-        const {shot}=await run({op:'shot',window,crop:'client',max:768})
+        const {shot}=await privately(()=>run({op:'shot',window,crop:'client',max:768}))
         requireThat(shot?.frame && shot.window===window,'Missing scroll frame')
         dirty=true
         await run({op:'scroll',window,frame:shot.frame,x:Math.floor(shot.width/2),y:Math.floor(shot.height/2),
@@ -3215,6 +3573,11 @@ export async function executeMacro(controller, session, spec, options = {}) {
       requireThat(c && c.focused!==false && (!focused.length || focused.includes(c)),'Expected a focused writable editor')
       const text=s.text??s.value, target={window,control:c.control}
       if(privateField(titleOf(c))) privateValues.add(text)
+      if(privateRow(c)) {
+        requireThat(!blind(),'A replay cannot type into a private field')
+        disqualify('It types into a private field')
+      }
+      if(blind()) requireThat(!incomplete(ui) && !weak(),'A replay needs a whole view of the window before it types')
       const lock=hold('unproven',c)
       wrote.push({c,lock})
       dirty=true
@@ -3230,6 +3593,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
         if(locks.length) dirty=true // Look once more before an Enter with an open lock.
         await clearEnter()
       }
+      if(blind()) await clearFocus(s.keys)
       dirty=true
       await press({op:'key',window,keys:s.keys,...(s.hold && {hold:s.hold}),...(ui.title?{title:ui.title}:{})})
       if(changesDocument(s.keys)) owner.title=undefined
@@ -3240,14 +3604,14 @@ export async function executeMacro(controller, session, spec, options = {}) {
     let c=await choose(s)
     if(!c) return s.visual ? visualClick(s) : s.visualFallback && unlisted(s) ? visualFallback(s) : false
     const pressControl=['click','toggle','key'].includes(s.op)
-    if(pressControl && visualDepended)
+    if(pressControl && depended())
       requireThat(!c.truncated && hasLabel(c.name),'A visual check cannot authorize an opaque press')
     if(pressControl && (isCommitText(c.name) || [s.target].flat().some(isCommitText))) {
       requireThat(!s.repeat && !guardedBlocks && (s.when?.check??s.when)?.type!=='visual' && !c.truncated && !s.double && !(s.count>1) && !s.hold &&
         [s.target].flat().some(t=>t && norm(t)===norm(c.name)),
         'Commit requires exact label, verified fills and no repeat, until or visual branch')
       requireThat(!commitBlocked(),'Commit blocked by unverified input. Verify with assert fieldEquals before committing.')
-      requireThat(!visualDepended,'A visual check cannot authorize a commit. Verify with a local assertion first.')
+      requireThat(!depended(),'A visual check cannot authorize a commit. Verify with a local assertion first.')
     }
     if(s.enter) c=await clearEnter(c) // Before anything is written. form() asks again after it.
     switch(s.op) {
@@ -3292,7 +3656,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
   // Run one list of steps. After names what comes next once a nested list ends.
   async function runBlock(steps,after) {
     for(index=0;index<steps.length;index++) {
-      const s=steps[index], next=steps[index+1]??after
+      const s=steps[index], next=steps[index+1]??after, first=index, seen=lastFrame, whole=lastFull
       const began=inputs
       if(!trail.length) inputsAt=began
       lastLeaf=s
@@ -3302,10 +3666,11 @@ export async function executeMacro(controller, session, spec, options = {}) {
       unlist()
       // Pixels of a frame of this window never continue in a popup. So a burst of strokes needs
       // no list. The last one takes a fresh list if a step comes next that could.
-      follows=mayFollow(next)
+      follows=!blind() && mayFollow(next)
       closeRequested=false
       if(s.when || s.repeat) {
         requireThat(owner,'A guarded step needs an existing window')
+        if(!trail.length) memorize(s,lastFrame,index) // It can be skipped, so it cannot be learned.
         if(s.repeat || (s.when?.check??s.when)?.type==='visual' || !ui || dirty || weak()) await scan()
         if(s.when && !await check(s.when.check??s.when)) continue
         if(s.repeat && await check(s.repeat.until)) continue
@@ -3329,7 +3694,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
           let done
           try { done=await step(current,s.repeat?undefined:steps,false,next) }
           catch(e) {
-            if(e.drawPacket || s.mark || picks(s) || s.op==='ink' || e.visualCheck || e.inside || e.halted || reactive(s) && inputs>began) throw e
+            if(blind() || e.drawPacket || s.mark || picks(s) || s.op==='ink' || e.visualCheck || e.inside || e.halted || reactive(s) && inputs>began) throw e
             // Nothing was sent. The step may belong to a popup, or to its parent again.
             const moved=!dispatched && !s.repeat && (await leavePopup(e) || await enterPopup(s))
             if(!moved) {
@@ -3357,6 +3722,10 @@ export async function executeMacro(controller, session, spec, options = {}) {
           requireThat(n<(s.repeat.times??s.repeat.max),'Repeat exhausted')
         }
       }
+      if(lesson && !trail.length) {
+        if(lesson.window===undefined && owner) lesson.window=owner.window
+        for(let i=first;i<=index;i++) memorize(steps[i],whole && steps[i].frame===whole.frame ? whole : seen,i)
+      }
       if(reactive(s)) continue
       // Drawing and form steps can take several steps at once.
       const following=steps[index+1]??after
@@ -3368,7 +3737,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
         try { await settle(s.op==='fill' && !s.enter?'type':'click') }
         catch(e) {
           guard()
-          if(await leavePopup(e) || await enterPopup(following)) continue
+          if(!blind() && (await leavePopup(e) || await enterPopup(following))) continue
           if(following || !closeRequested || resetPending || !windowUnavailable.test(e.message)) throw e
           invalidate()
           out.windowClosed=true
@@ -3378,10 +3747,143 @@ export async function executeMacro(controller, session, spec, options = {}) {
       await readBack()
     }
   }
+  // Learn a visual workflow from the steps as they ran, in pixels of the whole client area. A step
+  // that a replay could not repeat on its own keeps the whole macro from being learned.
+  function memorize(s,seen,i) {
+    if(!lesson || lesson.reason || trail.length) return
+    const no=why=>{ lesson.reason='Step '+i+' ('+s.op+') cannot be learned. '+why }
+    const add=step=>{ lesson.steps.push(step) }
+    // A recipe has no checks and no waits for a control. What such a step promised still holds after
+    // the last input, but an input behind it would lose its condition in a replay.
+    const condition=()=>{ lesson.condition??='step '+i+' ('+s.op+')' }
+    const input=step=>lesson.condition ? no('A replay cannot repeat '+lesson.condition+', which comes before it') : add(step)
+    if(!i && switchesOwner(s) && !s.when) return // A replay gets its window from the caller.
+    if(s.when || s.repeat || reactive(s) || switchesOwner(s) || lesson.window!==undefined && owner.window!==lesson.window)
+      return no('Use a flat list of steps in one window')
+    if(s.target || s.name || s.control) {
+      if(!['assert','waitFor','ocr'].includes(s.op)) return no('Use jit for labelled controls')
+    }
+    const how=(...keys)=>Object.fromEntries(keys.filter(k=>s[k]!==undefined && !(k==='button' && s[k]==='left')).map(k=>[k,s[k]]))
+    switch(s.op) {
+      case 'ocr': case 'findVisual': case 'pageText': return // They only look.
+      case 'assert': case 'waitFor': case 'watch': return condition()
+      case 'shot':
+        if(s.minChangeMs) condition()
+        else if(s.settle) add({op:'waitStable',...(s.settleMs && {stableMs:s.settleMs}),...(s.maxSettleMs && {maxMs:s.maxSettleMs})})
+        return
+      case 'waitStable': return s.minChangeMs ? condition() : add({op:s.op,...how('stableMs','maxMs')})
+      case 'wait': return add({op:s.op,ms:s.ms})
+      case 'key': return s.hold ? no('Omit hold') : input({op:s.op,keys:s.keys})
+      case 'type': {
+        // Look at the text itself, because its parameter only has a name.
+        if(!plainText(s.text)) return no('Its text looks like a secret, a code, an address or a commit')
+        const known=Object.entries(vjit.params??{}).find(([,value])=>value===s.text)?.[0]
+        const names=lesson.names??=new Map()
+        let n=1
+        while(!known && [...Object.keys(vjit.params??{}),...names.values()].includes('text'+n)) n++
+        if(!names.has(s.text)) names.set(s.text,known??'text'+n)
+        return input({op:s.op,param:names.get(s.text)})
+      }
+      case 'click': case 'drag': case 'ink': break
+      default: return no('Use frame clicks, drags, ink draw, keys, type and waits')
+    }
+    const {area,width,height,marks}=seen??{}
+    if(!area || seen.window!==owner.window || (s.frame??seen.frame)!==seen.frame) return no('Use the frame of the latest client shot of this window')
+    if(seen.clipped || clippedBy(owner.bounds,seen)) return no('A part of the window is off the screen')
+    if(lesson.area && (lesson.area.fw!==area.fw || lesson.area.fh!==area.fh)) return no('The window changed its size')
+    lesson.area=area
+    lesson.seen=seen
+    const space=lesson.space=lesson.fit(area)
+    // The very pixel that the helper pressed: the one under the center of the image pixel, as in
+    // Capture.Pair. Its top left corner would be up to a whole image pixel off.
+    const pixelOf=(from,part,size,full,to)=>v=>{
+      const at=(v+.5)*part/size
+      return to===full ? from+Math.floor(at) : Math.floor((from+at)*to/full)
+    }
+    const x=pixelOf(area.x,area.w,width,area.fw,space.w), y=pixelOf(area.y,area.h,height,area.fh,space.h)
+    if(s.op==='ink') {
+      if(!s.draw) return no('Use draw instead of shapes')
+      const kx=area.w/width*space.w/area.fw, ky=area.h/height*space.h/area.fh, same=kx===1 && ky===1 && !area.x && !area.y
+      return input({op:s.op,draw:same ? s.draw : moveInkDraw(s.draw,{x,y,kx,ky}),...how('ms','gapMs','button')})
+    }
+    const box=s.mark && marks?.find(m=>m.id===s.mark), at=box ? markCenter(box) : s
+    if(!Number.isFinite(at.x) || !Number.isFinite(at.y) || picks(s)) return no('Click by mark or by frame, x and y')
+    const from={x:x(at.x),y:y(at.y)}
+    if(s.op==='drag')
+      return input({op:s.op,...from,dx:x(at.x+(s.dx??0))-from.x,dy:y(at.y+(s.dy??0))-from.y,...how('ms','gapMs','button')})
+    const count=s.count??(s.double ? 2 : 1)
+    if(s.hold || count>2) return no('Use a single or a double click without hold')
+    input({op:s.op,...from,...(box && publicLabel(box.label) && {anchorText:box.label}),...how('button'),...(count===2 && {double:true})})
+  }
+  // A replay takes its shot with this limit, so both count in the same pixels.
+  const replayMax=4096
+  if(lesson) lesson.fit=({fw,fh})=>{
+    const k=Math.min(1,replayMax/Math.max(fw,fh))
+    return {w:Math.round(fw*k),h:Math.round(fh*k)}
+  }
+  // Break off the row of good runs. The next one has to be repeated again before anything is learned.
+  async function forget() {
+    try { await (await visualStore(options.visualJit)).recordFailure?.(vjit.name,{app:owner && processName(owner) || undefined}) } catch {}
+  }
+  async function teach(window) {
+    const {name}=vjit, {steps,area,space,names}=lesson
+    let reason=lesson.reason??vjitDisqualified, saved
+    if(!reason && owner?.window!==window) reason='The workflow moved to another window'
+    else if(!reason && locks.length) reason='It has unverified input'
+    else if(!reason && dismissals) reason='A dialog was in the way'
+    if(!reason) {
+      // Pixel steps never needed to know the app. A lesson that fails is no failure of the macro.
+      try { if(!processName(owner)) await refreshTitle(owner) } catch { guard() }
+      while(['wait','waitStable'].includes(steps.at(-1)?.op)) steps.pop()
+      if(!steps.length || !area) reason='It has no input at a client shot'
+      // The first inputs can come before anything has read where the window is.
+      else if(clippedBy(owner.bounds,lesson.seen)) reason='A part of the window is off the screen'
+      else if(!nativeApp(owner)) reason='Its window does not belong to a known native app'
+      // A picture can look right for the wrong reason, and a check before the last input says nothing about it.
+      else if(provedAt!==inputs) reason='No check without a picture passed after its last input. End with an assert, or pass verify'
+    }
+    if(!reason) {
+      try { saved=await (await visualStore(options.visualJit)).record(name,{app:processName(owner),bounds:space,steps,verified:true}) } catch {}
+      if(!saved?.count) reason='A step has a commit, private text or an unsafe key'
+    }
+    if(reason) await forget()
+    return reason ? {name,recorded:false,reason} :
+      {name,recorded:true,runs:saved.count,promoted:saved.promoted===true,saved:saved.saved===true,params:[...names?.values()??[]]}
+  }
+  // Turn a learned workflow into steps at a new shot of this window. A miss sends no input.
+  async function recall() {
+    const {name,params}=vjit
+    const miss=(message,hint='Send the full steps with vjit until the result reports promoted.')=>{ throw Object.assign(Error(message),{code:'JIT_MISS',hint}) }
+    // These values are new. The ones that the workflow was learned with prove nothing about them.
+    for(const [key,value] of Object.entries(params??{})) if(!plainText(value))
+      miss('Workflow parameter '+key+' looks like a secret, a code, an address or a commit.','Type it with steps of its own.')
+    if(!processName(owner)) await refreshTitle(owner)
+    if(!nativeApp(owner)) miss('A visual workflow needs the window of a known native app.','Use jit for a page.')
+    let store, recipe, rows
+    try { store=await visualStore(options.visualJit) } catch { miss('Visual workflows are unavailable.') }
+    const {shot}=await privately(()=>run({op:'shot',window:owner.window,crop:'client',max:replayMax,quality:40}))
+    requireThat(shot?.frame && shot.window===owner.window && lastFrame?.area,'Missing screenshot')
+    dispatched=false
+    if(lastFrame.clipped || clippedBy(owner.bounds,lastFrame)) miss('A part of the window is off the screen.','Move the whole window onto the screen.')
+    const at={app:processName(owner),bounds:{w:shot.width,h:shot.height}}
+    try {
+      // One reading of the store gives both the steps and the labels that guard them.
+      recipe=await store.get(name,at)
+      rows=recipe && await store.compile(recipe,{...at,frame:shot.frame,params})
+    } catch(e) { miss('Workflow parameters do not match. '+safeError(e.message),'Expected '+(recipe?.params?.join(', ') || 'no params')) }
+    if(!rows?.length) miss('No verified visual workflow fits this window.')
+    if(rows.some(s=>s.op==='key' && activationKey.test(s.keys))) miss('A replay cannot press a key that confirms or dismisses.')
+    anchors=rows.map((_,i)=>recipe.steps[i]?.anchorText)
+    const {steps}=compileMacro({steps:rows})
+    recalled=steps.length
+    return steps
+  }
+
   let filterRe
   try {
     compiled=compileMacro(spec,options)
-    const {steps,pattern}=compiled
+    let {steps}=compiled
+    const {pattern}=compiled, replays=vjit && !lesson
     includeText=spec.includeText===true || [...spec.verify??[],...walk(steps).flatMap(s=>[s,...checksOf(s)])].some(needsText)
     if(steps.some(s=>s.op==='local')) {
       requireThat(spec.allowLocalFara!==false,'Local Fara disabled')
@@ -3415,26 +3917,46 @@ export async function executeMacro(controller, session, spec, options = {}) {
       const boundary=steps.findIndex(switchesOwner)
       const bound=walk(steps.slice(0,boundary<0?steps.length:boundary)).some(s=>s.control && !pixel(s) || checksOf(s).some(v=>v.control)) ||
         boundary<0 && spec.verify?.some(v=>v.control)
-      if(initialWindow && (owner.pattern || bound || (owner.pid && pixel(steps[0])) || (steps[0]?.op==='shot' && steps[0].x===undefined) || (dialog && !owner.pid)))
+      if(replays || initialWindow && (owner.pattern || bound || (owner.pid && pixel(steps[0])) || (steps[0]?.op==='shot' && steps[0].x===undefined) || (dialog && !owner.pid)))
         await checkInitialOwner(owner,dialog || steps[0]?.background===true)
+      if(replays) steps=compiled.steps=[...await recall(),...steps]
       await bindControls(steps,0)
     }
+    requireThat(!replays || recalled,'A visual workflow needs a window')
+    // Nobody watches a replay, so it has no way to a commit, not even by its exact label.
+    guardedBlocks+=Number(!!recalled)
     await runBlock(steps)
     index=undefined
     sight.clear()
+    // Like an assert, checks without a picture end the doubt that a visual one left behind.
+    const proof=!!spec.verify?.length && !spec.verify.some(v=>v.type==='visual') && depended()
     if(out.windowClosed) requireThat(!spec.verify?.length,'Cannot verify UI on a closed window')
-    else if(spec.verify?.length) { if(!ui || dirty || weak()) await scan() }
+    else if(spec.verify?.length) { if(proof || !ui || dirty || weak()) await scan() }
     else if((!ui || dirty) && !(steps.length && pixel(reactive(steps.at(-1)) ? lastLeaf : steps.at(-1)))) {
       try { await scan(owner,true,false,deadline,!steps.length && !filterRe) }
       catch(e) { popupError(e); if(steps.length || e.message!=='Unstable UI') throw e }
     }
     await verify(spec.verify??[])
+    if(proof && !weak()) clearDoubt()
     // A filter asks for rows, also after a pixel step that needed none itself.
     if(owner && !out.windowClosed && spec.returnUi!==false && (!steps.length || filterRe || ui?.brief)) await inspect()
     requireThat(ui || steps.length || !owner,'Unstable UI')
     guard()
     if(!locks.length && spec.verify?.length) for(const args of aliases) await cacheCall('recordAlias',...args)
     if(evidence.length) Object.defineProperty(out,'evidence',{value:evidence})
+    if(lesson) {
+      // Only a whole view of how it ended can teach. The caller did not ask for its rows.
+      const rows=ui
+      if(owner && !out.windowClosed && !lesson.reason && !vjitDisqualified && (!ui || dirty || weak())) try {
+        await scan(owner,false)
+        out.partial=!!ui.partial
+        if(!rows) ui=undefined
+      } catch(e) { popupError(e); disqualify('The window could not be read at the end') }
+      else if(ui) out.partial=dirty || !!ui.partial
+      if(out.partial) disqualify('The last view of the window was incomplete')
+      out.vjit=await teach(lesson.window)
+    }
+    if(recalled) out.vjit={name:vjit.name,replayed:true,steps:recalled}
     out.verified=out.ok=true
   } catch(e) {
     if(e.errors) out.errors=e.errors
@@ -3466,12 +3988,23 @@ export async function executeMacro(controller, session, spec, options = {}) {
       out.failedPath=fault.path
       if(fault.iteration) out.iteration=fault.iteration
     }
+    // Every failed run ends a row of good ones. A miss is no run: nothing was tried.
+    if(vjit && compiled && e.code!=='JIT_MISS') await forget()
+    if(recalled && index<recalled && !out.stopped && !resetPending && !signal.aborted && now()<deadline && !focusTransition.test(e.message)) {
+      // The app no longer matches what was learned. Do not try the same again.
+      let removed=false
+      try { removed=await (await visualStore(options.visualJit)).remove(vjit.name)!==false } catch {}
+      out.vjit={name:vjit.name,replayed:false,removed}
+      out.hint??='Take a new shot, then send the full steps with vjit to learn it again.'
+    }
     const named=fault?.step??compiled?.steps[index]??{}
     out.error=safeError(e.message,[named.target,named.name,Object.keys(named.fields??{})])
     if(!out.stopped && !resetPending && (dirty || !ui || ui.brief) && owner && index!=null && !pixel(fault?.step??compiled.steps[index])) {
       try { await scan(owner,false) } catch { /* Preserve the original failure. */ }
     }
   } finally {
+    // What a visual check decided in one window can also have led into this one.
+    if(visualDepended && owner && !doubtOf(owner)) addDoubt(owner)
     if(out.windowClosed || out.stopped || out.displayReset) sessionOwners.delete(controller)
     else if(owner?.pid && (out.ok || ui)) sessionOwners.set(controller,{session,window:owner.window,pid:owner.pid})
     reader?.close?.()
@@ -4393,15 +4926,24 @@ export function formatDenseMacroResult(result) {
   if(result.failedPath) header.push('path='+quote(result.failedPath))
   if(result.iteration) header.push('iteration='+number(result.iteration))
   if(result.resumeId) header.push('resume='+quote(result.resumeId))
-  if(result.shot?.frame) header.push('frame='+number(result.shot.frame))
+  const {shot}=result, crop=shot?.diff && shot.changed!==false && pairOfNumbers(shot.cropBounds,4) ? shot.cropBounds : undefined
+  if(shot?.frame) header.push('frame='+number(shot.frame))
+  // Points of the whole window still work with this older frame.
+  if(shot?.diff && Number.isSafeInteger(shot.fullFrame) && shot.fullFrame>0 && shot.fullFrame!==shot.frame) header.push('fullFrame='+shot.fullFrame)
+  if(crop) {
+    const [,,fw,fh]=pairOfNumbers(shot.fullBounds,4) ? shot.fullBounds : []
+    const saved=Number.isFinite(shot.savedPixelsPct) ? shot.savedPixelsPct : 100-100*crop[2]*crop[3]/(fw*fh)
+    header.push('crop='+crop.map(number).join(','),...(saved>=0 && saved<=100 ? ['saved='+Math.floor(saved)+'%'] : []))
+  }
   const lines=[header.join(' ')]
   if(result.error) lines.push('! '+quote(redactCard('error',result.error)))
+  if(shot?.changed===false) lines.push('@shot unchanged frame='+number(shot.frame))
   for(const mark of result.marks??[]) {
     const {x,y}=markCenter(mark)
     lines.push('@mark '+number(mark.id)+' '+quote(redactCard('label',mark.label??mark.kind))+' '+number(x)+','+number(y))
   }
   for(const k of ['url','instruction','hint','code','phase','completed','unknownThrough','attempted','uncertain','browserCleanup','displayReset','windowClosed','popup','png','clipboardCopied',
-    'inkCompleted','unverified','jitHit','jit','blocks','waitStable','scroll','watch','ocr','activate','reflex','findVisual','visual','pageText','text','dialogs','popups','candidates','errors','failedChecks','remaining','localSteps']) {
+    'inkCompleted','unverified','jitHit','jit','vjit','blocks','waitStable','scroll','watch','ocr','activate','reflex','findVisual','visual','pageText','text','dialogs','popups','candidates','errors','failedChecks','remaining','localSteps']) {
     if(result[k]!=null && (!Array.isArray(result[k]) || result[k].length)) lines.push(k+' '+escape(JSON.stringify(result[k])))
   }
   for(const b of result.bound??[]) lines.push('~ '+number(b.step)+' '+quote(b.requested)+' '+quote(b.actual)+(b.source?' source='+quote(b.source):''))

@@ -433,6 +433,7 @@ namespace Slop
         static void ReportDisplayReset(Map response, bool eligible)
         {
             if (!DisplayReset()) return;
+            Capture.ClearForDisplayReset();
             response["displayReset"] = true;
             if (!eligible || reason != null || response.ContainsKey("error") || response.ContainsKey("skipped")) return;
             // Keep the old epoch bound. Recovery only permits a fresh observation.
@@ -454,7 +455,10 @@ namespace Slop
             if(a.ContainsKey("control") || a.ContainsKey("x") || a.ContainsKey("y") ||
                a.ContainsKey("popup") || a.ContainsKey("editOnly") || a.ContainsKey("allowOffscreen"))
                 throw new ArgumentException("Use a mark with a frame and no coordinates, control or popup.");
-            var mark=Som.Resolve(Opt.Num(a,"frame",1,int.MaxValue),Opt.Num(a,"mark",1,200));
+            // An older fullFrame carries only coordinates, even if Som still
+            // has its original mark table in history.
+            int id=Opt.Num(a,"frame",1,int.MaxValue);
+            var mark=id==Capture.LatestFrame ? Som.Resolve(id,Opt.Num(a,"mark",1,200)) : null;
             if(mark==null)
                 throw new ArgumentException("Unknown, stale or ownerless mark. Take a new window shot with som:true.");
             if(a.ContainsKey("window") && Desktop.Window(a)!=mark.Window.Handle)
@@ -480,6 +484,7 @@ namespace Slop
         // pixels with a frame, physical screen pixels without one.
         static object Stroke(Map a,Action onDispatch)
         {
+            Opt.Flag(a,"requireActive"); // Strokes always require the active window.
             if(a.ContainsKey("token")) throw new ArgumentException("Objective input cannot stroke.");
             object raw;
             a.TryGetValue("points",out raw);
@@ -553,7 +558,8 @@ namespace Slop
             return WaitForCalm(a,window,pid,Rectangle.Empty,"stableMs","maxMs");
         }
 
-        static readonly string[] SettleKeys={"settle","settleMs","maxSettleMs","minChangeMs"};
+        // Options that also apply to the popup a shot finds in place of its window.
+        static readonly string[] PopupShotKeys={"settle","settleMs","maxSettleMs","minChangeMs","diff","diffPad"};
         // The only way a shot is taken for the shot action. With settle, watch
         // the shot's window first and then always read the screen again.
         static object TakeShot(Map a,bool changed,List<object> results,Capture.Settled settled,
@@ -565,18 +571,12 @@ namespace Slop
                 return Capture.Take(a,changed,results,settled,verified,onDispatch);
             if(settled!=null) settled.Dispose();
             if(!verified.HasValue && a.ContainsKey("window")) verified=new Desktop.WindowIdentity(a);
-            var area=new Capture.Region(a,changed,verified);
+            var area=Capture.ShotArea(a,changed,verified);
             var calm=WaitForCalm(a,area.Target,area.Pid,area.Box,"settleMs","maxSettleMs");
             // The window had time to change since it was verified.
             if(a.ContainsKey("taskPid")) Desktop.RequireTaskOwner(a);
             if(a.ContainsKey("sourceFrame")) Capture.RequireFrame(a);
-            object shot=Capture.Take(a,true,results,null,verified,onDispatch,settleTarget:area);
-            var row=shot as Map;
-            if(row==null)
-            {
-                row=new Map();
-                foreach(var property in shot.GetType().GetProperties()) row[property.Name]=property.GetValue(shot,null);
-            }
+            var row=Capture.Row(Capture.Take(a,true,results,null,verified,onDispatch,settleTarget:area));
             row["settle"]=calm;
             return row;
         }
@@ -587,10 +587,11 @@ namespace Slop
             int actionCount = 0;
             bool finalClick = false, readOnly = true;
             string operation = "Action batch";
-            bool changed = false, background=false;
+            bool changed = false, background=false, takingShot=false;
             bool unstarted=false,hovered=false,attempted=false,settingValue=false;
             var results = new List<object>();
             object shot = null;
+            int priorFrame=Capture.LatestFrame;
             Capture.Feedback feedback=null;
             Capture.Settled settled = null;
             System.Threading.Tasks.Task<object> preview = null;
@@ -610,6 +611,7 @@ namespace Slop
                     Desktop.RetireClosedWindows();
                     Map a = actions[i];
                     string op = Opt.Str(a, "op");
+                    takingShot=op=="shot";
                     if(op=="hover") a["op"]=op="move";
                     string nextOp=i+1<actions.Length ? Opt.Str(actions[i+1],"op") : null;
                     int gapMs=DrawingAction(op) ? Opt.Num(a,"gapMs",0,200,DrawingAction(nextOp) ? 12 : 0) : 0;
@@ -701,8 +703,9 @@ namespace Slop
                                 {
                                     var view=new Map{{"window",blocker.ToInt32()},{"crop","client"}};
                                     if(Opt.Flag(actions[i+1],"som")) view["som"]=true;
-                                    foreach(string key in SettleKeys)
+                                    foreach(string key in PopupShotKeys)
                                         if(actions[i+1].ContainsKey(key)) view[key]=actions[i+1][key];
+                                    takingShot=true;
                                     shot=TakeShot(view,true,results,null,null,null);
                                 }
                                 i=actions.Length;
@@ -775,6 +778,9 @@ namespace Slop
                                 if(Opt.Flag(a,"grid") || Opt.Flag(a,"marks") || a.ContainsKey("boxes"))
                                     throw new ArgumentException("Use som separately from grid, marks and boxes.");
                             }
+                            // Take refuses lookup and evidence shots, which also retires their frame.
+                            if(Opt.Flag(a,"diff") && (a.ContainsKey("x") || a.ContainsKey("y") || a.ContainsKey("w") || a.ContainsKey("h")))
+                                throw new ArgumentException("Use diff without x, y, w and h. It finds the changed part itself.");
                             shot = TakeShot(a,changed,results,settled,verified,onDispatch); break;
                         case "waitStable": results.Add(WaitStable(a,verified)); break;
                         case "wait":
@@ -848,7 +854,10 @@ namespace Slop
                             if(bounded) Objective.InputGuard(a,true);
                             Som.Target mark=null;
                             if(a.ContainsKey("mark") && (op=="click" || op=="move" || op=="drag")) mark=ResolveMark(a);
-                            bool framedDrag=op=="drag" && (a.ContainsKey("frame") || a.ContainsKey("sourceFrame") || a.ContainsKey("liveFrame"));
+                            // Bind before Live translates away the frame. A false
+                            // option cannot relax a frame's own press guard.
+                            bool activePress=(op=="click" || op=="drag") && (Opt.Flag(a,"requireActive") ||
+                                a.ContainsKey("frame") || a.ContainsKey("sourceFrame") || a.ContainsKey("liveFrame"));
                             if (guarded) Desktop.ResolveControl(a,target);
                             Live.Bind(a);
                             if (!keyboard && op!="moveRel")
@@ -865,9 +874,10 @@ namespace Slop
                             }
                             Desktop.WindowIdentity? pointerWindow=null;
                             if(mark!=null) pointerWindow=mark.Window;
-                            else if(framedDrag)
+                            else if(activePress)
                             {
-                                if(target==IntPtr.Zero) throw new ArgumentException("A framed drag needs a window or a window frame.");
+                                if(target==IntPtr.Zero) throw new ArgumentException("A guarded "+op+" needs a window or a window frame.");
+                                if(popup!=IntPtr.Zero) throw new ArgumentException("Use a frame of the active popup for a guarded click.");
                                 pointerWindow=new Desktop.WindowIdentity(a);
                             }
                             var destination=op=="drag" && target!=IntPtr.Zero ? new Map{{"x",a["toX"]},{"y",a["toY"]}} : null;
@@ -942,7 +952,7 @@ namespace Slop
                                 }
                                 onDispatch();
                                 unstarted=false;
-                            },framedDrag ? PathCheck(pointerWindow.Value) : null);
+                            },op=="drag" && activePress ? PathCheck(pointerWindow.Value) : null);
                             if(bounded && op=="key" && a.ContainsKey("ack"))
                                 Send(new {confirmed="enter",window=target.ToInt64()});
                             break;
@@ -971,6 +981,10 @@ namespace Slop
                 }
             }
             catch (Exception e) {
+                // Includes identity checks and settle failures before Take.
+                // Invalid options alone don't retire a previously delivered image.
+                if(takingShot && shot==null && !(e is ArgumentException)) Capture.InvalidateDiff();
+                if(shot==null) Capture.Undelivered(priorFrame);
                 response["error"] = Diagnostic(e,operation);
                 if(background && !attempted && e.Message.EndsWith("Pattern unavailable",StringComparison.Ordinal))
                     response["needsForeground"]=true;
@@ -995,6 +1009,8 @@ namespace Slop
             ReportDisplayReset(response, completed == actionCount && (finalClick || readOnly));
             if (reason != null)
             {
+                // A stopped reply omits the shot, even after successful encoding.
+                Capture.Undelivered(priorFrame);
                 if (attempted || completed > 0)
                 {
                     response["stopped"] = reason;

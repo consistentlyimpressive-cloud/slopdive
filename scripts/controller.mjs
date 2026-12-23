@@ -27,6 +27,9 @@ import { compileDrawing } from './draw.mjs'
 
 const binary = fileURLToPath(new URL('./Slop.exe', import.meta.url))
 const macroBatch=Symbol('internal macro verification')
+// Carries the token of the running macro. Only its own native jobs may start while it runs.
+const macroOwner=Symbol('internal macro ownership')
+const activeJob='Wait or collect the active job first. Concurrent input is not queued.'
 const addressRe=/^(address and search bar|search or enter (an )?address|search with .{1,40} or enter address)$/i
 const isAddressBar=c=>c?.type==='Edit' && addressRe.test(c.name?.trim()??'')
 const visibleControl=c=>!c.offscreen && !c.isOffscreen && !c.hidden && c.visible!==false && c.isVisible!==false
@@ -89,7 +92,7 @@ const operations = {
   see:'window ms max',
   state:'window title', until:'window title ms any', observe:'window mode interval x y w h version after ms settle',
   remember:'window target control frame x y', use:'window target button count modifiers',
-  look:'window title pid max limit locate', ui: 'window title limit control exact scope includeText allowOffscreen fresh', controls:'window allowOffscreen', shot: 'window display frame x y w h max crop pad control png copyToClipboard grid marks som quality settle settleMs maxSettleMs minChangeMs',
+  look:'window title pid max limit locate', ui: 'window title limit control exact scope includeText allowOffscreen fresh', controls:'window allowOffscreen', shot: 'window display frame x y w h max crop pad control png copyToClipboard grid marks som quality settle settleMs maxSettleMs minChangeMs diff diffPad',
   waitStable:'window stableMs maxMs minChangeMs',
   scrollIntoView:'window control background allowOffscreen', selectItem:'window control option exact allowOffscreen background',
   value:'window control', setValue:'window control text acceptedValues allowOffscreen background', settle:'window quietMs ms scope limit includeText fresh',
@@ -97,8 +100,8 @@ const operations = {
   watch:'frame output ms settle crop pad language title limit max', wait: 'title ms window x y w h settle',
   picker: 'window keys title files ms settle multi', filePick: 'window pid path ms', menu: 'window frame x y title ms',
   peek:'window max frame region strict',
-  hover:'window frame mark', move: 'x y window frame control mark', click: 'x y window frame mark button count modifiers control editOnly popup hold allowOffscreen',
-  drag: 'x y toX toY window frame mark button modifiers ms gapMs', stroke:'points window frame button ms gapMs', scroll: 'x y window frame modifiers dx dy',
+  hover:'window frame mark', move: 'x y window frame control mark', click: 'x y window frame mark button count modifiers control editOnly popup hold allowOffscreen requireActive',
+  drag: 'x y toX toY window frame mark button modifiers ms gapMs requireActive', stroke:'points window frame button ms gapMs requireActive', scroll: 'x y window frame modifiers dx dy',
   key: 'window keys control title hold', text: 'window text control', pasteText: 'window text control'
 }
 const numeric = 'window display limit x y w h max frame control count ms toX toY dx dy pad settle interval version after pid'.split(' ')
@@ -132,6 +135,8 @@ export const actionSchema = {
     settleMs:{type:'integer',minimum:40,maximum:1000,description:'shot with settle:true. How long the pixels must stay unchanged before the capture.'},
     maxSettleMs:{type:'integer',minimum:100,maximum:15000,description:'shot with settle:true. Longest wait before the capture.'},
     minChangeMs:{type:'integer',minimum:0,maximum:3000,description:'waitStable, or shot with settle:true. How long to wait for a first change.'},
+    diff:{type:'boolean',description:'shot of a window. Return only the area that changed since your last shot of it, or no image if nothing did. Coordinates of the new frame are those of the crop.'},
+    diffPad:{type:'integer',minimum:0,maximum:300,description:'shot with diff:true. Pixels to keep around the change.'},
     path: {type:'string',minLength:1,maxLength:1000,description:'Existing absolute local file path for native filePick.'},
     locate:{type:'string',minLength:1,maxLength:320,description:'Optional on look. Suggest an unverified point on this JPEG from an exact accessible label or local Fara. Verify it visually before any input.'},
     files:{type:'array',minItems:1,maxItems:10,items:{type:'string'},description:'picker opens these existing absolute local files via a verified foreground Open or Import dialog. Pass window, keys (ctrl+i or ctrl+o), exact dialog title and files.'},
@@ -149,6 +154,7 @@ export const actionSchema = {
     multi:{type:'boolean',description:'Picker only. Submit 2–10 files from one folder in a single verified multi-select dialog.'},
     uncovered:{type:'boolean',description:'OCR only. Require the foreground client area to be fully visible.'},
     editOnly:{type:'boolean',description:'Only click an editable control by ID.'},
+    requireActive:{type:'boolean',description:'For click, drag and stroke. Refuse input unless the target window is active at the press.'},
     popup:{type:'boolean',description:'For click only. Require a separate, visible popup owned by the given foreground app window at the observed point.'},
     png:{type:'boolean',description:'Only for a requested screenshot file. In run, shot + window + crop client + png true saves the visible foreground client as a new full-size local PNG. Path in results.'},
     copyToClipboard:{type:'boolean',description:'Copy the captured shot or cropped region directly to the Windows clipboard for immediate Ctrl+V.'},
@@ -226,6 +232,14 @@ export function validate(actions, starting=false) {
       if(a.window===undefined && a.frame===undefined) throw Error('Use peek with a window or frame.')
       peeked=true
     }
+    if (op==='shot' && a.diff===true) {
+      // The change is measured on the whole client area, so nothing else can choose the area.
+      const extra=['uncovered','lookupGuard','x','y','w','h','control','display','frame'].find(k=>k in a)
+      if (extra) throw Error('Use diff:true on a whole window, not with '+extra+'.')
+      if (a.window===undefined) throw Error('Use diff:true with a window.')
+      const file=['png','copyToClipboard'].find(k=>a[k])
+      if (file) throw Error('Use '+file+' on a whole shot. A diff has only what changed.')
+    }
     const fields = operations[op].split(' ')
     for (const [k,v] of Object.entries(a)) {
       if (k === 'op') continue
@@ -251,6 +265,7 @@ export function validate(actions, starting=false) {
     if (op==='shot') {
       const extra=['settleMs','maxSettleMs','minChangeMs'].find(k=>k in a)
       if (extra && a.settle!==true) throw Error('Use '+extra+' only with settle:true on shot.')
+      if ('diffPad' in a && a.diff!==true) throw Error('Use diffPad only with diff:true on shot.')
       if (a.settle===true && (a.settleMs??quietDefault)>=(a.maxSettleMs??settleDefault)) throw Error('settleMs must be shorter than maxSettleMs.')
     }
     let keys = required[op]?.split(' ') ?? []
@@ -400,10 +415,10 @@ export function validate(actions, starting=false) {
 // Resolve only the public run shorthand, before validating the entire batch.
 // Never use a cached foreground ID, carry a lookup (window 0), or infer across
 // a wait, focus change, popup, or shortcut that could move the insertion point.
-function bindRunWindows(batch,shot) {
+function bindRunWindows(batch,shot,full) {
   for (const [i,a] of batch.entries()) {
     if (!a || typeof a!=='object') continue
-    if (shot?.window && a.frame && a.frame===shot.frame &&
+    if (shot?.window && a.frame && [shot.frame,full?.frame].includes(a.frame) &&
         ['move','hover','click','scroll','drag','stroke','menu','focus','remember'].includes(a.op)) {
       if ('window' in a && a.window!==shot.window)
         throw Error('The frame belongs to another window. Inspect the intended window.')
@@ -456,6 +471,23 @@ function locatedFrame(actions,r) {
   const found=r.findVisual ?? (Array.isArray(r.results) ? r.results.findLast(row=>typeof row?.found==='boolean') : undefined)
   const {frame,width,height,window}=found??{}
   if(Number.isSafeInteger(frame) && frame>0) return {frame,width,height,window:a.window || window}
+}
+
+// The latest native frame, if the caller has seen it.
+const currentDelivered=s=>s.lastShot && s.lastDeliveredShot?.frame===s.lastShot.frame ? s.lastDeliveredShot : undefined
+// The whole image that the latest one is a crop of. The helper vouches for it, and the caller has it.
+const currentFull=s=>s.lastDeliveredFullShot && s.lastShot?.fullFrame===s.lastDeliveredFullShot.frame ? s.lastDeliveredFullShot : undefined
+// What the helper still accepts at that older frame. Everything else reads the latest image.
+const fullFrameOps=new Set(['click','drag','stroke','move'])
+// Whether a macro result gives the caller this frame: as its image, or with the places it found there.
+const returnsFrame=(result,frame)=>['shot','findVisual','ocr','watch','reflex'].some(k=>result?.[k]?.frame===frame)
+// The process and the whole view that a shot belongs to. A diff names the view that it is a part of.
+function viewOf({pid,width,height,bounds,cropBounds,fullBounds}) {
+  const crop=Array.isArray(cropBounds) ? cropBounds : undefined, full=Array.isArray(fullBounds) ? fullBounds : undefined
+  if(!bounds) return [pid,width,height].join(' ')
+  // The bounds of a diff can be those of the crop or of the whole view.
+  const part=crop && full && Math.abs(bounds.w-crop[2])<=1 && Math.abs(bounds.h-crop[3])<=1
+  return [pid,part ? bounds.x-crop[0] : bounds.x,part ? bounds.y-crop[1] : bounds.y,full?.[2]??bounds.w,full?.[3]??bounds.h].join(' ')
 }
 
 function validateApp(name) {
@@ -537,7 +569,16 @@ function jitStore(method,...args) {
 }
 // Both APIs take jit as true, "name" or {name,params}. Only params ask for a
 // replay, so a name alone can never turn an inspection into input.
-function jitOptions({jit,jitParams}) {
+function jitOptions({jit,jitParams,vjit}) {
+  if(vjit!==undefined || jit?.visual!==undefined) {
+    if(jit!==undefined && vjit!==undefined) throw Error('Use jit or vjit, not both.')
+    if(jitParams!==undefined) throw Error('Pass the params of a visual workflow inside it.')
+    const given=vjit===undefined ? jit : vjit
+    if(!given || typeof given!=='object' || Array.isArray(given)) throw Error('Use vjit:{name,params}.')
+    const {visual=true,...workflow}=given
+    if(visual!==true) throw Error('Use visual:true in jit, or leave it out.')
+    return {jit:undefined,jitParams:undefined,vjit:workflow}
+  }
   const usage='Use jit:true, a workflow name or {name,params}. Names have up to 64 letters, digits, dots, dashes or underscores and no account data.'
   if(jit && typeof jit==='object') {
     const {name=true,params,...extra}=jit
@@ -673,7 +714,16 @@ export class Controller {
     const s = this.#child = {
       proc, id:randomBytes(8).toString('hex'), ready:deferred(), exit:deferred(),
       stopping:false, wireQueue:null, pending:null, reason:null, running:false, feed:new LiveFeed(), opening:options,
-      cancel:new AbortController(), resumeTokens:new Set()
+      cancel:new AbortController(), resumeTokens:new Set(),
+      // lastShot is the latest native frame. A macro also takes shots for itself, so only
+      // lastDeliveredShot is one that the caller has seen.
+      lastShot:undefined, lastDeliveredShot:undefined,
+      // The last whole image that the caller has seen. It outlives the crops of later diffs.
+      lastDeliveredFullShot:undefined,
+      // Each diff baseline that the caller has not seen: the window, then its process and size.
+      unseen:new Map(),
+      // Windows where only a visual check confirmed the state. A macro changes this in place.
+      visualDepended:new Map()
     }
     // Explicit stop, physical stop and process close all abort this session.
     s.cancel.signal.addEventListener('abort',()=>s.resumeTokens.clear(),{once:true})
@@ -799,7 +849,7 @@ export class Controller {
       if (plan!==undefined && actions!==undefined) throw Error('Choose actions or plan.')
       const lastShot=s.reviewFrame ? {...s.lastShot,frame:s.reviewFrame} : s.lastShot
       const adaptive=!s.feed.latest && options.feedback!==undefined
-      const owner=!s.feed.latest && lastShot?.window
+      const owner=!s.feed.latest && lastShot?.window, full=s.feed.latest ? undefined : currentFull(s)
       // Validate a plan's frame before *any* block runs. A point in a late
       // conditional must not allow an earlier key on an expired inspection.
       if (plan?.frame!==undefined && plan.frame!==lastShot?.frame)
@@ -808,7 +858,7 @@ export class Controller {
       if(plan?.frame!==undefined && lastShot?.window && plan.window!==lastShot.window)
         throw Error('The frame belongs to another window. Inspect the intended window.')
       if (plan===undefined) {
-        const batch=bindRunWindows(expandBatch(actions,s.displays),s.feed.latest ? undefined : lastShot)
+        const batch=bindRunWindows(expandBatch(actions,s.displays),s.feed.latest ? undefined : lastShot,full)
         // A coordinate disambiguates rows with identical button names. Compile
         // both halves before dispatch. Native click still checks the source
         // frame and the read must stay on the same foreground process.
@@ -842,7 +892,7 @@ export class Controller {
           return ()=>this.#look(s,batch[0])
         }
         if (adaptive) snapshotFeedback(batch)
-        const frameGuard=owner && batch.some(a=>a.frame===lastShot.frame) ? {window:owner,frame:lastShot.frame} : undefined
+        const frameGuard=owner && batch.some(a=>a.frame===lastShot.frame || full && a.frame===full.frame) ? {window:owner,frame:lastShot.frame} : undefined
         return ()=>this.#send(s,batch,{frameGuard})
       }
       const blocks=compile(plan,validate,lastShot)
@@ -858,7 +908,7 @@ export class Controller {
     const evidenceOnly=mode==='evidence',bindOnly=mode==='lookup'
     // Never focus or activate a candidate. No other request may interleave
     // these observations. A failed look invalidates any previous image.
-    s.lookGuard=s.lastShot=s.reviewFrame=undefined
+    s.lookGuard=s.lastShot=s.lastDeliveredFullShot=s.reviewFrame=undefined
     const windows={op:'windows',title,exact:title!==undefined,pid}
     const lookup=await this.#wire(s,[windows])
     if(lookup.stopped || lookup.error) return lookup
@@ -1073,6 +1123,12 @@ export class Controller {
         spec=structuredClone(spec)
       }
       options={...options,...jitOptions(options)}
+      if(options.vjit!==undefined) {
+        if(spec?.vjit!==undefined) throw Error('Pass vjit once.')
+        spec={...spec,vjit:options.vjit}
+      }
+      if(spec?.vjit!==undefined && options.jit) throw Error('Use jit or vjit, not both.')
+      if(saved && spec.vjit!==undefined) delete spec.vjit // Half of a workflow is not worth learning.
       if(options.jitParams!==undefined){
         if(saved)throw Error('A resume continues its own steps. Omit jit params.')
         spec={...spec}
@@ -1082,7 +1138,15 @@ export class Controller {
       macroMod.compileMacro(spec,options)
       if(this.#child?.running || this.#child?.macroRunning)throw Error('Wait or collect the active job before running a macro.')
       options.signal?.throwIfAborted()
-    }catch(err){return this.rejectMacro(session,err,options.finish)}
+    }catch(err){
+      // A typo that the compiler finds has sent no input. A caller who keeps this session can correct
+      // the step there, so do not release it yet, even if this was to be the last macro.
+      const typo=!owned && options.keepSession===true && (err?.phase==='compile' || err?.code==='INVALID_STEP')
+      const result=await this.rejectMacro(session,err,!typo && options.finish)
+      if(typo && options.finish===true && result.session)
+        result.instruction='Control retained, although finish was set. Correct the step and send the macro again, or use command:"stop".'
+      return result
+    }
     if(owned){
       const started=await this.start()
       if(!started.session)return this.#finishMacro(undefined,{...started,ok:false,stepsExecuted:0},false)
@@ -1093,6 +1157,8 @@ export class Controller {
     if(s.stopping)return this.#finishMacro(s,{ok:false,stepsExecuted:0},false)
     // A local subgoal or wait may be between native jobs and still own control.
     s.macroRunning=true
+    s.macroToken=Symbol('macro')
+    const own={[macroOwner]:s.macroToken}
     s.macroRemainder=undefined
     this.#enter(s)
     let result
@@ -1103,14 +1169,14 @@ export class Controller {
       const runLocalSubgoal=async ({window,goal,vision,maxTurns,files,signal:localSignal=signal})=>{
         const res=await this.workflow(session,{
           window,goal,vision:vision??false,maxTurns:maxTurns??6,...(files?{files}:{})
-        },{autoStart:spec.autoStart??options.autoStart??true,finish:false,signal:localSignal})
+        },{autoStart:spec.autoStart??options.autoStart??true,finish:false,signal:localSignal,...own})
         const outcome=res.workflow?.outcome
         return {ok:outcome==='done' && !res.error && !res.stopped,outcome,result:res.workflow,
           error:res.error,stopped:res.stopped}
       }
       result=await macroMod.executeMacro(this,session,spec,{...options,signal,runLocalSubgoal,
-        runBatch:(actions,remaining)=>this.run(session,actions,undefined,{[macroBatch]:remaining}),
-        deferDense:true,lastFrame:s.lastShot,unverified:s.macroUnverified || saved?.unverified || options.unverified})
+        runBatch:(actions,remaining)=>this.run(session,actions,undefined,{...own,[macroBatch]:remaining}),
+        deferDense:true,lastFrame:currentDelivered(s),lastFullFrame:currentDelivered(s) && currentFull(s),visualDepended:s.visualDepended,unverified:s.macroUnverified || saved?.unverified || options.unverified})
       // The locks say which window, process and field each unverified input belongs to.
       const locks=result.unverified ? result.locks??[{web:true}] : []
       const held=s.macroUnverified===true ? [{web:true}] : s.macroUnverified || []
@@ -1133,9 +1199,16 @@ export class Controller {
     } finally {
       options.signal?.removeEventListener('abort',cancel)
       s.macroRunning=false
+      s.macroToken=undefined
       this.#leave(s,result)
     }
     const finish=options.finish ?? (owned && (options.keepSession===false || (options.finishOnSuccess===true && result.ok)))
+    this.#delivered(s,result)
+    // Nobody but the macro knows its other frames, so no later call may aim at one of them.
+    if(s.lastShot && returnsFrame(result,s.lastShot.frame)) this.#received(s,result.shot)
+    else if(!currentDelivered(s)) s.lastShot=undefined
+    // Something after that shot, such as a scroll, may have ended the older frame.
+    if(result.shot?.fullFrame!==result.shot?.frame && result.shot?.fullFrame!==currentFull(s)?.frame) delete result.shot.fullFrame
     result=await this.#finishMacro(s,result,finish)
     if(options.format==='dense') {
       result.dense=macroMod.formatDenseMacroResult(result)
@@ -1197,7 +1270,7 @@ export class Controller {
     }
     let result
     try{
-      result=await this.#submit(session,'objective',{timeoutMs:Math.min(310000,spec.ms+10000)},s=>{
+      result=await this.#submit(session,'objective',{timeoutMs:Math.min(310000,spec.ms+10000),[macroOwner]:options[macroOwner]},s=>{
         if(s.hybridHold || s.feed.latest)throw Error('Workflow requires a snapshot session with no uncertain input.')
         return async()=>{
           const wfSignal=externalSignal?AbortSignal.any([s.cancel.signal,externalSignal]):s.cancel.signal
@@ -1763,6 +1836,35 @@ export class Controller {
     })
   }
 
+  // The caller now has this image, so the next diff of the same view can start from it.
+  #delivered(s,result) {
+    const shot=result?.shot
+    if (!s || !shot?.data) return
+    for (const [window,views] of s.unseen) {
+      for (const [view,frame] of views) if (frame===shot.frame) views.delete(view)
+      // This one was sent whole because of these views. They cannot hide a change from now on.
+      if (!views.size || window===shot.window && shot.diffFallback==='unseen') s.unseen.delete(window)
+    }
+  }
+
+  // The latest image is with the caller now. Later crops can only refer to one of a whole view.
+  #received(s,shot) {
+    const {lastShot,taken}=s
+    s.lastDeliveredShot=lastShot
+    if(shot?.data && shot.changed!==false && !shot.cropBounds && shot.window && lastShot && !lastShot.cropped &&
+        lastShot.frame===shot.frame && taken?.frame===shot.frame) s.lastDeliveredFullShot={...lastShot,view:taken.view}
+  }
+
+  // Any shot but a crop or an unchanged view of the same window replaces the whole image, whether the
+  // caller gets to see it or not. The helper names the frame that it keeps. Never pass on another one.
+  #keepFull(s,shot) {
+    const full=s.lastDeliveredFullShot, still=shot.changed===false
+    const kept=full && shot.window===full.window && (still && shot.frame===full.frame ||
+      (still || Array.isArray(shot.cropBounds)) && shot.fullFrame===full.frame && (!shot.bounds || viewOf(shot)===full.view))
+    if(!kept) s.lastDeliveredFullShot=undefined
+    if(shot.fullFrame!==shot.frame && shot.fullFrame!==s.lastDeliveredFullShot?.frame) delete shot.fullFrame
+  }
+
   #present(s,result,history=1,show=false) {
     if (s.stopping || result.stopped) return s.exit.promise
     if (s.feed.latest) {
@@ -1780,11 +1882,15 @@ export class Controller {
       }
     }
     if (result.shot && !result.displayReset && !result.task?.captured) {
-      const {frame,width,height,window}=result.shot
-      s.lastShot={frame,width,height,window,...(result.shot.bounds && {bounds:result.shot.bounds}),...(Array.isArray(result.shot.marks) && {marks:structuredClone(result.shot.marks)})}
+      // Nothing changed, so the frame that the caller already has is still the current one.
+      if(result.shot.changed!==false) s.lastShot=structuredClone(macroMod.frameInfo(result.shot,s.taken?.frame===result.shot.frame ? s.taken.action : undefined))
+      else if(result.shot.frame!==s.lastShot?.frame) s.lastShot=macroMod.frameInfo(result.shot)
+      else s.lastShot.fullFrame=macroMod.frameInfo(result.shot).fullFrame
       s.usedObjectiveFrame=undefined
       s.reviewFrame=undefined
     }
+    // Everything that is not a batch of a macro goes to the caller, also the frame of a findVisual.
+    if(!s.macroRunning) this.#received(s,result.shot)
     return result
   }
 
@@ -1805,8 +1911,12 @@ export class Controller {
       // snapshot encoder still has an older bitmap for that window.
       if(!s.feed.latest && s.lastShot?.window && actions.some(a=>a.frame!==undefined && a.window && a.window!==s.lastShot.window))
         throw Error('The frame belongs to another window.')
-      if(!s.feed.latest && actions.some(a=>a.frame!==undefined && a.frame!==s.lastShot?.frame))
+      const full=s.feed.latest ? undefined : currentFull(s)
+      if(!s.feed.latest && actions.some(a=>a.frame!==undefined && a.frame!==s.lastShot?.frame && a.frame!==full?.frame))
         throw Error('Stale screenshot. Inspect a fresh window shot before using a frame.')
+      const unfit=full && actions.find(a=>a.frame===full.frame && (!fullFrameOps.has(a.op) || a.mark!==undefined))
+      if(unfit) throw Error('Frame '+full.frame+' now takes only a click, drag, stroke or move by x and y. For '+
+        (unfit.mark===undefined ? unfit.op : 'a mark')+', use frame '+s.lastShot.frame+' or take a new shot without diff.')
       if (s.opening?.stream && actions[0].op==='open') {
         actions=[{...actions[0],stream:true,fps:s.opening.fps}]
         view=true
@@ -1816,6 +1926,7 @@ export class Controller {
           if (a.window!==undefined && a.window!==window) throw Error('Live window mismatch.')
           if (a.som || a.mark) throw Error('Numbered marks require a snapshot session.')
           if (a.op==='shot' && a.grid) throw Error('Detach with live stream:false before requesting a grid shot.')
+          if (a.op==='shot' && a.diff) throw Error('Detach with live stream:false before using diff:true on shot. A live view already sends changes.')
           // The stream has its own clock. Its next frame would not have waited for anything.
           if (a.op==='waitStable' || a.op==='shot' && a.settle)
             throw Error('A live view cannot wait for calm pixels. Detach with live stream:false before using waitStable or settle:true on shot.')
@@ -1891,6 +2002,15 @@ export class Controller {
       return {completed:0,skipped:'Unconfirmed hybrid input. Inspect read-only and stop. Do not repeat the action.'}
     if(actions.some(a=>a.op==='activate' && s.commitControls?.has(a.control)))
       return {completed:0,error:'Use an exact named macro click for a commit.'}
+    // The helper compares with its own last image. If the caller never got that one, such as
+    // the shot inside a scroll, a diff would leave out changes without a word. Send it all.
+    // Only its reply tells the size of a window, so any unseen view of the same window counts.
+    const whole=actions.some(a=>a.op==='shot' && a.diff && s.unseen.has(a.window))
+    if(whole) actions=actions.map(a=>{
+      if(a.op!=='shot') return a
+      const {diff,diffPad,...rest}=a
+      return rest
+    })
     // A names-only view is valid for one immediate objective. Status and
     // rejected requests never reach the helper and cannot change the window.
     s.inspection=undefined
@@ -1911,6 +2031,17 @@ export class Controller {
       return this.stop(s.id)
     }
     const r=(await pending.promise) ?? await s.exit.promise
+    if(r.shot?.frame) this.#keepFull(s,r.shot)
+    // The helper also lets go of the older frame for a peek and for a shot that fails. An error can
+    // say that the window has moved or is covered.
+    else if(actions.slice(0,(r.completed??0)+1).some(a=>['peek','shot'].includes(a.op)) ||
+      /stale screenshot|captured window moved/i.test(r.error)) s.lastDeliveredFullShot=undefined
+    if(r.shot?.frame && r.shot.changed!==false) {
+      const views=s.unseen.get(r.shot.window) ?? new Map(), view=viewOf(r.shot)
+      s.unseen.set(r.shot.window,views.set(view,r.shot.frame))
+      s.taken={frame:r.shot.frame,view,action:actions.findLast(a=>a.op==='shot')}
+      if(whole) Object.assign(r.shot,{diff:true,diffFallback:'unseen'})
+    }
     // Keep only IDs so background activation cannot bypass a known commit
     // label. Native activation rechecks the observed identity before dispatch.
     // Input adds no result row, so rows and actions do not line up. Only a batch
@@ -1924,7 +2055,7 @@ export class Controller {
         if(privateField(c.name)) (s.privateControls??=new Set()).add(c.control)
       }
     }
-    if(r.displayReset){s.commitControls=undefined;s.lookGuard=s.lastShot=s.reviewFrame=s.inspection=undefined;s.macroRemainder=undefined}
+    if(r.displayReset){s.unseen.clear();s.commitControls=undefined;s.lookGuard=s.lastShot=s.lastDeliveredShot=s.lastDeliveredFullShot=s.reviewFrame=s.inspection=undefined;s.macroRemainder=undefined}
     if(pending.confirmed) {
       if(ack==='enter' && r.completed!==1)
         return {...r,completed:1,error:r.error??'Enter sent. The final result is unconfirmed.'}
@@ -1965,7 +2096,8 @@ export class Controller {
     if (!s) return {stopped:this.#last}
     if (s.stopping) return s.exit.promise
     if (s.id!==session) throw Error('Wrong or expired session.')
-    if (s.running) throw Error('Wait or collect the active job first. Concurrent input is not queued.')
+    // A macro is also busy between its native jobs. Only its own token gets through.
+    if (s.running || s.macroRunning && options[macroOwner]!==s.macroToken) throw Error(activeJob)
     const {feedback,background=false}=options
     let execute
     try {
@@ -2036,7 +2168,7 @@ export class Controller {
       // A subsequent controls-only objective has no image of its own. It
       // must not make an older consumed screenshot usable again.
       s.usedObjectiveFrame=job.after??s.usedObjectiveFrame
-      s.lastShot=s.reviewFrame=undefined
+      s.lastShot=s.lastDeliveredFullShot=s.reviewFrame=undefined
       // Only a new, validated native controls scan can mint this token. A
       // failed step, label hint or diagnostic crop never supplies one.
       if(r.inspection && !s.feed.latest) {
@@ -2077,6 +2209,8 @@ export class Controller {
     const full=!!(r.error || r.skipped || r.delta?.full || job.options.feedback==='full')
     if (full || job.options.feedback==='summary') delete r.preview
     if (!full && (r.drawing || r.delta)) s.reviewFrame=revision
+    // A macro reads this result itself. It may keep the image or take another one.
+    if (!job.options[macroBatch]) this.#delivered(s,r)
     return this.#present(s,r,1,full)
   }
 
@@ -2096,7 +2230,7 @@ export class Controller {
       ? message+' For a native #32770 Open dialog, detach any active stream with live stream:false, then use macro or filePick.'
       : message
     const s=this.#child
-    const counted=s?.id===session && !s.running && !s.stopping
+    const counted=s?.id===session && !s.running && !s.macroRunning && !s.stopping
     let result
     if(counted) this.#enter(s)
     try {
@@ -2121,7 +2255,7 @@ export class Controller {
     if (!s) return {stopped:this.#last}
     if (s.stopping) return s.exit.promise
     if (s.id!==session) throw Error('Wrong or expired session.')
-    if (s.running) throw Error('Concurrent input is not queued.')
+    if (s.running || s.macroRunning) throw Error('Concurrent input is not queued.')
     const feedback=options.feedback??'full'
     if (!['auto','crop','summary','full'].includes(feedback) ||
         (feedback!=='full' && (options.stream===false || options.history>1)))
@@ -2136,7 +2270,7 @@ export class Controller {
         const result=await this.#wire(s,[{op:'detach'}])
         if (result.stopped) return result
         if (result.error || result.completed!==1) return this.stop(session,true)
-        s.lastShot=undefined
+        s.lastShot=s.lastDeliveredFullShot=undefined
         s.reviewFrame=undefined
         s.feed=new LiveFeed()
         return {stream:false,foreground:result.foreground}

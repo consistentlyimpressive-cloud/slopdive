@@ -1,4 +1,4 @@
 interface:
-  display_name: "SlopDive v6.1.0"
+  display_name: "SlopDive v6.2.0"
   short_description: "Unified macro for Windows and headless web tasks"
   default_prompt: "Use SlopDive desktop command macro to inspect, act and verify in one batch. Keep actions within the user's authorization, verify outcomes, and release the session."
