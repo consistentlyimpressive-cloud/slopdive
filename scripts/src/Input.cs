@@ -516,10 +516,10 @@ namespace Slop
             throw new InvalidOperationException("Pointer moved or was blocked. Inspect the target before retrying.");
         }
 
-        private static Event Press(string button)
+        private static Event Press(string button, bool exact = false)
         {
             bool swapped = GetSystemMetrics(23) != 0;
-            switch (button.ToLowerInvariant())
+            switch (exact ? button : button.ToLowerInvariant())
             {
                 case "left": return Pointer(swapped ? 8 : 2);
                 case "right": return Pointer(swapped ? 2 : 8);
@@ -680,7 +680,7 @@ namespace Slop
                 };
             }
             if (op == "key") { Gesture(Chord(Opt.Str(action, "keys"), true), check,hold,dispatching); return; }
-            if (op != "move" && op != "click" && op != "scroll" && op != "drag")
+            if (op != "move" && op != "click" && op != "tap" && op != "scroll" && op != "drag")
                 throw new ArgumentException("Unknown input operation " + op);
 
             int x = Opt.Num(action, "x", Int32.MinValue, Int32.MaxValue);
@@ -705,10 +705,25 @@ namespace Slop
             Event origin = desktop.Move(x, y);
             if(op!="move") Slop.Desktop.CheckInputLevel(new System.Drawing.Point(x,y));
             int count = 1, dx = 0, dy = 0;
-            if (op == "click")
+            if (op == "click" || op == "tap")
             {
-                down.Add(Press(Opt.Str(action, "button", "left")));
-                count = Opt.Num(action, "count", 1, 3, 1);
+                down.Add(Press(Opt.Str(action, "button", "left"), exact: op=="tap"));
+                if(op=="click") count = Opt.Num(action, "count", 1, 3, 1);
+                else
+                {
+                    int ms=Opt.Num(action,"ms",1,50,12);
+                    // Keep the stroke's target guard during the hold. Gesture
+                    // releases in finally without moving a displaced cursor.
+                    hold=delegate {
+                        WaitUntil(Stopwatch.StartNew(),ms,delegate {
+                            check();
+                            Session.CheckDisplay();
+                            Point p;
+                            if(!GetCursorPos(out p) || p.x!=x || p.y!=y || isStopPoint(x,y))
+                                throw new InvalidOperationException("Pointer moved or was blocked during tap.");
+                        });
+                    };
+                }
             }
             else if (op == "scroll")
             {
@@ -722,7 +737,7 @@ namespace Slop
             EnsureFree();
             Send(origin, op == "move" ? dispatching : null);
             VerifyCursor(x, y, check);
-            if (beforePress != null && op != "click")
+            if (beforePress != null && op != "click" && op != "tap")
             {
                 beforePress();
                 VerifyCursor(x,y,check);

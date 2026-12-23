@@ -15,7 +15,7 @@ import { randomBytes } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { setTimeout as pause } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { lstatSync, statSync } from 'node:fs'
+import { lstatSync, readFileSync, statSync } from 'node:fs'
 import { win32 } from 'node:path'
 import { compactControls, expandBatch as expandSequences, sequences } from './sequences.mjs'
 import { runPlan, decision, compile, chord, destructiveKey, titleHint } from './plan.mjs'
@@ -92,7 +92,7 @@ const operations = {
   see:'window ms max',
   state:'window title', until:'window title ms any', observe:'window mode interval x y w h version after ms settle',
   remember:'window target control frame x y', use:'window target button count modifiers',
-  look:'window title pid max limit locate', ui: 'window title limit control exact scope includeText allowOffscreen fresh', controls:'window allowOffscreen', shot: 'window display frame x y w h max crop pad control png copyToClipboard grid marks som quality settle settleMs maxSettleMs minChangeMs diff diffPad',
+  look:'window title pid max limit locate', ui: 'window title limit control exact scope includeText allowOffscreen fresh region', controls:'window allowOffscreen', shot: 'window display frame x y w h max crop pad control png copyToClipboard grid marks som quality settle settleMs maxSettleMs minChangeMs diff diffPad zoom',
   waitStable:'window stableMs maxMs minChangeMs',
   scrollIntoView:'window control background allowOffscreen', selectItem:'window control option exact allowOffscreen background',
   value:'window control', setValue:'window control text acceptedValues allowOffscreen background', settle:'window quietMs ms scope limit includeText fresh',
@@ -101,14 +101,15 @@ const operations = {
   picker: 'window keys title files ms settle multi', filePick: 'window pid path ms', menu: 'window frame x y title ms',
   peek:'window max frame region strict',
   hover:'window frame mark', move: 'x y window frame control mark', click: 'x y window frame mark button count modifiers control editOnly popup hold allowOffscreen requireActive',
-  drag: 'x y toX toY window frame mark button modifiers ms gapMs requireActive', stroke:'points window frame button ms gapMs requireActive', scroll: 'x y window frame modifiers dx dy',
+  drag: 'x y toX toY window frame mark button modifiers ms gapMs requireActive', stroke:'points window frame button ms gapMs requireActive',
+  tap:'x y window frame button ms gapMs requireActive', scroll: 'x y window frame modifiers dx dy',
   key: 'window keys control title hold', text: 'window text control', pasteText: 'window text control'
 }
 const numeric = 'window display limit x y w h max frame control count ms toX toY dx dy pad settle interval version after pid'.split(' ')
 numeric.push('hold','quality','tol','minArea','times')
 const targetName=/^[A-Za-z][A-Za-z0-9_.-]{0,31}$/
 const placeModes=['bounds','maximize','minimize','restore']
-const feedbackInputs=['click','key','text','pasteText','scroll','drag','stroke','use']
+const feedbackInputs=['click','key','text','pasteText','scroll','drag','stroke','tap','use']
 const observerModes={start:'window interval x y w h',check:'window version',wait:'window after ms settle',status:'window',stop:''}
 const required = {
   reflex:'window', findVisual:'window', activate:'window control', pageText:'window', moveRel:'window dx dy',
@@ -117,13 +118,13 @@ const required = {
   scrollIntoView:'window control', selectItem:'window control option',
   launch: 'app', open:'app', see:'window', focus: 'window', place: 'window', ui: 'window', move: 'x y', click: 'x y',
   picker: 'window keys title files', filePick: 'window pid path', menu: 'window x y title',
-  hover:'frame mark', drag: 'x y toX toY', stroke:'points', scroll: 'x y', key: 'window keys', text: 'window text', pasteText: 'window text'
+  hover:'frame mark', drag: 'x y toX toY', stroke:'points', tap:'x y', scroll: 'x y', key: 'window keys', text: 'window text', pasteText: 'window text'
 }
 export const actionSchema = {
   type: 'object', additionalProperties: false, required: ['op'],
   properties: {
     op: {type:'string', enum:[...Object.keys(operations),'sequence']},
-    scope:{type:'string',enum:['page','window'],description:'For ui and settle, use page to exclude browser toolbars or window for the entire window.'},
+    scope:{type:'string',enum:['page','window','panel'],description:'For ui and settle, use page to exclude browser toolbars or window for the entire window. For ui, panel reads only the pane that has the focus.'},
     includeText:{type:'boolean',description:'For ui/settle, also include offscreen readable Text nodes in document order for zero-screenshot page reading.'},
     fresh:{type:'boolean',description:'For ui/settle, walk the live UI tree. For ocr, read live pixels.'},
     strict:{type:'boolean',description:'For peek, require the requested region to be fully visible.'},
@@ -135,8 +136,9 @@ export const actionSchema = {
     settleMs:{type:'integer',minimum:40,maximum:1000,description:'shot with settle:true. How long the pixels must stay unchanged before the capture.'},
     maxSettleMs:{type:'integer',minimum:100,maximum:15000,description:'shot with settle:true. Longest wait before the capture.'},
     minChangeMs:{type:'integer',minimum:0,maximum:3000,description:'waitStable, or shot with settle:true. How long to wait for a first change.'},
-    diff:{type:'boolean',description:'shot of a window. Return only the area that changed since your last shot of it, or no image if nothing did. Coordinates of the new frame are those of the crop.'},
-    diffPad:{type:'integer',minimum:0,maximum:300,description:'shot with diff:true. Pixels to keep around the change.'},
+    diff:{type:'boolean',description:'shot of a window. Return only the area that changed since your last shot of it, or no image if nothing did. Coordinates of the new frame are those of the crop. "auto" does the same.'},
+    zoom:{type:'array',minItems:4,maxItems:4,items:{type:'integer',minimum:0},description:'shot of a window. Return the area [x,y,w,h] of your last whole shot at full resolution. That shot stays usable as fullFrame.'},
+    diffPad:{type:'integer',minimum:0,maximum:300,description:'shot with diff. Pixels to keep around the change.'},
     path: {type:'string',minLength:1,maxLength:1000,description:'Existing absolute local file path for native filePick.'},
     locate:{type:'string',minLength:1,maxLength:320,description:'Optional on look. Suggest an unverified point on this JPEG from an exact accessible label or local Fara. Verify it visually before any input.'},
     files:{type:'array',minItems:1,maxItems:10,items:{type:'string'},description:'picker opens these existing absolute local files via a verified foreground Open or Import dialog. Pass window, keys (ctrl+i or ctrl+o), exact dialog title and files.'},
@@ -154,7 +156,7 @@ export const actionSchema = {
     multi:{type:'boolean',description:'Picker only. Submit 2–10 files from one folder in a single verified multi-select dialog.'},
     uncovered:{type:'boolean',description:'OCR only. Require the foreground client area to be fully visible.'},
     editOnly:{type:'boolean',description:'Only click an editable control by ID.'},
-    requireActive:{type:'boolean',description:'For click, drag and stroke. Refuse input unless the target window is active at the press.'},
+    requireActive:{type:'boolean',description:'For click, drag, stroke and tap. Refuse input unless the target window is active at the press.'},
     popup:{type:'boolean',description:'For click only. Require a separate, visible popup owned by the given foreground app window at the observed point.'},
     png:{type:'boolean',description:'Only for a requested screenshot file. In run, shot + window + crop client + png true saves the visible foreground client as a new full-size local PNG. Path in results.'},
     copyToClipboard:{type:'boolean',description:'Copy the captured shot or cropped region directly to the Windows clipboard for immediate Ctrl+V.'},
@@ -172,7 +174,7 @@ export const actionSchema = {
     ...Object.fromEntries(['keys','text','modifiers'].map(k => [k,{type:'string'}])),
     hold:{type:'integer',minimum:10,maximum:5000}, marks:{type:'boolean'}, quality:{type:'integer',minimum:40,maximum:95}, allowOffscreen:{type:'boolean'}, background:{type:'boolean'}, acceptedValues:{type:'array',items:{type:'string'}},
     color:{type:'string'},tol:{type:'integer',minimum:4,maximum:80},minArea:{type:'integer',minimum:16,maximum:1000000},
-    region:{type:'array',minItems:4,maxItems:4,items:{type:'integer',minimum:0}},
+    region:{type:'array',minItems:4,maxItems:4,items:{type:'integer',minimum:0},description:'[x,y,w,h] in pixels of the frame. For ui, in client pixels of the window.'},
     points:{type:'array',minItems:2,maxItems:64,items:{type:'array',minItems:2,maxItems:2,items:{type:'integer'}},description:'stroke. One press along 2 to 64 [x,y] points, in ms.'},
     times:{type:'integer',minimum:1,maximum:50},unique:{type:'boolean'},untilText:{type:'string'},
     stableFrames:{type:'integer',minimum:1,maximum:5,description:'reflex. Matching frames required before each click.'},
@@ -189,6 +191,9 @@ const ranges = {
   pid:[1,2147483647],version:[1,2147483647],after:[1,2147483647],interval:[40,500],quietMs:[0,60000]
 }
 export const maxActions=64
+const zoomMin=16
+const wantsDiff=a=>a.diff===true || a.diff==='auto'
+const isBox=(box,least)=>Array.isArray(box) && box.length===4 && Array.from(box).every((n,i)=>Number.isSafeInteger(n) && n>=(i<2 ? 0 : least) && n<=2147483647)
 // Allow for the longest native default when no cap is given.
 const stableDefault=15000
 // What waitStable and a settled shot use without a value of their own.
@@ -232,7 +237,7 @@ export function validate(actions, starting=false) {
       if(a.window===undefined && a.frame===undefined) throw Error('Use peek with a window or frame.')
       peeked=true
     }
-    if (op==='shot' && a.diff===true) {
+    if (op==='shot' && wantsDiff(a)) {
       // The change is measured on the whole client area, so nothing else can choose the area.
       const extra=['uncovered','lookupGuard','x','y','w','h','control','display','frame'].find(k=>k in a)
       if (extra) throw Error('Use diff:true on a whole window, not with '+extra+'.')
@@ -240,10 +245,23 @@ export function validate(actions, starting=false) {
       const file=['png','copyToClipboard'].find(k=>a[k])
       if (file) throw Error('Use '+file+' on a whole shot. A diff has only what changed.')
     }
+    if (op==='shot' && a.zoom!==undefined) {
+      const extra=['diff','diffPad','png','copyToClipboard','x','y','w','h','control','pad','display','frame'].find(k=>k in a)
+      if (extra) throw Error('Use zoom on a whole window, not with '+extra+'.')
+      if (a.window===undefined || (a.crop??'client')!=='client') throw Error('Use zoom with a window and crop client.')
+      if (!isBox(a.zoom,zoomMin)) throw Error('Expected zoom [x,y,w,h] in pixels of the last whole shot, at least '+zoomMin+' by '+zoomMin+'.')
+    }
+    if (op==='ui' && (a.region!==undefined || a.scope==='panel')) {
+      if (a.control!==undefined) throw Error('Use region or panel scope without a control ID.')
+      if (a.region!==undefined && !isBox(a.region,1)) throw Error('Expected region [x,y,w,h].')
+    }
+    if (op==='settle' && a.scope==='panel') throw Error('Use scope panel only with ui.')
+    if (op==='tap' && a.window===undefined && a.frame===undefined) throw Error('A tap needs a window or a window frame.')
     const fields = operations[op].split(' ')
     for (const [k,v] of Object.entries(a)) {
       if (k === 'op') continue
       if (!fields.includes(k)) throw Error('Unexpected field for ' + op + ': ' + k)
+      if (op==='shot' && k==='diff' && v==='auto') continue
       const spec = k==='settle' ? {type:op==='shot'?'boolean':'integer'} : actionSchema.properties[k]
       if (spec.type === 'integer' ? !Number.isSafeInteger(v) : spec.type==='array' ? !Array.isArray(v) :
           typeof v !== spec.type || (spec.enum && !spec.enum.includes(v)))
@@ -251,6 +269,7 @@ export function validate(actions, starting=false) {
       const range = k==='ms' && ['settle','activate'].includes(op) ? [1,60000] :
         k==='ms' && op==='reflex' ? [100,20000] :
         k==='ms' && op==='stroke' ? [1,5000] :
+        k==='ms' && op==='tap' ? [1,50] : // The helper holds no longer than that. A long press is a click with hold.
         k==='limit' && op==='pageText' ? [1,32000] :
         op==='moveRel' && (k==='dx'||k==='dy') ? [-2147483648,2147483647] :
         spec.type==='integer' && spec.minimum!=null ? [spec.minimum,spec.maximum??Infinity] :
@@ -265,7 +284,7 @@ export function validate(actions, starting=false) {
     if (op==='shot') {
       const extra=['settleMs','maxSettleMs','minChangeMs'].find(k=>k in a)
       if (extra && a.settle!==true) throw Error('Use '+extra+' only with settle:true on shot.')
-      if ('diffPad' in a && a.diff!==true) throw Error('Use diffPad only with diff:true on shot.')
+      if ('diffPad' in a && !wantsDiff(a)) throw Error('Use diffPad only with diff:true on shot.')
       if (a.settle===true && (a.settleMs??quietDefault)>=(a.maxSettleMs??settleDefault)) throw Error('settleMs must be shorter than maxSettleMs.')
     }
     let keys = required[op]?.split(' ') ?? []
@@ -419,10 +438,10 @@ function bindRunWindows(batch,shot,full) {
   for (const [i,a] of batch.entries()) {
     if (!a || typeof a!=='object') continue
     if (shot?.window && a.frame && [shot.frame,full?.frame].includes(a.frame) &&
-        ['move','hover','click','scroll','drag','stroke','menu','focus','remember'].includes(a.op)) {
+        ['move','hover','click','scroll','drag','stroke','tap','menu','focus','remember'].includes(a.op)) {
       if ('window' in a && a.window!==shot.window)
         throw Error('The frame belongs to another window. Inspect the intended window.')
-      if (!('window' in a) && !a.popup && ['move','hover','click','scroll','drag','stroke'].includes(a.op))
+      if (!('window' in a) && !a.popup && ['move','hover','click','scroll','drag','stroke','tap'].includes(a.op))
         batch[i]={...a,window:shot.window}
     }
     const prev=batch[i-1]
@@ -478,16 +497,64 @@ const currentDelivered=s=>s.lastShot && s.lastDeliveredShot?.frame===s.lastShot.
 // The whole image that the latest one is a crop of. The helper vouches for it, and the caller has it.
 const currentFull=s=>s.lastDeliveredFullShot && s.lastShot?.fullFrame===s.lastDeliveredFullShot.frame ? s.lastDeliveredFullShot : undefined
 // What the helper still accepts at that older frame. Everything else reads the latest image.
-const fullFrameOps=new Set(['click','drag','stroke','move'])
+const fullFrameOps=new Set(['click','drag','stroke','tap','move'])
 // Whether a macro result gives the caller this frame: as its image, or with the places it found there.
 const returnsFrame=(result,frame)=>['shot','findVisual','ocr','watch','reflex'].some(k=>result?.[k]?.frame===frame)
-// The process and the whole view that a shot belongs to. A diff names the view that it is a part of.
-function viewOf({pid,width,height,bounds,cropBounds,fullBounds}) {
-  const crop=Array.isArray(cropBounds) ? cropBounds : undefined, full=Array.isArray(fullBounds) ? fullBounds : undefined
+// The process and the whole view that a shot belongs to. A diff or a zoom names the view that it is a part of.
+function viewOf({pid,width,height,bounds,cropBounds,zoomBounds=cropBounds,fullBounds}) {
+  const crop=Array.isArray(zoomBounds) ? zoomBounds : undefined, full=Array.isArray(fullBounds) ? fullBounds : undefined
   if(!bounds) return [pid,width,height].join(' ')
   // The bounds of a diff can be those of the crop or of the whole view.
   const part=crop && full && Math.abs(bounds.w-crop[2])<=1 && Math.abs(bounds.h-crop[3])<=1
   return [pid,part ? bounds.x-crop[0] : bounds.x,part ? bounds.y-crop[1] : bounds.y,full?.[2]??bounds.w,full?.[3]??bounds.h].join(' ')
+}
+
+// The options that decide how a whole image looks. A crop between two different ones would mislead.
+export const shotStyle=({max,quality,grid,marks,som}={})=>JSON.stringify([max??null,quality??null,!!grid,!!marks,!!som])
+
+// The version of the running helper. An older one refuses the shot options that came later.
+let sniffed
+function helperVersion(proc,initial) {
+  if(isVersion(initial?.version)) return initial.version
+  // Windows keeps the file of a running program, so its version resource is that of this process.
+  if(proc.spawnfile!==binary || !proc.pid) return
+  try {
+    const {mtimeMs,size}=statSync(binary)
+    if(sniffed?.mtimeMs!==mtimeMs || sniffed.size!==size) {
+      const file=readFileSync(binary), key=Buffer.from('ProductVersion\0','utf16le'), at=file.lastIndexOf(key)
+      const text=at<0 ? '' : file.toString('utf16le',at+key.length,at+key.length+40)
+      sniffed={mtimeMs,size,version:/^\0*(\d+(?:\.\d+)+)/.exec(text)?.[1]}
+    }
+    return sniffed.version
+  } catch { return undefined }
+}
+const isVersion=v=>typeof v==='string' && /^\d+(?:\.\d+)*/.test(v)
+export function versionAtLeast(version,least) {
+  if(!isVersion(version)) return false
+  const [a,b]=[version,least].map(v=>v.split('.').map(n=>parseInt(n,10)||0))
+  for(let i=0;i<b.length;i++) if((a[i]??0)!==b[i]) return (a[i]??0)>b[i]
+  return true
+}
+
+// What only a helper from 6.3.0 on understands. An older one could take such a field for something
+// else or ignore it. A helper that does not tell its version decides for itself.
+const newHelper='6.3.0'
+function newPart(a) {
+  if(a?.op==='tap') return 'A tap (a dot of ink)'
+  if(a?.op==='shot') return a.zoom!==undefined ? 'zoom' : a.diff==='auto' ? 'diff:"auto"' : undefined
+  if(a?.op==='ui') return a.scope==='panel' ? 'scope:"panel"' : a.region!==undefined ? 'A ui region' : undefined
+}
+function helperLacks(version,actions) {
+  if(!isVersion(version) || versionAtLeast(version,newHelper)) return
+  const [part]=actions.map(newPart).filter(Boolean)
+  return part && part+' needs a native helper >= '+newHelper+', but Slop.exe '+version+' is running. The native helper must be rebuilt to >= '+newHelper+
+    ': release this session, run build.ps1, then start again.'+(part==='diff:"auto"' ? ' Or omit diff.' : '')
+}
+// The same for a macro, as the actions that its steps would turn into. A dot of ink only shows once the
+// drawing is compiled, so that one is found on its way to the helper.
+function macroParts(spec) {
+  const inside=steps=>steps.flatMap(s=>[s,...inside([...s?.body??[],...s?.then??[],...s?.else??[]])])
+  return [{op:'ui',scope:spec.scope,region:spec.uiRegion},{...spec.shot,op:'shot'},...inside(spec.steps??[]).filter(s=>s?.op==='shot')]
 }
 
 function validateApp(name) {
@@ -722,6 +789,8 @@ export class Controller {
       lastDeliveredFullShot:undefined,
       // Each diff baseline that the caller has not seen: the window, then its process and size.
       unseen:new Map(),
+      // The rows of each window that the caller has, for a macro with delta:true.
+      uiSeen:new Map(),
       // Windows where only a visual check confirmed the state. A macro changes this in place.
       visualDepended:new Map()
     }
@@ -812,6 +881,7 @@ export class Controller {
     const initial = await s.ready.promise
     if (!initial || s.stopping) return s.exit.promise
     s.displays=structuredClone(initial.displays)
+    s.helper=helperVersion(proc,initial)
     const info = {session:s.id,displays:initial.displays,idleSeconds:initial.idleSeconds,accessibility:initial.accessibility}
     if (!actions.length) { this.#armIdle(s); return info }
     const r = await this.run(s.id,actions)
@@ -839,6 +909,7 @@ export class Controller {
       let budget=25000
       for(const a of actions) {
         if(a?.op==='stroke' || a?.op==='drag') budget+=(a.ms??(a.op==='drag'?200:250))+(a.gapMs??12)
+        else if(a?.op==='tap') budget+=(a.ms??12)+(a.gapMs??14)
         else if(['settle','activate','reflex'].includes(a?.op) && Number.isInteger(a.ms)) budget+=a.ms
         else if(a?.op==='waitStable') budget+=a.maxMs??stableDefault
         else if(a?.op==='shot' && a.settle===true) budget+=a.maxSettleMs??stableDefault
@@ -1155,6 +1226,8 @@ export class Controller {
     const s=this.#child
     if(!s || s.id!==session)return this.rejectMacro(session,Error('Wrong or expired session.'))
     if(s.stopping)return this.#finishMacro(s,{ok:false,stepsExecuted:0},false)
+    const lacks=spec.backend!=='cdp' && helperLacks(s.helper,macroParts(spec))
+    if(lacks)return this.rejectMacro(session,Object.assign(Error(lacks),{code:'HELPER_OUTDATED'}),options.finish ?? (owned && options.keepSession!==true))
     // A local subgoal or wait may be between native jobs and still own control.
     s.macroRunning=true
     s.macroToken=Symbol('macro')
@@ -1176,7 +1249,7 @@ export class Controller {
       }
       result=await macroMod.executeMacro(this,session,spec,{...options,signal,runLocalSubgoal,
         runBatch:(actions,remaining)=>this.run(session,actions,undefined,{...own,[macroBatch]:remaining}),
-        deferDense:true,lastFrame:currentDelivered(s),lastFullFrame:currentDelivered(s) && currentFull(s),visualDepended:s.visualDepended,unverified:s.macroUnverified || saved?.unverified || options.unverified})
+        deferDense:true,knownShot:this.#knownShot(s),lastFrame:currentDelivered(s),lastFullFrame:currentDelivered(s) && currentFull(s),visualDepended:s.visualDepended,unverified:s.macroUnverified || saved?.unverified || options.unverified})
       // The locks say which window, process and field each unverified input belongs to.
       const locks=result.unverified ? result.locks??[{web:true}] : []
       const held=s.macroUnverified===true ? [{web:true}] : s.macroUnverified || []
@@ -1209,6 +1282,7 @@ export class Controller {
     else if(!currentDelivered(s)) s.lastShot=undefined
     // Something after that shot, such as a scroll, may have ended the older frame.
     if(result.shot?.fullFrame!==result.shot?.frame && result.shot?.fullFrame!==currentFull(s)?.frame) delete result.shot.fullFrame
+    if(result.listing && result.controls && !result.displayReset) macroMod.sinceLast(s.uiSeen,result,result.listing,spec.delta===true && spec.fresh!==true)
     result=await this.#finishMacro(s,result,finish)
     if(options.format==='dense') {
       result.dense=macroMod.formatDenseMacroResult(result)
@@ -1847,20 +1921,29 @@ export class Controller {
     }
   }
 
+  // The whole client image that the caller has, together with every crop of it since. A plain shot of
+  // the same view can then leave out what did not change, if the helper knows how.
+  #knownShot(s) {
+    const full=s.lastDeliveredFullShot
+    if(!full?.area || s.feed.latest || !currentDelivered(s) || ![s.lastShot.frame,s.lastShot.fullFrame].includes(full.frame) || !versionAtLeast(s.helper,newHelper)) return
+    return {window:full.window,pid:full.pid,style:full.style}
+  }
+
   // The latest image is with the caller now. Later crops can only refer to one of a whole view.
   #received(s,shot) {
     const {lastShot,taken}=s
     s.lastDeliveredShot=lastShot
-    if(shot?.data && shot.changed!==false && !shot.cropBounds && shot.window && lastShot && !lastShot.cropped &&
-        lastShot.frame===shot.frame && taken?.frame===shot.frame) s.lastDeliveredFullShot={...lastShot,view:taken.view}
+    if(shot?.data && shot.changed!==false && !shot.cropBounds && !shot.zoom && shot.window && lastShot && !lastShot.cropped &&
+        lastShot.frame===shot.frame && taken?.frame===shot.frame)
+      s.lastDeliveredFullShot={...lastShot,view:taken.view,pid:taken.pid,style:shotStyle(taken.action)}
   }
 
-  // Any shot but a crop or an unchanged view of the same window replaces the whole image, whether the
+  // Any shot but a crop, a zoom or an unchanged view of the same window replaces the whole image, whether the
   // caller gets to see it or not. The helper names the frame that it keeps. Never pass on another one.
   #keepFull(s,shot) {
     const full=s.lastDeliveredFullShot, still=shot.changed===false
     const kept=full && shot.window===full.window && (still && shot.frame===full.frame ||
-      (still || Array.isArray(shot.cropBounds)) && shot.fullFrame===full.frame && (!shot.bounds || viewOf(shot)===full.view))
+      (still || Array.isArray(shot.cropBounds) || shot.zoom===true) && shot.fullFrame===full.frame && (!shot.bounds || viewOf(shot)===full.view))
     if(!kept) s.lastDeliveredFullShot=undefined
     if(shot.fullFrame!==shot.frame && shot.fullFrame!==s.lastDeliveredFullShot?.frame) delete shot.fullFrame
   }
@@ -1899,6 +1982,8 @@ export class Controller {
     try {
       actions=expandBatch(actions,s.displays)
       validate(actions,false)
+      const lacks=helperLacks(s.helper,actions)
+      if(lacks) throw Error(lacks)
       if(taskGuard) actions=actions.map(a=>({...a,...taskGuard}))
       // Objective inputs carry their own native field proof.
       const unchecked=!objective && actions.find(a=>a.op==='key' && a.control===undefined && a.title===undefined && destructiveKey(a.keys))
@@ -1927,6 +2012,7 @@ export class Controller {
           if (a.som || a.mark) throw Error('Numbered marks require a snapshot session.')
           if (a.op==='shot' && a.grid) throw Error('Detach with live stream:false before requesting a grid shot.')
           if (a.op==='shot' && a.diff) throw Error('Detach with live stream:false before using diff:true on shot. A live view already sends changes.')
+          if (a.op==='shot' && a.zoom) throw Error('Detach with live stream:false before using zoom on shot. A live view has no whole shot to zoom into.')
           // The stream has its own clock. Its next frame would not have waited for anything.
           if (a.op==='waitStable' || a.op==='shot' && a.settle)
             throw Error('A live view cannot wait for calm pixels. Detach with live stream:false before using waitStable or settle:true on shot.')
@@ -1952,7 +2038,7 @@ export class Controller {
         // Read-only blocks and a no-op focus must not spend this guard.
         // A framed findVisual checks the same image itself, so it spends it too.
         const first=actions.findIndex(a=>a.window===frameGuard.window &&
-          (['key','text','pasteText','setValue','click','scroll','scrollIntoView','selectItem','drag','stroke','move','menu','picker','use','reflex','moveRel','activate'].includes(a.op) ||
+          (['key','text','pasteText','setValue','click','scroll','scrollIntoView','selectItem','drag','stroke','tap','move','menu','picker','use','reflex','moveRel','activate'].includes(a.op) ||
             (a.op==='findVisual' && a.frame)))
         if(first>=0) {
           if(!actions[first].frame) actions[first]={...actions[first],sourceFrame:frameGuard.frame}
@@ -2038,8 +2124,9 @@ export class Controller {
       /stale screenshot|captured window moved/i.test(r.error)) s.lastDeliveredFullShot=undefined
     if(r.shot?.frame && r.shot.changed!==false) {
       const views=s.unseen.get(r.shot.window) ?? new Map(), view=viewOf(r.shot)
-      s.unseen.set(r.shot.window,views.set(view,r.shot.frame))
-      s.taken={frame:r.shot.frame,view,action:actions.findLast(a=>a.op==='shot')}
+      // A zoom leaves the image alone that the next diff starts from.
+      if(!r.shot.zoom) s.unseen.set(r.shot.window,views.set(view,r.shot.frame))
+      s.taken={frame:r.shot.frame,view,pid:r.shot.pid,action:actions.findLast(a=>a.op==='shot')}
       if(whole) Object.assign(r.shot,{diff:true,diffFallback:'unseen'})
     }
     // Keep only IDs so background activation cannot bypass a known commit
@@ -2055,7 +2142,7 @@ export class Controller {
         if(privateField(c.name)) (s.privateControls??=new Set()).add(c.control)
       }
     }
-    if(r.displayReset){s.unseen.clear();s.commitControls=undefined;s.lookGuard=s.lastShot=s.lastDeliveredShot=s.lastDeliveredFullShot=s.reviewFrame=s.inspection=undefined;s.macroRemainder=undefined}
+    if(r.displayReset){s.unseen.clear();s.uiSeen.clear();s.commitControls=undefined;s.lookGuard=s.lastShot=s.lastDeliveredShot=s.lastDeliveredFullShot=s.reviewFrame=s.inspection=undefined;s.macroRemainder=undefined}
     if(pending.confirmed) {
       if(ack==='enter' && r.completed!==1)
         return {...r,completed:1,error:r.error??'Enter sent. The final result is unconfirmed.'}

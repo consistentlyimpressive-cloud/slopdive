@@ -7,7 +7,7 @@ import {profiles} from './fast-settle.mjs'
 import {chord,changesDocument,destructiveKey} from './plan.mjs'
 import {compileWorkflow} from './workflow.mjs'
 import {privateField,protectedValue as sensitiveField,redactCodes} from './web-surface.mjs'
-import {actionSchema,Controller,maxActions,validate as validateActions} from './controller.mjs'
+import {actionSchema,Controller,maxActions,shotStyle,validate as validateActions} from './controller.mjs'
 import {validateInkStep,compileInk} from './ink.mjs'
 import {appAllowedForCloud,checkVisualPrivacy,chooseCandidate,cloudDecideEnabled,evaluateVisualCheck} from './visual-decide.mjs'
 import {createDecider} from './decide.mjs'
@@ -90,6 +90,8 @@ const checksOf=s=>[s.when?.check??s.when,s.repeat?.until,s.test,...s.checks??[]]
 const reactive=s=>['until','branch'].includes(s?.op)
 const walk=steps=>steps.flatMap(s=>[s,...reactive(s)?walk([...s.body??[],...s.then??[],...s.else??[]]):[]])
 const optionLabel={...label,maxLength:320}
+// "auto" is what a repeated plain shot uses on its own.
+const diffFlag={enum:[true,false,'auto']}
 const coord={...id,minimum:-100000,maximum:100000}, size={...id,maximum:16384}
 const ticks={type:'integer',minimum:-1000,maximum:1000}
 const hold={...id,minimum:10,maximum:5000}
@@ -106,7 +108,7 @@ const operations={
   navigate:{url:{...str,minLength:8,maxLength:2048},newTab:bool,ms:{...id,minimum:500,maximum:30000}},
   shot:{quality:{...id,minimum:40,maximum:95},marks:bool,som:bool,crop:{...str,enum:['client','full']},x:coord,y:coord,w:size,h:size,
     max:{...id,minimum:128,maximum:4096},png:bool,copyToClipboard:bool,grid:bool,settle:bool,settleMs:calm,maxSettleMs:calmMax,minChangeMs:reaction,
-    diff:bool,diffPad:{...id,minimum:0,maximum:300}},
+    diff:diffFlag,diffPad:{...id,minimum:0,maximum:300},zoom:region},
   click:{hold,frame:id,mark,x:coord,y:coord,...selector,intent:label,visual:label,region,
     visualFallback:{...bool,description:'If UIA does not expose the target at all, click its unique on-screen text. Never for a commit.'},button:{...str,enum:['left','right','middle']},count:{...id,maximum:3},double:bool},
   fill:{...selector,value:str,text:str,format,multiline:bool,replace:{...bool,default:true},enter:{...bool,default:false},verify:{...bool,default:true}},
@@ -139,10 +141,11 @@ const operations={
   assert:{...check,checks:{type:'array',minItems:1,maxItems:16,items:condition}},
   until:{test:condition,maxIterations:{...id,maximum:25},body:nested},
   branch:{test:condition,then:nested,else:nested},
-  dismiss:{dialog:optionLabel,target:selector.target,ms}
+  dismiss:{dialog:optionLabel,target:selector.target,ms},
+  tab:{action:{...str,enum:['list','new','switch','close']},url:{...str,minLength:8,maxLength:2048},target:{anyOf:[label,{type:'integer',minimum:0,maximum:1000}]},tabId:label}
 }
 const required={fillForm:['fields'],extract:['target','into'],open:['app'],launch:['app'],window:['window'],navigate:['url'],wait:['ms'],type:['text'],local:['goal'],stroke:['points'],
-  until:['test','maxIterations','body'],branch:['test','then'],dismiss:['dialog','target']}
+  until:['test','maxIterations','body'],branch:['test','then'],dismiss:['dialog','target'],tab:['action']}
 const targets=['name','target','control']
 const groups={ink:[['shapes','draw']],click:[[...targets,'frame','mark','intent','visual']],hover:[[...targets,'mark']],fill:[targets,['value','text']],toggle:[targets,['desired','on','checked']],
   scrollIntoView:[targets],scroll:[['direction','dx','dy']],
@@ -156,21 +159,21 @@ const variants=Object.entries(operations).map(([op,fields])=>{
   return variant
 })
 export const macroSchema=object({
-  window:id,pid:id,titlePattern:label,scope,
+  window:id,pid:id,titlePattern:label,scope:{...str,enum:['page','window','panel']},uiRegion:region,delta:bool,
   steps:{type:'array',minItems:0,maxItems:maxSteps,items:{oneOf:variants}},
   verify:{type:'array',items:object(check,['type','value'])},
   shot:{anyOf:[bool,object(operations.shot)]},dismiss:{type:'array',items:label,maxItems:10},filter:str,includeText:{...bool,default:false},
   allowLocalFara:{...bool,default:true},autoStart:bool,
   fresh:{...bool,description:'Take the first UI scan from the live tree, not from cached rows.'},
   ms:{...ms,default:60000},returnUi:{...bool,default:true},
-  backend:{...str,enum:['desktop','cdp']},headless:bool,persistent:bool,
+  backend:{...str,enum:['desktop','cdp']},headless:bool,persistent:bool,cdpUrl:label,
   vjit:object({name:label,params:{type:'object',additionalProperties:{...label,maxLength:65536}}},['name'])
 },[])
 // The Ghost Lane has one tab of its own Chrome. It has no pixels of a window, no host keyboard
 // and no cloud view, so everything that needs one of those stays on the desktop.
 const webOpen=object({op:{...str,enum:['open']},url:operations.navigate.url,app:label,ms,when:{anyOf:[condition,object({check:condition},['check'])]}},['op'])
-const webOps=new Set(['open','navigate','click','fill','fillForm','select','toggle','scroll','waitFor','wait','waitStable','assert','shot','extract','until','branch','dismiss'])
-const desktopOnly=['repeat','frame','mark','x','y','w','h','region','hold','intent','visual','visualFallback','som','marks','grid','copyToClipboard','diff','diffPad']
+const webOps=new Set(['open','navigate','click','fill','fillForm','select','toggle','scroll','waitFor','wait','waitStable','assert','shot','extract','until','branch','dismiss','tab'])
+const desktopOnly=['repeat','frame','mark','x','y','w','h','region','hold','intent','visual','visualFallback','som','marks','grid','copyToClipboard','diff','diffPad','zoom']
 
 // Generate exact presentations from intent. Never normalize an observed value.
 function displays(x,f) {
@@ -224,7 +227,7 @@ function validate(v,schema,path) {
     }
     invalid(path,'Invalid '+path,'INVALID_FIELD')
   }
-  if(!schema.type && !schema.oneOf) return
+  if(!schema.type && !schema.oneOf && !schema.enum) return
   if(schema.oneOf) {
     schema=schema.oneOf.find(x=>x.properties.op.enum.includes(v?.op))
     if(!schema) invalid(path+'.op','Invalid '+path+'.op','UNKNOWN_OP',
@@ -234,6 +237,7 @@ function validate(v,schema,path) {
     switch(schema?.type){
       case 'integer': return Number.isSafeInteger(v) && v>=(schema.minimum??-Infinity) && v<=(schema.maximum??Infinity)
       case 'boolean': return typeof v==='boolean'
+      case undefined: return schema.enum.includes(v)
       case 'string': return typeof v==='string' && (!schema.minLength || (v.length>=schema.minLength && (schema===pastePayload || path.endsWith('.text') || v.trim()))) &&
         !(v.length>schema.maxLength) && (!schema.enum || schema.enum.includes(v))
       case 'array':
@@ -278,8 +282,10 @@ function distance(a,b) {
 const heldKey=s=>s.op==='key' && s.hold && !s.target && !s.control && !s.name && s.keys && !destructiveKey(s.keys)
 const markCenter=({x,y,w,h})=>({x:x+Math.floor(w/2),y:y+Math.floor(h/2)})
 const drawMs=a=>(a.ms??(a.points?Math.min(250,10*a.points.length):200))+(a.gapMs??12)
+// Every point that a gesture names. A tap has one, a drag has two.
+const pathOf=a=>a.points??(a.op==='tap' ? [[a.x,a.y]] : [[a.x,a.y],[a.toX,a.toY]])
 const inFrame=(a,bounds)=>{
-  const points=a.points??[[a.x,a.y],[a.toX,a.toY]]
+  const points=pathOf(a)
   return points.every(([x,y])=>Number.isInteger(x) && Number.isInteger(y) && x>=0 && y>=0 &&
     x<=100000 && y<=100000 && x<(bounds?.width??Infinity) && y<(bounds?.height??Infinity))
 }
@@ -291,9 +297,10 @@ const picks=s=>s?.op==='click' && !!s.region
 const pixel=s=>s && (s.mark || picks(s) || s.frame && s.op==='click' || s.op==='drag' && s.x!==undefined || heldKey(s) || ['watch','ocr','reflex','findVisual','activate','pageText','moveRel','shot','stroke','ink'].includes(s.op))
 const pairOfNumbers=(b,n)=>Array.isArray(b) && b.length===n && b.every(Number.isFinite)
 /** What later steps need to know of an image. area is the part of the client area that it
- * shows, in client pixels, if the image is known to show that. A diff shows only what changed. */
+ * shows, in client pixels, if the image is known to show that. A diff shows only what changed, a zoom
+ * only what was asked for. */
 export function frameInfo(shot,action) {
-  const {frame,fullFrame,window,width,height,bounds,marks,cropBounds,fullBounds,clientBounds}=shot
+  const {frame,fullFrame,window,width,height,bounds,marks,zoomBounds,cropBounds=zoomBounds,fullBounds,clientBounds}=shot
   // The whole image before a diff, whose points the helper still accepts.
   const older=Number.isSafeInteger(fullFrame) && fullFrame!==frame && {fullFrame}
   // Nothing changed and nothing was sent. Only the caller can still know that older image.
@@ -396,6 +403,11 @@ function checkUrl(url,path) {
     invalid(path+'.url','Expected an HTTP or HTTPS URL without whitespace or control characters','INVALID_STEP')
   try { new URL(url) }
   catch { invalid(path+'.url','Malformed navigation URL','INVALID_STEP') }
+}
+// Only the debugging port of a Chrome on this very machine. It is never told to listen anywhere else.
+function checkCdpUrl(raw) {
+  const [,port]=/^(?:http|ws):\/\/(?:127\.0\.0\.1|localhost|\[::1\]):([1-9]\d{0,4})(?:\/|\/devtools\/(?:browser|page)\/[\w-]+)?$/.exec(raw)??[]
+  if(!(port<=65535)) invalid('macro.cdpUrl','Expected the address of a debugging port on this computer','INVALID_FIELD','Use "http://127.0.0.1:9222", with the port of --remote-debugging-port.')
 }
 function checkWeb(steps,path) {
   const only=(at,what,hint='Use backend:"desktop" for that.')=>invalid(at,what+' is not available with backend:"cdp"','UNSUPPORTED_BACKEND',hint)
@@ -535,7 +547,20 @@ function compileStep(s,i,path='macro.steps['+i+']',inside) {
     checkUrl(s.url,path)
     return s
   }
+  if(s.op==='tab') {
+    const [field]={list:[],new:['url'],switch:['target'],close:['tabId']}[s.action], extra=['url','target','tabId'].find(k=>k in s && k!==field)
+    check(!extra,extra,'tab '+s.action+' takes '+(field??'no other field'))
+    check(s.action!=='switch' || 'target' in s,'target','tab switch needs a target: a tabId, or a part of the title or URL')
+    if(s.url) checkUrl(s.url,path)
+    return s
+  }
   if(s.op==='shot') {
+    if(s.zoom) {
+      const extra=['diff','diffPad','png','copyToClipboard','x','y','w','h'].find(k=>k in s)
+      check(!extra,extra,'zoom shows a part of your last whole shot at full size. Omit '+extra)
+      check((s.crop??'client')==='client','crop','zoom needs a client shot')
+      check(s.zoom[2]>=16 && s.zoom[3]>=16,'zoom','zoom needs an area of at least 16 by 16 pixels')
+    }
     check(!s.som || !(s.grid || s.marks),'som','Use som separately from grid and marks')
     const coords=['x','y','w','h'].filter(k=>k in s)
     check(!coords.length || coords.length===4,'x','Shot requires x, y, w and h together')
@@ -678,11 +703,22 @@ export function compileMacro(spec,options={}) {
     if(every.length>maxSteps) invalid('macro.steps','Expected up to '+maxSteps+' steps with the nested ones')
     if(every.some(s=>s.op==='filePick' && isCommitText(s.trigger))) invalid('macro.steps','Commit forbidden in file picker trigger')
     if(web) {
-      const field=['window','pid','titlePattern'].find(k=>spec[k]!==undefined) ?? (spec.scope==='window' ? 'scope' : undefined)
+      const field=['window','pid','titlePattern','uiRegion'].find(k=>spec[k]!==undefined) ?? (['window','panel'].includes(spec.scope) ? 'scope' : undefined)
       if(field) invalid('macro.'+field,field+' names a desktop window. backend:"cdp" has its own page','UNSUPPORTED_BACKEND','Omit '+field+'.')
       checkWeb(steps,'macro.steps')
       if(spec.verify?.some(v=>v.type==='visual')) invalid('macro.verify','A visual check is not available with backend:"cdp"','UNSUPPORTED_BACKEND')
-    } else for(const field of ['headless','persistent']) if(spec[field]!==undefined) invalid('macro.'+field,field+' needs backend:"cdp"')
+      if(spec.cdpUrl!==undefined) {
+        checkCdpUrl(spec.cdpUrl)
+        const own=['headless','persistent'].find(k=>spec[k]!==undefined)
+        if(own) invalid('macro.'+own,'cdpUrl uses a Chrome that is already running, with its own window and profile. Omit '+own)
+      }
+    } else {
+      for(const field of ['headless','persistent','cdpUrl']) if(spec[field]!==undefined) invalid('macro.'+field,field+' needs backend:"cdp"')
+      const at=steps.findIndex(s=>walk([s]).some(t=>t.op==='tab'))
+      if(at>=0) invalid('macro.steps['+at+'].op','tab needs backend:"cdp"','UNSUPPORTED_BACKEND','On the desktop, click the tab by its label with scope:"window".')
+      if(spec.uiRegion && !(spec.uiRegion[2] && spec.uiRegion[3])) invalid('macro.uiRegion','Expected a region [x,y,w,h] in client pixels')
+      if(spec.uiRegion && spec.scope==='page') invalid('macro.uiRegion','uiRegion reads a part of the window. Use scope "window" or "panel", or omit scope')
+    }
     if(spec.dismiss?.some(isCommitText)) invalid('macro.dismiss','Commit forbidden in dismiss')
     if(spec.autoStart!=null && options.autoStart!=null && spec.autoStart!==options.autoStart)
       invalid('macro.autoStart','Conflicting autoStart options')
@@ -885,8 +921,8 @@ const titleMatches=(pattern,w)=>(titled(w) ? [w.title] : ['',w.app,w.contentApp]
 const browserApp=/^(?:chrome|msedge|msedgewebview2|firefox|brave|opera|vivaldi|chromium|arc|iexplore|librewolf|waterfox|zen|thorium|tor|palemoon|seamonkey|duckduckgo|comet|dia|atlas|electron)$/
 const webClass=/^(?:chrome_|cef|mozilla|ieframe|internet explorer|webview)/i
 const nativeApp=w=>!!processName(w) && !browserApp.test(processName(w)) && !webClass.test(w.className??'')
-// Only a scan that saw the whole window can show that something is not there.
-const cut=view=>!!(view.changed || view.timedOut || view.visibleCut || view.partial && view.visibleCut===undefined)
+// Only a scan that saw the whole window can show that something is not there. One pane or region cannot.
+const cut=view=>!!(view.changed || view.pruned || view.timedOut || view.visibleCut || view.partial && view.visibleCut===undefined)
 // Weaker than cut: rows that are only offscreen, or in a frame that cannot be read, are missing
 // too. What is seen counts, but what is not seen proves nothing.
 const incomplete=view=>!!(cut(view) || view.partial || view.offscreenCut)
@@ -901,7 +937,7 @@ function sameNumber(win,view,c,expected,actual) {
     !protectedValue(c) && !sensitiveField(c) && !/\b(?:code|card|expiry|zip|postal|phone|account|serial)\b/i.test(titleOf(c))
 }
 const namesCommit=view=>view.controls.some(c=>isCommitText(c.name))
-const inputOps=new Set(['click','hover','key','text','pasteText','setValue','selectItem','drag','stroke','scroll','activate','reflex','moveRel'])
+const inputOps=new Set(['click','hover','key','text','pasteText','setValue','selectItem','drag','stroke','tap','scroll','activate','reflex','moveRel'])
 // A failure returns at most this many rows. An inspection returns up to 250.
 const failureLimit=48
 // The text went in unchanged: it is the whole value, or the old value with
@@ -924,6 +960,8 @@ function readsAs(line,label,whole=false) {
   return false
 }
 
+// What a step returns that has already added itself to stepsExecuted.
+const counted=Symbol('counted')
 const halted=(code,message)=>Object.assign(Error(message),{code,halted:true})
 // The loop and the branch, for windows and for web pages alike. A model that cannot tell
 // is no answer, so nothing more runs on it.
@@ -1057,6 +1095,11 @@ function findDialog(rows,wanted,title) {
   requireThat(anchors.every(c=>c===anchors[0] || beside(anchors[0],c)),'Ambiguous dialog '+wanted)
   return {texts:anchors}
 }
+// Whether a row lies in a dialog that is open in this view. The window itself is no dialog.
+function inDialog(rows,title) {
+  const open=rows.filter(c=>isDialog(c) && !c.offscreen && !(c.type==='Window' && norm(c.name)===norm(title))).map(boxOf).filter(b=>b?.w>0 && b.h>0)
+  return c=>open.some(b=>holds(b,c))
+}
 // The one control of a dialog with a wanted label. The first label that is there wins.
 function dialogTarget(rows,s,belongs) {
   for(const target of [s.target].flat()) {
@@ -1178,14 +1221,14 @@ export async function executeMacro(controller, session, spec, options = {}) {
   function learn(s,c) {
     if(options.jit && !trail.length && !s.reported && ['click','fill','toggle','select'].includes(s.op) && typeof s.target==='string' && c.automationId &&
       norm(c.name)===norm(s.target) && !protectedValue(c) && !privateField(titleOf(c)))
-      evidence.push({step:index,type:c.type,automationId:c.automationId,scope:owner.scope??spec.scope??'page',label:s.target})
+      evidence.push({step:index,type:c.type,automationId:c.automationId,scope:scopeOf(),label:s.target})
   }
   // Only a replay, only for a label that no control has any more, and never for a commit.
   function heal(s) {
     if(trail.length || incomplete(ui) || ui.brief || typeof s.target!=='string' || isCommitText(s.target)) return
     const hint=hints.find(b=>b.step===index && norm(b.label)===norm(s.target))
     // Every row counts, as a rival that is offscreen or disabled still makes the ID ambiguous.
-    const hit=hint && healBinding(hint,ui.controls,{scope:owner.scope??spec.scope??'page',partial:!!ui.partial})
+    const hit=hint && healBinding(hint,ui.controls,{scope:scopeOf(),partial:!!ui.partial})
     // What the control is called now decides what it is, not what it was called back then.
     if(!hit || !live(hit) || [hit.name,titleOf(hit)].some(isCommitText) || protectedValue(hit) || privateField(titleOf(hit)) ||
       !score(hit,{...s,target:titleOf(hit)},live,owner)) return
@@ -1207,6 +1250,11 @@ export async function executeMacro(controller, session, spec, options = {}) {
   // event. Every scan is live, except one that only inspects or suggests a target.
   const supportsFresh=controller.supportsV43!==false && !!actionSchema.properties.fresh
   let bypassMirror=spec?.fresh===true && supportsFresh
+  // A scope of one pane and a region belong to the window that this macro starts with. A dialog that
+  // opens is read whole.
+  let narrowed
+  const narrow=win=>(spec.scope==='panel' || !!spec.uiRegion) && !win.scope && !win.parent && win.className!=='#32770' && win.window===(narrowed??=win.window)
+  const scopeOf=(win=owner)=>win.scope??(narrow(win) ? spec.scope??'window' : spec.scope==='panel' ? 'window' : spec.scope??'page')
   let owner,ui,client,host,signal,deadline,index,bindingIndex,dirty=false,resetPending=false,writeBarrier=0,inputs=0,inputsAt=0
   // The windows of this process right before the first input of a step. Only listed if a
   // later step could continue in a popup that this input opens.
@@ -1335,7 +1383,8 @@ export async function executeMacro(controller, session, spec, options = {}) {
     return checked(r,1)
   }
   const scanOptions=(win,fresh=bypassMirror)=>({
-    ...(supportsScope && win.window===owner.window && win.className!=='#32770' && {scope:win.scope??spec.scope??'page'}),
+    ...(supportsScope && win.window===owner.window && win.className!=='#32770' && {scope:scopeOf(win)}),
+    ...(win.window===owner.window && narrow(win) && spec.uiRegion && {region:spec.uiRegion}),
     ...(!win.address && includeText && controller.supportsV43!==false && controller.supportsIncludeText!==false &&
       actionSchema.properties.includeText && {includeText:true}),
     ...(fresh && {fresh:true})
@@ -1418,7 +1467,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       requireThat(titleMatches(win.pattern,win),'Window title does not match titlePattern')
       delete win.pattern
     }
-    const result={...view,pid:st.pid,title:win.title}
+    const result={...view,pid:st.pid,title:win.title,...(win===owner && narrow(win) && {pruned:true})}
     result.native=nativeApp(win) && !webDocument(win,result)
     // A cut view can miss a rival, so it names nothing. A rival that it does show still counts.
     const found=result.native && claimLabels(result.controls)
@@ -1470,7 +1519,8 @@ export async function executeMacro(controller, session, spec, options = {}) {
     const timeoutMs=Math.min(profiles[profile].timeoutMs,Math.max(1,Math.floor(until-now())))
     let r
     try {
-      r=await native({op:'settle',window:win.window,quietMs,ms:timeoutMs,limit:500,...scanOptions(win,bypassMirror || fresh && supportsFresh)})
+      // The helper settles a page or a window. Watch one pane or region with the scans below.
+      r=win.window===owner.window && narrow(win) ? undefined : await native({op:'settle',window:win.window,quietMs,ms:timeoutMs,limit:500,...scanOptions(win,bypassMirror || fresh && supportsFresh)})
     } catch(e) {
       guard()
       if(!/Window focus or popup changed|Popup changed/.test(e.message)) throw e
@@ -1775,7 +1825,8 @@ export async function executeMacro(controller, session, spec, options = {}) {
       if(!ties.length && (s.op==='fill' || insertion(s)) && pool.some(c=>live(c) && !secret(c) &&
         (!s.target || norm(c.name)===norm(s.target)) && !editable(c,owner)))
         throw Object.assign(Error('EDITOR_UNSUPPORTED: target is not a verified writable editor'),{code:'EDITOR_UNSUPPORTED'})
-      if(!ties.length && (owner.scope??spec.scope??'page')==='page' && !nativeApp(owner))
+      if(!ties.length && ui.pruned) out.hint='This view covers only '+(spec.uiRegion ? 'uiRegion' : 'the pane with the focus')+'. Retry with scope:"window" for the whole window.'
+      else if(!ties.length && scopeOf()==='page' && !nativeApp(owner))
         out.hint='scope:"page" walks only the web document and skips browser tabs/toolbar; retry with scope:"window" for browser chrome.'
       throw Error((ties.length?'Ambiguous':'Missing')+' UIA target '+(s.target??s.control))
     }
@@ -1985,6 +2036,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     const common={window:owner.window,frame,...(s.button && {button:s.button}),...(s.ms && {ms:s.ms}),
       ...(s.gapMs!==undefined && {gapMs:s.gapMs}),...(blind() && {requireActive:true})}
     if(s.points) return {op:'stroke',...common,points:s.points}
+    if(s.tap) return {op:'tap',...common,x:s.x,y:s.y}
     return {op:'drag',...common,x:s.x,y:s.y,toX:s.x+(s.dx??0),toY:s.y+(s.dy??0)}
   }
   // Only a completed prefix counts. A drag produces no result row. Ink has
@@ -2033,7 +2085,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       // On a popup, with a scoped lock or in a replay, inspect each path immediately
       // before sending it. Earlier paths can change the next line.
       for(const [i,a] of actions.entries()) {
-        const ends=a.points?[a.points[0],a.points.at(-1)]:[[a.x,a.y],[a.toX,a.toY]]
+        const path=pathOf(a), ends=path.length>1 ? [path[0],path.at(-1)] : path
         if(replayed) await clearPlaces(frame,ends,{drawing:true})
         else await clearEnds(frame,...ends.map(([,y])=>y))
         await drawPacket([a],ink,i,actions.length)
@@ -3033,7 +3085,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     await delay(s.newTab?120:60,undefined,{signal})
     await submitAddress(s.url)
     // A window scope used to open the browser ends at navigation.
-    owner.scope=owner.opened ? 'page' : spec.scope??'page'
+    owner.scope=owner.opened || spec.scope==='panel' ? 'page' : spec.scope??'page'
     owner.title=undefined
     dirty=true
     await delay(250,undefined,{signal})
@@ -3375,14 +3427,20 @@ export async function executeMacro(controller, session, spec, options = {}) {
     if(s.op==='ink') out.inkCompleted=0
     if(depended()) requireThat(!opaquePress(s),'A visual check cannot authorize an opaque press')
     if(s.op==='shot') {
-      const {x,y,w,h,png,max=png?undefined:1024,copyToClipboard}=s
+      const {x,y,w,h,png,zoom,max=png || zoom?undefined:1024,copyToClipboard}=s
+      // The caller has a whole image of this view, so send only what changed since. A later step of
+      // this macro could mean a place in the image that is still to come, so that one stays whole.
+      const base=options.knownShot, auto=s.diff===undefined && !!base && !vjit && !zoom && !png && !copyToClipboard && x===undefined &&
+        (s.crop??'client')==='client' && base.window===window && (base.pid==null || !owner.pid || base.pid===owner.pid) && base.style===shotStyle({...s,max}) &&
+        !!steps && !trail.length && !steps.slice(index+1).some(t=>reactive(t) || pixel(t) && t.op!=='shot')
+      const diff=auto ? 'auto' : s.diff
       const calm=s.settle ? stillFor(s,'settleMs','maxSettleMs') : {}
       const owed=settleOwed
       settleOwed=ui=undefined
       dirty=false
-      const take=(whole=false)=>run({op:'shot',...(s.settle && {settle:true,...calm}),...(x===undefined ? {window,crop:s.crop??'client'} : {x,y,w,h}),
+      const take=(whole=false)=>run({op:'shot',...(s.settle && {settle:true,...calm}),...(x===undefined ? {window,crop:s.crop??'client'} : {x,y,w,h}),...(zoom && {zoom}),
         ...(max && {max}),...(png && {png}),...(copyToClipboard && {copyToClipboard}),...(s.grid && {grid:true}),...(s.marks && {marks:true}),...(s.som && {som:true}),...(s.quality && {quality:s.quality}),
-        ...(s.diff && !whole && {diff:true,...(s.diffPad!==undefined && {diffPad:s.diffPad})})})
+        ...(diff!==undefined && diff!==false && !whole && {diff,...(s.diffPad!==undefined && {diffPad:s.diffPad})})})
       let r
       try { r=await take() }
       catch(e) { guard(); if(!owed || resetPending || e.code==='DISPLAY_RESET') throw e }
@@ -3400,15 +3458,20 @@ export async function executeMacro(controller, session, spec, options = {}) {
       }
       requireThat(r.shot,'Missing screenshot')
       // Nothing changed since an image that has no numbers, or whose numbers are gone. Then the
-      // answer names no mark that a later step could use, so take a whole numbered image.
-      if(r.shot.changed===false && s.diff && s.som && !(lastFrame?.frame===r.shot.frame && lastFrame.marks?.length)) {
+      // answer names no mark that a later step could use, so take a whole numbered image. A crop
+      // that nobody asked for would also end the numbers outside of it.
+      // An image without a single mark has its numbers too: none. That is only worth another try if
+      // a later step of this macro needs one.
+      const marks=lastFrame?.frame===r.shot.frame ? lastFrame.marks : undefined
+      const numbered=Array.isArray(marks) && (marks.length>0 || !walk(steps?.slice(index+1)??[]).some(t=>t.mark || picks(t)))
+      if(diff && s.som && (r.shot.changed===false ? !numbered : diff==='auto' && r.shot.cropBounds)) {
         r=await take(true)
         requireThat(r.shot?.data,'Missing screenshot')
         r.shot={...r.shot,diff:true,diffFallback:'annotate'}
       }
       if(r.shot.changed===false) {
         // No image comes with this answer. The one that it confirms may still be waiting here.
-        requireThat(s.diff && r.shot.frame,'Missing screenshot')
+        requireThat(diff && r.shot.frame,'Missing screenshot')
         if(!out.shot?.data || out.shot.frame!==r.shot.frame) { delete out.marks; out.shot=r.shot }
         else if(r.shot.fullFrame===undefined) delete out.shot.fullFrame
         return
@@ -3431,10 +3494,23 @@ export async function executeMacro(controller, session, spec, options = {}) {
       if(s.mark || picks(s) || s.op==='drag' || s.op==='stroke' || s.op==='ink') {
         if(picks(s) && (!ui || dirty)) await scan()
         await (picks(s) ? pickMark(s) : s.mark ? marked(s) : draw(s,steps))
-        if(s.op==='ink') delete out.inkCompleted
+        if(s.op==='ink') {
+          // The helper has confirmed every path, so the step is done, whatever becomes of the pause.
+          out.stepsExecuted++
+          // Let the app take the last pen-up before a click elsewhere, or it joins the two.
+          if(after?.op==='click') try { await run({op:'wait',ms:Math.max(s.gapMs??14,18)}) }
+          catch(e) {
+            out.phase='afterBatch'
+            // This count is that of the pause, not of the drawing.
+            delete out.completed
+            if(e.response) e.response={...e.response,completed:undefined}
+            throw e
+          }
+          delete out.inkCompleted
+        }
         ui=undefined
         dirty=false
-        return
+        return s.op==='ink' ? counted : undefined
       }
       const {when,repeat,...action}=panel(s) ? panelRead(s,window) : s
       if(s.op==='key') {
@@ -3710,8 +3786,8 @@ export async function executeMacro(controller, session, spec, options = {}) {
           }
           if(reactive(s)) break // The steps inside have counted and settled on their own.
           if(dispatched) lastInput=steps[index]
-          if(done!==false) out.stepsExecuted++
-          else aliases.length=previous
+          if(done===false) aliases.length=previous
+          else if(done!==counted) out.stepsExecuted++
           if(!s.repeat) break
           if(!ui || dirty) {
             await settle('click',owner,deadline,true)
@@ -3975,7 +4051,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       !(compiled.steps[index].op==='local' && lastInput)) {
       out.resumeId=crypto.randomUUID()
       Object.defineProperty(out,'remainingSteps',{value:spec.steps.slice(index)})
-      Object.defineProperty(out,'resumeOwner',{value:{window:owner.window,pid:owner.pid,scope:owner.scope??spec.scope??'page'}})
+      Object.defineProperty(out,'resumeOwner',{value:{window:owner.window,pid:owner.pid,scope:scopeOf()}})
       out.remaining=out.remainingSteps.map(({op})=>op)
       out.unverified=locks.length>0
     }
@@ -4026,41 +4102,45 @@ export async function executeMacro(controller, session, spec, options = {}) {
     out.elapsedMs=Math.round(now()-start)
     if(ui) {
       out.title=ui.title
-      out.scope=owner.scope??spec.scope??'page'
+      out.scope=ui.pruned && ui.scope || scopeOf()
       out.partial=dirty || !!ui.partial
       // Say how many rows there are even if the caller asked for none.
       if(!dirty) out.total=ui.controls.length
       if((spec.returnUi!==false || !out.ok) && !dirty) {
-        let textCount=0, offscreenCount=0, previous
         const source=options.format==='dense'?pairText(ui.controls):ui.controls
         // Reserve passive rows for complete pairs without changing document order.
         const reserved=new Set(source.filter(c=>c.paired && matchesFilter(c)).slice(0,15))
-        textCount=reserved.size
-        const list=source.filter(c=>{
-          if(secret(c) || !matchesFilter(c)) return false
-          if(reserved.has(c)) return !c.offscreen || ++offscreenCount<=(spec.includeText?220:60)
-          if(filterRe) {
-            if(c.offscreen && ++offscreenCount>(spec.includeText?220:60)) return false
-            return spec.includeText || c.type!=='Text' || ++textCount<=15
-          }
-          if(spec.includeText===true) {
-            const name=c.name?.trim()
-            if(!name || (previous?.type===c.type && previous?.name===name)) return false
-            if(c.offscreen) {
-              if(c.type!=='Text' && !interactiveTypes.has(c.type) &&
-                (!compactTypes.has(c.type) || ['Document','Window','Dialog'].includes(c.type))) return false
-              if(++offscreenCount>220) return false
+        const worth=offscreen=>{
+          let textCount=reserved.size, offscreenCount=0, previous
+          return source.filter(c=>{
+            if(secret(c) || !matchesFilter(c)) return false
+            if(reserved.has(c)) return !c.offscreen || ++offscreenCount<=offscreen
+            if(filterRe) {
+              if(c.offscreen && ++offscreenCount>offscreen) return false
+              return spec.includeText || c.type!=='Text' || ++textCount<=15
             }
-            previous={type:c.type,name}
-            return true
-          }
-          if(c.offscreen) return compactTypes.has(c.type) && !['Document','Window','Dialog'].includes(c.type) &&
-            (c.name??'').trim().length>0 && c.enabled!==false && !c.disabled && ++offscreenCount<=60
-          if(compactTypes.has(c.type)) return true
-          return c.type==='Text' && (c.name??'').length<=64 && ++textCount<=15
-        })
-        const keep=new Set(list.filter(c=>!reserved.has(c)).slice(0,250-reserved.size))
-        out.controls=(out.ok ? list.filter(c=>reserved.has(c) || keep.has(c)).slice(0,250) : failureRows(list)).map(c=>{
+            if(spec.includeText===true) {
+              const name=c.name?.trim()
+              if(!name || (previous?.type===c.type && previous?.name===name)) return false
+              if(c.offscreen) {
+                if(c.type!=='Text' && !interactiveTypes.has(c.type) &&
+                  (!compactTypes.has(c.type) || ['Document','Window','Dialog'].includes(c.type))) return false
+                if(++offscreenCount>offscreen) return false
+              }
+              previous={type:c.type,name}
+              return true
+            }
+            if(c.offscreen) return compactTypes.has(c.type) && !['Document','Window','Dialog'].includes(c.type) &&
+              (c.name??'').trim().length>0 && c.enabled!==false && !c.disabled && ++offscreenCount<=offscreen
+            if(compactTypes.has(c.type)) return true
+            return c.type==='Text' && (c.name??'').length<=64 && ++textCount<=15
+          })
+        }
+        // A look at everything lists only so many rows. What changed since the last one is sought in all of them.
+        const offscreen=spec.includeText?220:60, list=worth(offscreen), short=new Set(list), long=new Set(worth(Infinity))
+        const every=source.filter(c=>short.has(c) || long.has(c)), top=inDialog(ui.controls,ui.title)
+        const shown=out.ok ? fitRows(every.filter(c=>short.has(c) || c.focused).map(c=>({c,first:reserved.has(c),top:top(c)}))).map(r=>r.c) : failureRows(list)
+        const rowOf=new Map(every.map(c=>{
           const row={enabled:c.enabled??true}
           for(const k of ['control','type','name','label','toggle','selected','value','offscreen','focused','writable','readOnly','disabled','multiline','truncated','valueCut'])
             if(c[k]!==undefined) row[k]=c[k]
@@ -4069,8 +4149,13 @@ export async function executeMacro(controller, session, spec, options = {}) {
           if(row.label) row.label=redactCodes(row.label)
           if(row.type==='Text' && typeof row.name==='string') row.name=row.name.trim()
           if(c.rect) row.rect=c.rect
-          return row
-        })
+          return [c,row]
+        }))
+        out.controls=shown.map(c=>rowOf.get(c))
+        // The controller knows which of these rows its caller already has.
+        Object.defineProperty(out,'listing',{value:{key:[owner.window,owner.pid,out.scope,spec.uiRegion].join(' '),how:JSON.stringify([spec.filter,!!spec.includeText,options.format]),
+          present:incomplete(ui) ? undefined : new Set(ui.controls.map(c=>c.control)),
+          all:[...rowOf.values()],top:new Set(every.filter(top).map(c=>rowOf.get(c))),offscreen}})
       }
     }
   }
@@ -4083,7 +4168,10 @@ export async function executeMacro(controller, session, spec, options = {}) {
 
 // ---------------------------------------------------------------- Ghost Lane
 
-// One Chrome per retained session: {ready,open,headless,persistent,docGen}. It closes with the session.
+// One Chrome per retained session: {ready,open,headless,persistent,cdpUrl,docGen}. It closes with the
+// session. With a cdpUrl it is the Chrome of a person, and the session only lets go of it. rows holds
+// what the caller has of each document, and base how the last snapshot of one was listed for the caller,
+// or null if only the engine saw it. relist means that the active tab has changed since the last listing.
 const browsers=new Map()
 // Close the Chrome of a session. The session keeps its entry until Chrome has exited and its
 // profile is gone, so a cleanup that fell short is reported and a second call tries it again.
@@ -4100,7 +4188,7 @@ export function closeCdpSession(session,{ms=12000}={}) {
       catch { return true } // It never started, so nothing is left of it.
       const r=await browser?.close?.()
       // Without an open page there may be no process and no profile to report on.
-      const clean=r?.exited===true && (r.profileRemoved===true || r.persistent===true) ||
+      const clean=r?.exited===true && (r.profileRemoved===true || r.persistent===true) || r?.attached===true && r.ok!==false ||
         !entry.open && !entry.left && (!r || r.ok!==false && r.exited===undefined && r.profileRemoved===undefined)
       if(!clean) left={exited:r?.exited===true,profileRemoved:r?.profileRemoved===true,...(r?.persistent===true && {persistent:true})}
       return clean
@@ -4142,6 +4230,10 @@ async function executeWebMacro(session,spec,options={}) {
   // The input of the current step. asked: it called Chrome for one. attempted: it may have gone
   // out. uncertain: nobody knows what it did. Kept here, as an abort reason can be any value.
   let sent={}
+  // How this macro lists rows. A final picture is the answer, so the page is only named with it.
+  const how=()=>JSON.stringify([spec.filter,!!spec.includeText,options.format])
+  const pictured=()=>compiled?.steps.at(-1)?.op==='shot' && !compiled.filterRe && !spec.verify?.length
+  let news=false
   const supplied=suppliedValues(spec)
   function safeError(message,labels) {
     for(const c of view?.controls??[]) if(c.value && privateField(titleOf(c))) privateValues.add(c.value)
@@ -4160,10 +4252,13 @@ async function executeWebMacro(session,spec,options={}) {
   async function attach() {
     entry=browsers.get(session)
     const headless=spec.headless??entry?.headless??true
-    const persistent=spec.persistent??entry?.persistent??(options.env??process.env).SLOP_CDP_PERSISTENT==='1'
+    const cdpUrl=spec.cdpUrl??(spec.headless===undefined && spec.persistent===undefined ? entry?.cdpUrl : undefined)
+    const persistent=!cdpUrl && (spec.persistent??entry?.persistent??(options.env??process.env).SLOP_CDP_PERSISTENT==='1')
     // The logins of a profile come with its Chrome, so the other kind of profile is another Chrome.
-    const swap=!!entry && entry.persistent!==persistent
-    if(swap && entry.open && !['open','navigate'].includes(compiled.steps[0]?.op))
+    const swap=!!entry && (entry.persistent!==persistent || entry.cdpUrl!==cdpUrl), first=['open','navigate'].includes(compiled.steps[0]?.op)
+    if(swap && entry.open && !first && entry.cdpUrl!==cdpUrl)
+      throw Object.assign(Error('This session has a page in another Chrome'),{code:'CDP_PROFILE',hint:'Start with an open step to change to the other Chrome, or use a new session.'})
+    if(swap && entry.open && !first)
       throw Object.assign(Error('The page of this session has persistent:'+entry.persistent),{code:'CDP_PROFILE',hint:'Start with {"op":"open","url":"https://..."} to change the profile, or omit persistent.'})
     // An old Chrome that did not go away comes first. Forgetting it here would leave it behind.
     if(swap || entry?.closing || entry?.left) {
@@ -4172,7 +4267,7 @@ async function executeWebMacro(session,spec,options={}) {
       entry=undefined
     }
     if(!entry) {
-      entry={open:false,headless,persistent}
+      entry={open:false,headless,persistent,...(cdpUrl && {cdpUrl}),rows:new Map(),base:new Map(),relist:false}
       const create=async()=>{
         const wanted={headless,...(persistent && {persistent})}
         if(options.cdpFactory) return options.cdpFactory(wanted)
@@ -4189,31 +4284,41 @@ async function executeWebMacro(session,spec,options={}) {
     catch(e) { if(browsers.get(session)===entry) browsers.delete(session); throw e }
     requireThat(browser,'backend:"cdp" has no browser')
   }
+  // The caller sees another tab now. Coming back to one starts with all of its rows again.
+  function relist() {
+    entry.rows.clear()
+    entry.relist=true
+  }
   async function use(method,...args) {
     guard()
     let r
     try { r=await browser[method](...args) }
     catch(e) {
       // After a crash the next open or navigate starts a new one.
-      if(['closed','crashed','not_open'].includes(e?.code)) entry.open=false
+      if(['closed','crashed','not_open'].includes(e?.code) && !/^The tab was closed/.test(e.message)) entry.open=false
+      if(/switchTab|listTabs/.test(e?.message)) e.hint??='Use {"op":"tab","action":"list"}, then action "switch" with a tabId.'
       throw e
     }
     for(const k of ['dialogs','popups']) if(Array.isArray(r?.[k])) (out[k]??=[]).push(...r[k].slice(0,8))
     if(r?.ok===false || r?.error) throw Object.assign(Error(r.error || 'Chrome '+(r.uncertain ? 'could not confirm ' : 'refused ')+method),
       Object.fromEntries(['code','attempted','uncertain','options'].filter(k=>r[k]!==undefined).map(k=>[k,r[k]])))
+    const tab=r?.tabId??r?.pageId??entry.tab
+    if(entry.tab!==undefined && tab!==entry.tab) relist()
+    entry.tab=tab
     onDocument(r?.docGen)
     return r??{}
   }
   // docGen counts the documents of the tab. Only a later one proves that the fields of an older
   // one are gone. A move to a #fragment, a failed load or an answer without it proves nothing.
+  // Neither does a document in another tab. Once there was a change of tabs, each lock names its own.
   function onDocument(gen) {
     if(!Number.isInteger(gen)) return
     entry.docGen=gen
-    locks=locks.filter(l=>!(gen>l.docGen))
+    locks=locks.filter(l=>!(gen>l.docGen && (l.tab===undefined || l.tab===entry.tab)))
   }
   // Chrome refuses these before it sends anything, unless it says otherwise.
   const unsent=new Set(['disabled','covered','hidden','not_found','ambiguous','stale','readonly','unsupported','blocked_url','invalid','inexact','commit_unauthorized',
-    'uninspectable','focus','not_open','no_browser','PROFILE_IN_USE'])
+    'uninspectable','focus','not_open','no_browser','PROFILE_IN_USE','attach','last_tab'])
   // Run one input and note whether it may have gone out. An error that does not say so, such as
   // an abort or a lost connection, leaves that open. Never send such an input again.
   async function deliver(work) {
@@ -4242,17 +4347,24 @@ async function executeWebMacro(session,spec,options={}) {
   const aim=(c,allowCommit=false)=>({control:c.control,...(Number.isInteger(c.docGen) && {docGen:c.docGen}),...(c.role && {role:c.role}),
     // A name with a redacted part is not the one that the page has.
     ...(c.name && !c.name.includes(redacted) && {target:c.name}),...(c.name && {exactLabel:c.name}),allowCommit})
-  async function goTo(url,ms) {
-    const headless=spec.headless??entry.headless, timeoutMs=left(ms??20000)
+  const parkLocks=()=>{ locks=locks.map(l=>l.tab ? l : {...l,tab:entry.tab??'unknown'}) }
+  async function goTo(url,ms,opens,newTab) {
+    const headless=spec.headless??entry.headless, timeoutMs=left(ms??20000), {cdpUrl}=entry
     const fresh=!entry.open || headless!==entry.headless
     if(!fresh && !url) return
+    // Never replace the page of a person. Only navigate does that, and not with newTab. A Chrome that
+    // starts here has no other page yet, so its first tab is the new one.
+    if(!fresh && (newTab || cdpUrl && opens)) return tabs({action:'new',url,ms})
     const r=await deliver(async()=>{
       if(!fresh) return use('navigate',url,{waitUntil:'domcontentloaded',timeoutMs,signal})
       entry.open=false
-      // Another Chrome has no page of the old one, whatever its own count says.
-      const r=await use('open',{url:url??'about:blank',headless,timeoutMs,signal})
+      // Another Chrome has no page of the old one, whatever its own count says. The pages of a Chrome
+      // that runs on its own are all still there.
+      if(cdpUrl) parkLocks()
+      // Without a url, a Chrome that runs already stays on the page that it shows.
+      const r=await use('open',cdpUrl ? {cdpUrl,...(url && {url}),timeoutMs,signal} : {url:url??'about:blank',headless,timeoutMs,signal})
       Object.assign(entry,{open:true,headless})
-      if(r.sameDocument!==true) locks=[]
+      if(!cdpUrl && r.sameDocument!==true) locks=[]
       return r
     })
     moved=acted=true
@@ -4264,16 +4376,22 @@ async function executeWebMacro(session,spec,options={}) {
     try { return await browser.waitFor({settleMs,ms:left(ms),signal}) }
     catch(e) { guard(); if(e?.code!=='timeout') throw e; return {settled:false} }
   }
-  async function look() {
+  // told is the last look of a macro with delta:true. Its answer goes to the caller, so Chrome may leave
+  // out what the caller has. That only holds if nobody else has looked at this document in between.
+  async function look(told) {
     guard()
     if(!entry.open) throw Object.assign(Error('No page is open in this session'),{code:'CDP_NO_PAGE',hint:'Start with {"op":"open","url":"https://..."}.'})
     if(moved) await rest(80,1000)
     moved=false
-    const r=await use('snapshot',{includeText:true,limit:500,signal})
+    const all=spec.fresh===true || !!compiled.filterRe || entry.relist || entry.base.has(entry.docGen) && entry.base.get(entry.docGen)!==told
+    const r=await use('snapshot',{includeText:true,limit:500,...(told && {delta:true,fresh:all}),signal})
     // cut: something is missing, and that includes the frames of other sites. blind: something
     // of the page itself is missing.
     const blind=!!(r.omitted || r.textCut || r.offscreenCut || r.partial && !r.foreignFrames), docGen=Number.isInteger(r.docGen) ? r.docGen : undefined
+    entry.base.set(docGen,null)
+    if(entry.base.size>64) entry.base.delete(entry.base.keys().next().value)
     view={title:String(r.title??''),url:barePage(r.url),docGen,text:String(r.text??''),partial:!!r.partial,blind,cut:blind || !!(r.partial || r.foreignFrames),
+      ...(told && r.delta===true && {delta:{unchanged:r.unchangedCount??0,removed:r.removedCount??0,total:r.totalCount??r.controls?.length}}),
       controls:(r.controls??[]).map(c=>({...webRow(c),docGen}))}
     return view
   }
@@ -4339,7 +4457,7 @@ async function executeWebMacro(session,spec,options={}) {
   }
   // Two fields can share a name, so only a reading of the very control settles its lock.
   const holdLock=c=>{
-    const lock={id:randomUUID(),cdp:true,web:true,docGen:c.docGen??entry.docGen,control:c.control,name:titleOf(c)}
+    const lock={id:randomUUID(),cdp:true,web:true,docGen:c.docGen??entry.docGen,...(entry.tab && {tab:entry.tab}),control:c.control,name:titleOf(c)}
     locks.push(lock)
     return lock
   }
@@ -4622,9 +4740,31 @@ async function executeWebMacro(session,spec,options={}) {
       return variables.get(key)
     })
   }
+  const showTab=({tabId,title,url,active})=>({tabId,title:redactCodes(String(title??'')),url:barePage(url),...(active && {active})})
+  async function tabs(s) {
+    if(s.action==='list') {
+      const list=await use('listTabs',{timeoutMs:left(5000),signal})
+      out.tabs=(Array.isArray(list) ? list : list.tabs??[]).slice(0,30).map(showTab)
+      return
+    }
+    parkLocks()
+    const rest={timeoutMs:left(s.ms??20000),signal}
+    let r
+    try {
+      r=await deliver(()=>s.action==='new' ? use('newTab',s.url??'about:blank',rest) :
+        s.action==='switch' ? use('switchTab',s.target,rest) : use('closeTab',s.tabId,rest))
+    } catch(e) {
+      if(sent.attempted) relist() // Nobody knows which tab is the active one now.
+      throw e
+    }
+    if(r.closed) locks=locks.filter(l=>l.tab!==r.closed)
+    out.tab=showTab(r)
+    entry.open=acted=true
+  }
   async function step(s,path) {
     switch(s.op) {
-      case 'open': case 'navigate': return goTo(s.url,s.ms)
+      case 'open': case 'navigate': return goTo(s.url,s.ms,s.op==='open',s.newTab===true)
+      case 'tab': return tabs(s)
       case 'until': case 'branch':
         return (s.op==='until' ? runUntil : runBranch)(s,{...flow,inside:(name,steps,after,n)=>runBlock(steps,path+'.'+name,n)})
       case 'dismiss': return dismiss(s)
@@ -4729,21 +4869,25 @@ async function executeWebMacro(session,spec,options={}) {
   try {
     compiled=compileMacro(spec,options)
     const {steps}=compiled
+    news=spec.delta===true && spec.returnUi!==false && !pictured()
     deadline=start+(spec.ms??60000)
     signal=AbortSignal.any([AbortSignal.timeout(spec.ms??60000),options.signal].filter(Boolean))
     await attach()
     // An older lock belongs to a document that is not newer than the last one seen here.
     for(const l of locks) l.docGen??=entry.docGen
+    if(entry.cdpUrl && !entry.open && !['open','navigate'].includes(steps[0]?.op)) await goTo()
     await runBlock(steps,'steps')
     top=undefined
     sent={}
     if(spec.verify?.length) { await look(); await verify(spec.verify) }
-    else await seen()
+    else if(!news) await seen()
+    if(news) await look(how())
     out.verified=out.ok=true
   } catch(raw) {
     const e=asError(raw)
     if(e.errors && Array.isArray(e.errors) && e.path) out.errors=e.errors
     for(const k of ['path','phase','hint','op','candidates','options','browserCleanup']) if(e[k]!==undefined) out[k]=e[k]
+    if(Array.isArray(e.tabs)) out.tabs=e.tabs.slice(0,8).map(showTab)
     if(typeof e.code==='string') out.code=e.code
     if(e.index!==undefined) out.failedAt=e.index
     if(top!==undefined) { out.failedAt=top; out.failedStep=show(fault?.step??compiled.steps[top]) }
@@ -4765,27 +4909,37 @@ async function executeWebMacro(session,spec,options={}) {
     out.title=redactCodes(view.title)
     out.url=view.url
     out.partial=moved || view.partial
-    out.total=view.controls.length
+    out.total=view.delta?.total??view.controls.length
     const re=compiled?.filterRe, hit=t=>!re || t!=null && (re.test(String(t)) || re.test(tidy(t)))
-    // A final picture is the answer. The page is named with it, and its rows are not listed.
-    const pictured=compiled?.steps.at(-1)?.op==='shot' && !compiled.filterRe && !spec.verify?.length
-    if(spec.returnUi!==false && !pictured || !out.ok) {
-      const rows=view.controls.filter(c=>!secret(c) && [c.name,c.label,c.type,c.value].some(hit))
-      let shown=rows.slice(0,250)
+    if(spec.returnUi!==false && !pictured() || !out.ok) {
+      const rows=view.controls.filter(c=>!secret(c) && [c.name,c.label,c.type,c.value].some(hit)), top=inDialog(view.controls,view.title)
+      let shown=fitRows(rows.map(c=>({c,top:top(c)}))).map(r=>r.c)
       if(!out.ok && rows.length>failureLimit) {
         const words=new Set([(fault?.step??{}).target,Object.keys(fault?.step?.fields??{})].flat().filter(Boolean).flatMap(t=>norm(t).match(/[\p{L}\p{N}]{3,}/gu)??[]))
         const rank=c=>(norm(titleOf(c)).match(/[\p{L}\p{N}]{3,}/gu)??[]).some(w=>words.has(w)) ? 0 : c.focused ? 1 : c.offscreen ? 3 : 2
         const keep=new Set(rows.map((c,i)=>({c,i})).sort((a,b)=>rank(a.c)-rank(b.c) || a.i-b.i).slice(0,failureLimit).map(r=>r.c))
         shown=rows.filter(c=>keep.has(c))
       }
-      out.controls=shown.map(c=>{
+      const rowOf=new Map(rows.map(c=>{
         const row={enabled:c.enabled??true}
         for(const k of ['control','type','name','label','toggle','selected','value','offscreen','focused','readOnly','disabled','multiline','truncated','valueCut'])
           if(c[k]!==undefined) row[k]=c[k]
         if(row.value!=null) row.value=displayValue(c)
         for(const k of ['name','label']) if(row[k]) row[k]=redactCodes(row[k])
-        return row
-      })
+        return [c,row]
+      }))
+      out.controls=shown.map(c=>rowOf.get(c))
+      const {docGen,delta}=view
+      // Chrome has left out what did not change. Otherwise compare with what the caller has.
+      const due=sinceLast(entry.rows,out,{key:'cdp '+docGen,how:how(),present:delta || view.cut ? undefined : new Set(view.controls.map(c=>c.control)),
+        all:[...rowOf.values()],top:new Set(rows.filter(top).map(c=>rowOf.get(c))),delta},news && !delta && spec.fresh!==true)
+      if(delta) {
+        out.unchanged=delta.unchanged
+        if(delta.removed) out.removed=delta.removed
+      }
+      // Chrome counts all of it as told. So with news that is still due, the next look has to be a whole one.
+      entry.base.set(docGen,out.ok && !due && !moved ? how() : null)
+      entry.relist=false
       if(spec.includeText===true) out.text=redactCard('text',view.text.split('\n').filter(hit).join('\n').slice(0,12000))
     }
   }
@@ -4911,13 +5065,65 @@ export function formatTiming(timing) {
     .filter(([,k])=>Number.isFinite(timing?.[k]) && timing[k]>=0).map(([name,k,unit])=>name+'='+Math.round(timing[k])+unit)
   return parts.length?'@timing '+parts.join(' '):''
 }
+// The rows {c,first,top,news} that fit into one answer, in the order that they came in. If there are
+// too many, the focus goes first, then an open dialog, what is new, what changed, and then the others.
+function fitRows(rows,offscreen=Infinity) {
+  const rank=({c,first,top,news})=>first || c.focused ? 0 : top ? 1 : news==='new' ? 2 : news ? 3 : 4
+  let hidden=0
+  const kept=new Set(rows.map((r,i)=>({r,i,rank:rank(r)})).sort((a,b)=>a.rank-b.rank || a.i-b.i)
+    .filter(({r})=>!r.c.offscreen || ++hidden<=offscreen).slice(0,250).map(({r})=>r))
+  return rows.filter(r=>kept.has(r))
+}
+/** Leave out the rows that the caller already has, and remember the ones that it gets now. seen is a
+ * Map of the session. Targets and checks have used every row by now, so this only shortens the answer.
+ * all has every row that could be listed, also those that did not fit into result.controls, and top
+ * those of an open dialog. News that does not fit this time either is still news the next time. Only
+ * a full list starts afresh: its header says that rows are missing, and from then on their changes count.
+ * delta is what Chrome says of a view in which it has left out the unchanged rows itself.
+ * Returns how many rows have news that the caller did not get. */
+export function sinceLast(seen,result,{key,how,present,all=result.controls,top,offscreen,delta},wanted) {
+  const old=seen.get(key), known=old?.how===how, count=new Map()
+  const rows=all.map(c=>{
+    // The focus shows on the row that has it. Losing it is no news about a row.
+    const {focused,...row}=c, name=JSON.stringify([c.type,c.name,c.label]), n=(count.get(name)??0)+1
+    count.set(name,n)
+    const id=c.control??name+n, print=JSON.stringify(row), was=old?.rows.get(id)
+    return {c,id,print,was,top:top?.has(c),news:was===undefined ? 'new' : was!==print && 'changed'}
+  })
+  const compared=wanted && known && result.ok
+  if(compared) result.controls=fitRows(rows.filter(r=>r.news || r.c.focused),offscreen).map(r=>r.c)
+  // A failure lists only some rows, and a cut view misses some. The others are still with the caller.
+  const whole=result.ok && !!present, afresh=result.ok && !known && !delta
+  const listed=new Set(result.controls), next=new Map(known && !whole ? old.rows : [])
+  let due=0
+  for(const {c,id,print,was,news} of rows) {
+    if(listed.has(c) || afresh && was===undefined) next.set(id,print)
+    else {
+      if(was!==undefined) next.set(id,was)
+      if(news) due++
+    }
+  }
+  // Chrome only counts the rows that are gone. They stay in here until a whole view shows which ones.
+  const gone=known && !whole ? (old.gone??0)+(delta?.removed??0) : 0
+  seen.delete(key)
+  // A failure that lists only some rows is nothing to go on from. The next look is still the first one.
+  seen.set(key,{how:known || result.ok || rows.every(r=>listed.has(r.c)) ? how : undefined,rows:next,gone})
+  if(seen.size>16) seen.delete(seen.keys().next().value)
+  if(compared) {
+    result.unchanged=rows.filter(r=>!r.news && !listed.has(r.c)).length
+    const removed=whole ? [...old.rows.keys()].filter(id=>typeof id==='number' && !present.has(id)).length-(old.gone??0) : 0
+    if(removed>0) result.removed=removed
+  }
+  return due
+}
 export function formatDenseMacroResult(result) {
   const escape=s=>s.replace(/[\u0085\u2028\u2029\u202a-\u202e\u2066-\u2069]/g,c=>'\\u'+c.charCodeAt(0).toString(16).padStart(4,'0'))
   const quote=x=>escape(JSON.stringify(String(x??'')))
   const rows=(result.total!=null ? result.controls??[] : pairText(result.controls??[])).filter(c=>!secret(c)).slice(0,250)
   const number=x=>Number.isSafeInteger(x)?x:0
-  const header=[result.backend==='cdp' ? '@web' : '@w'+number(result.window),quote(result.title),result.scope==='window'?'window':'page',
+  const header=[result.backend==='cdp' ? '@web' : '@w'+number(result.window),quote(result.title),['window','panel'].includes(result.scope)?result.scope:'page',
     'rows='+rows.length+'/'+number(result.total??result.controls?.length)]
+  for(const k of ['unchanged','removed']) if(Number.isSafeInteger(result[k])) header.push(k+'='+result[k])
   if(result.partial) header.push('partial')
   if(result.session!=null) header.push('session='+quote(result.session))
   if(result.stopped) header.push('stopped='+quote(result.stopped))
@@ -4929,12 +5135,13 @@ export function formatDenseMacroResult(result) {
   const {shot}=result, crop=shot?.diff && shot.changed!==false && pairOfNumbers(shot.cropBounds,4) ? shot.cropBounds : undefined
   if(shot?.frame) header.push('frame='+number(shot.frame))
   // Points of the whole window still work with this older frame.
-  if(shot?.diff && Number.isSafeInteger(shot.fullFrame) && shot.fullFrame>0 && shot.fullFrame!==shot.frame) header.push('fullFrame='+shot.fullFrame)
+  if((shot?.diff || shot?.zoom) && Number.isSafeInteger(shot.fullFrame) && shot.fullFrame>0 && shot.fullFrame!==shot.frame) header.push('fullFrame='+shot.fullFrame)
   if(crop) {
     const [,,fw,fh]=pairOfNumbers(shot.fullBounds,4) ? shot.fullBounds : []
     const saved=Number.isFinite(shot.savedPixelsPct) ? shot.savedPixelsPct : 100-100*crop[2]*crop[3]/(fw*fh)
     header.push('crop='+crop.map(number).join(','),...(saved>=0 && saved<=100 ? ['saved='+Math.floor(saved)+'%'] : []))
   }
+  if(shot?.zoom && pairOfNumbers(shot.zoomBounds,4)) header.push('zoom='+shot.zoomBounds.map(number).join(','))
   const lines=[header.join(' ')]
   if(result.error) lines.push('! '+quote(redactCard('error',result.error)))
   if(shot?.changed===false) lines.push('@shot unchanged frame='+number(shot.frame))
@@ -4943,7 +5150,7 @@ export function formatDenseMacroResult(result) {
     lines.push('@mark '+number(mark.id)+' '+quote(redactCard('label',mark.label??mark.kind))+' '+number(x)+','+number(y))
   }
   for(const k of ['url','instruction','hint','code','phase','completed','unknownThrough','attempted','uncertain','browserCleanup','displayReset','windowClosed','popup','png','clipboardCopied',
-    'inkCompleted','unverified','jitHit','jit','vjit','blocks','waitStable','scroll','watch','ocr','activate','reflex','findVisual','visual','pageText','text','dialogs','popups','candidates','errors','failedChecks','remaining','localSteps']) {
+    'inkCompleted','unverified','jitHit','jit','vjit','blocks','waitStable','scroll','watch','ocr','activate','reflex','findVisual','visual','pageText','text','tabs','tab','dialogs','popups','candidates','errors','failedChecks','remaining','localSteps']) {
     if(result[k]!=null && (!Array.isArray(result[k]) || result[k].length)) lines.push(k+' '+escape(JSON.stringify(result[k])))
   }
   for(const b of result.bound??[]) lines.push('~ '+number(b.step)+' '+quote(b.requested)+' '+quote(b.actual)+(b.source?' source='+quote(b.source):''))

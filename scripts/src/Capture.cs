@@ -98,7 +98,7 @@ namespace Slop
         static Rectangle ownerBounds;
         static int ownerPid;
         // Only the coordinate transform of a delivered full client survives
-        // a diff crop. The bitmap, digest and watch grid still belong to frame.
+        // a diff or zoom crop. The bitmap, digest and watch grid belong to frame.
         static int fullFrame,fullOwnerPid,fullDisplayRevision;
         static IntPtr fullOwner;
         static Rectangle fullOwnerBounds,fullClientBounds,fullSource;
@@ -148,7 +148,7 @@ namespace Slop
             switch(Opt.Str(a,"op",""))
             {
                 case "": return a.ContainsKey("x"); // Direct translation, including stroke vertices.
-                case "click": case "drag": case "stroke": case "move": return true;
+                case "click": case "tap": case "drag": case "stroke": case "move": return true;
                 default: return false;
             }
         }
@@ -156,7 +156,7 @@ namespace Slop
         {
             int id=Opt.Num(a,a.ContainsKey("sourceFrame")?"sourceFrame":"frame",1,int.MaxValue);
             bool retained=id!=frame;
-            if (snapshot==null || frame==0 || (retained && (id!=fullFrame || !snapshot.Area.DiffCrop || !CoordinateRequest(a))) ||
+            if (snapshot==null || frame==0 || (retained && (id!=fullFrame || !snapshot.Area.GuardedCrop || !CoordinateRequest(a))) ||
                 (a.ContainsKey("frame") && Opt.Num(a,"frame",1,int.MaxValue)!=id))
                 throw new Exception("Stale screenshot. Use the latest frame or absolute coordinates.");
             var area=snapshot.Area;
@@ -168,9 +168,9 @@ namespace Slop
                 area.CheckTitle();
                 // Check the entire compared area, including points outside the
                 // crop. A transient obstruction must retire both ids for good.
-                if(area.DiffCrop)
+                if(area.GuardedCrop)
                 {
-                    if(seen==null || seen.Frame!=frame || !seen.SameWindow(area) ||
+                    if(seen==null || (!area.Zoom && seen.Frame!=frame) || !seen.SameWindow(area) ||
                        (retained && !MatchesFull(seen.Area)) || !ClearView(owner,ownerPid,seen.Area.Box) ||
                        !Desktop.OnDisplays(seen.Area.Box))
                         throw new Exception("The compared window changed or is covered.");
@@ -182,9 +182,11 @@ namespace Slop
             catch(Exception e)
             {
                 InvalidateDiff();
-                if(!area.DiffCrop || e is OperationCanceledException) throw;
+                if(!area.GuardedCrop || e is OperationCanceledException) throw;
                 throw new Exception("Stale screenshot. "+e.Message,e);
             }
+            if(owner==IntPtr.Zero && Opt.Str(a,"op","")=="tap")
+                throw new ArgumentException("A framed tap needs a window frame.");
             if(owner!=IntPtr.Zero && a.ContainsKey("window") && Desktop.Window(a)!=owner)
                 throw new Exception("The frame belongs to another window. Inspect the intended window.");
             return retained;
@@ -259,7 +261,7 @@ namespace Slop
             internal readonly Rectangle? ClientBounds;
             public readonly int Pid;
             internal readonly string LookTitle;
-            internal readonly bool DiffCrop;
+            internal readonly bool GuardedCrop,Zoom;
             internal bool PeekUnobstructed,DiffUnobstructed;
             bool expired, clientExpired;
             public Region(Map a, bool changed,Desktop.WindowIdentity? verified=null)
@@ -292,9 +294,10 @@ namespace Slop
                 }
                 Box=Area(a,this);
             }
-            public Region(Region original,Rectangle cropped,bool diffCrop=false)
+            public Region(Region original,Rectangle cropped,bool diffCrop=false,bool zoom=false)
             {
-                DiffCrop=diffCrop;
+                GuardedCrop=diffCrop || zoom;
+                Zoom=zoom;
                 Target=original.Target; Bounds=original.Bounds; Pid=original.Pid;
                 ClientBounds=original.ClientBounds;
                 LookTitle=original.LookTitle;
@@ -342,9 +345,11 @@ namespace Slop
             {
                 if(settleTarget!=null && (Target!=settleTarget.Target || Pid!=settleTarget.Pid))
                     throw new Exception("The foreground window changed owner during settle. Refresh windows.");
-                if(Target!=IntPtr.Zero && ClearView(Target,Pid,Box,settleTarget!=null) && Desktop.OnDisplays(Box)) return true;
+                var guarded=Zoom ? ClientBounds.Value : Box;
+                if(Target!=IntPtr.Zero && (!Zoom || (seen!=null && MatchesFull(seen.Area))) &&
+                   ClearView(Target,Pid,guarded,settleTarget!=null) && Desktop.OnDisplays(guarded)) return true;
                 if(diff || Target!=IntPtr.Zero) InvalidateDiff();
-                if(diff) throw new Exception("Diff needs an unobstructed foreground window. Check for a covering window or a change of owner.");
+                if(diff || Zoom) throw new Exception((Zoom ? "Zoom" : "Diff")+" needs an unobstructed foreground window. Check for a covering window or a change of owner.");
                 return false;
             }
             public void Copy(Bitmap image,bool uncovered=false)
@@ -1388,12 +1393,13 @@ namespace Slop
             // Even a failed private lookup invalidates the old image.
             // Mark/Watch baselines are separate from coordinate frames.
             bool lookup=a.ContainsKey("lookupGuard"), evidence=a.ContainsKey("uncovered");
-            bool diff=Opt.Flag(a,"diff");
-            if(!diff) fullFrame=0;
+            bool diff=Opt.Diff(a),zoom=a.ContainsKey("zoom");
+            if(!diff && !zoom) fullFrame=0;
             if(lookup || evidence)
             {
                 ClearSnapshot();
                 Desktop.ForgetFrame();
+                if(zoom) throw new ArgumentException("Use zoom without lookupGuard or uncovered.");
                 if(diff) throw new ArgumentException("Use diff without lookupGuard or uncovered.");
             }
             if(evidence && (!(a["uncovered"] is bool) || !(bool)a["uncovered"] ||
@@ -1407,6 +1413,11 @@ namespace Slop
                 if(settled!=null || Live.Active) throw new Exception("A lookup needs a snapshot session.");
                 results.Add(LookupGuard(a,changed));
                 return null;
+            }
+            if(zoom)
+            {
+                if(settled!=null) settled.Dispose();
+                return TakeZoom(a,changed,settleTarget);
             }
             bool save=a.ContainsKey("png") && (bool)a["png"];
             bool copy=a.ContainsKey("copyToClipboard") && (bool)a["copyToClipboard"];
@@ -1454,12 +1465,75 @@ namespace Slop
             }
         }
 
+        const int ZoomLimit=1600;
+        static Region ZoomArea(Map a,bool changed)
+        {
+            if(a.ContainsKey("diff") || a.ContainsKey("diffPad") || a.ContainsKey("png") || a.ContainsKey("copyToClipboard") ||
+               a.ContainsKey("pad") || Opt.Str(a,"crop","client")!="client" ||
+               a.ContainsKey("control") || a.ContainsKey("display") || a.ContainsKey("x") ||
+               a.ContainsKey("y") || a.ContainsKey("w") || a.ContainsKey("h"))
+                throw new ArgumentException("Use zoom on the client without diff, export, display, control, padding or x/y/w/h.");
+            var box=Opt.Box(a,"zoom",16,nonNegativeOrigin:true);
+            if(fullFrame==0 || snapshot==null || seen==null)
+                throw new ArgumentException("Zoom needs a delivered, unobstructed full client shot.");
+            int id=Opt.Num(a,"frame",1,int.MaxValue,fullFrame);
+            if((id!=fullFrame && id!=frame) || (a.ContainsKey("window") && Opt.Num(a,"window",1,int.MaxValue)!=fullOwner.ToInt32()))
+                throw new ArgumentException("Stale screenshot. Use the same window and current fullFrame for zoom.");
+            if(a.ContainsKey("lookPid") || a.ContainsKey("lookTitle"))
+                throw new ArgumentException("Use zoom separately from a guarded lookup.");
+
+            // Clip in delivered coordinates first. Round outwards in physical
+            // pixels and limit the extent, never resample a loupe image.
+            long x=box.X,y=box.Y;
+            long right=Math.Min(fullPixels.Width,x+box.Width);
+            long bottom=Math.Min(fullPixels.Height,y+box.Height);
+            if(right<=x || bottom<=y) throw new ArgumentException("Zoom is outside the full frame.");
+            int left=(int)(x*fullSource.Width/fullPixels.Width);
+            int top=(int)(y*fullSource.Height/fullPixels.Height);
+            int w=(int)((right*fullSource.Width+fullPixels.Width-1)/fullPixels.Width)-left;
+            int h=(int)((bottom*fullSource.Height+fullPixels.Height-1)/fullPixels.Height)-top;
+            var crop=new Rectangle(fullSource.X+left,fullSource.Y+top,Math.Min(ZoomLimit,w),Math.Min(ZoomLimit,h));
+            if(changed) DwmFlush();
+            return new Region(seen.Area,crop,zoom:true);
+        }
+        static object TakeZoom(Map a,bool changed,Region settleTarget)
+        {
+            long after=changed ? Stopwatch.GetTimestamp() : 0;
+            var area=ZoomArea(a,changed);
+            var options=new Map(a);
+            options["max"]=ZoomLimit;
+            try
+            {
+                using(var buffer=new FrameBuffer(area.Box.Size))
+                {
+                    area.Acquire(buffer,false,false,after,forFrame:true,settleTarget:settleTarget);
+                    // Publish just the coordinate frame. Leave Seen's full
+                    // comparison pixels, presentation and DXGI sequence alone.
+                    var reply=Row(Encode(options,area,buffer.Image,false,showGrid:Opt.Flag(a,"grid"),buffer:buffer));
+                    RequireFrame(new Map{{"frame",frame}});
+                    var box=area.Box;
+                    reply["zoom"]=true;
+                    reply["zoomBounds"]=new[]{box.X-fullSource.X,box.Y-fullSource.Y,box.Width,box.Height};
+                    reply["fullBounds"]=new[]{0,0,fullSource.Width,fullSource.Height};
+                    reply["fullFrame"]=fullFrame;
+                    return reply;
+                }
+            }
+            catch(ArgumentException) { throw; }
+            catch
+            {
+                ClearSnapshot();
+                InvalidateDiff();
+                throw;
+            }
+        }
+
         // Only an actual shot can seed or advance the caller's diff. Internal
         // observations also publish coordinate frames, but deliver no image.
         static object EncodeShot(Map a,Region view,Bitmap image,FrameBuffer buffer,Changes grid=null)
         {
             int before=frame;
-            bool diff=Opt.Flag(a,"diff");
+            bool diff=Opt.Diff(a);
             var result=Encode(a,view,image,!diff && snapshot!=null && a.ContainsKey("frame") && !a.ContainsKey("x"),
                               grid,Opt.Flag(a,"grid"),buffer);
             if(frame==before || !view.DiffUnobstructed) return result;
@@ -1625,7 +1699,7 @@ namespace Slop
         {
             fullFrame=0;
             seen=null;
-            if(snapshot!=null && snapshot.Area.DiffCrop) ClearSnapshot();
+            if(snapshot!=null && snapshot.Area.GuardedCrop) ClearSnapshot();
         }
         internal static int LatestFrame { get { return frame; } }
         // A request that fails after its image was published returns no image.
@@ -1639,9 +1713,10 @@ namespace Slop
         // frame was compared with, even if its image showed only the change.
         internal static Region ShotArea(Map a,bool changed,Desktop.WindowIdentity? verified)
         {
+            if(a.ContainsKey("zoom")) return ZoomArea(a,changed);
             var area=new Region(a,changed,verified);
             if(seen!=null && area.Target!=IntPtr.Zero && !seen.SameWindow(area)) InvalidateDiff();
-            return Opt.Flag(a,"diff") && a.ContainsKey("frame") && seen!=null && seen.Frame==frame
+            return Opt.Diff(a) && a.ContainsKey("frame") && seen!=null && (seen.Frame==frame || snapshot.Area.Zoom)
                 ? new Region(area,seen.Area.Box) : area;
         }
         internal static Map Row(object shot)
@@ -1674,6 +1749,7 @@ namespace Slop
         static object Difference(Map a,Region area,FrameBuffer buffer,Func<Region,Bitmap,object> deliver)
         {
             int pad=Math.Max(0,Math.Min(300,Opt.Num(a,"diffPad",fallback:48)));
+            bool automatic=Equals(a["diff"],"auto");
             var full=buffer.Image;
             long sequence=buffer.Version==null ? 0 : buffer.Version.Sequence,latest;
             var box=area.Box;
@@ -1682,13 +1758,17 @@ namespace Slop
             if(!area.DiffUnobstructed || !MatchesFull(area)) fullFrame=0;
             // Another shot has retired the frame of the last image. Its marks
             // cannot be renewed, so a som shot has to start over.
-            bool retired=seen!=null && (snapshot==null || seen.Frame!=frame);
+            bool zoomed=snapshot!=null && snapshot.Area.Zoom;
+            bool retired=seen!=null && !zoomed && (snapshot==null || seen.Frame!=frame);
             if(retired && Opt.Flag(a,"som")) seen=null;
             if(seen==null)
             {
                 reply=Row(deliver(area,full));
                 reply["diff"]=true;
                 reply["diffFallback"]="first";
+                // The original first-shot reply has only frame. EncodeShot
+                // retains that new id for either mode.
+                if(automatic && fullFrame==frame) reply["fullFrame"]=frame;
                 return reply;
             }
             // Damage only narrows the search. The pixels decide.
@@ -1698,11 +1778,12 @@ namespace Slop
             var changed=search.IsEmpty ? search : seen.Changed(full,search);
             if(changed.IsEmpty)
             {
-                if(seen.NeedsAnnotation(a))
+                if(seen.NeedsAnnotation(a) || (zoomed && (Opt.Flag(a,"som") || Opt.Flag(a,"grid") || Opt.Flag(a,"marks"))))
                 {
                     reply=Row(deliver(area,full));
                     reply["diff"]=reply["changed"]=true;
                     reply["diffFallback"]="annotate";
+                    if(fullFrame==frame) reply["fullFrame"]=frame;
                     return reply;
                 }
                 // Give the last image a current id, so its coordinates still work.
@@ -1718,12 +1799,16 @@ namespace Slop
             }
             var crop=Around(changed,pad,box);
             double share=crop.Width*(double)crop.Height/(box.Width*(double)box.Height);
-            bool whole=share>=0.55;
+            bool whole=share>=(automatic ? 0.45 : 0.55);
             using(var part=whole ? null : Cut(full,area,crop))
                 reply=Row(whole ? deliver(area,full) : deliver(new Region(area,crop,diffCrop:true),part));
             reply["diff"]=true;
             reply["changed"]=true;
-            if(whole) reply["diffFallback"]="full";
+            if(whole)
+            {
+                reply["diffFallback"]="full";
+                if(fullFrame==frame) reply["fullFrame"]=frame;
+            }
             else
             {
                 if(MatchesFull(area)) reply["fullFrame"]=fullFrame;
@@ -1862,7 +1947,7 @@ namespace Slop
         // Make one verified view the latest coordinate frame.
         static void Publish(Region area,Bitmap full,Changes grid,Size view,byte[] digest)
         {
-            if(!area.DiffCrop) fullFrame=0;
+            if(!area.GuardedCrop) fullFrame=0;
             var next=new Baseline(area,grid);
             // NoteFrame retains only window views of at most ten million pixels.
             using(var retained=area.Target!=IntPtr.Zero && (long)full.Width*full.Height<=10000000 ? Detached(full) : null)

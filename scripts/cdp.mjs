@@ -1,6 +1,13 @@
 // Ghost Mode v2. One owned Chrome with a disposable profile, driven over the
 // DevTools protocol. Every click and keystroke is an event inside that browser,
-// so the host mouse, keyboard, focus and clipboard are never touched.
+// so the host mouse, keyboard and clipboard are never touched. Only a change of
+// tabs can raise a browser that has a window.
+//
+// It can have several tabs, and one of them is active. Every step works on that one. A tab
+// that the page opened is under the same rules from before its first script.
+//
+// With open({cdpUrl}) it is a guest in a browser that runs already, on this computer only.
+// The same rules hold there, and close only hangs up: that browser, its tabs and its profile stay.
 //
 // Security invariants:
 // - Only http, https and about:blank are ever navigated to, also by a link, a form,
@@ -12,6 +19,8 @@
 // - Page text is data. A label only binds to a control that the caller named. A
 //   label that commits something (Buy, Delete, Publish) also needs allowCommit:true
 //   and its exact visible text. The page is held to that label at the press itself.
+// - A guest cannot know what a page did before it came. A password that was turned into
+//   plain text by then is only private if its label or its autocomplete says so.
 //
 // Failures throw an Error with a code. attempted:true and uncertain:true mean that
 // input may have reached the page. Look again. Never just repeat the step. A select
@@ -174,13 +183,19 @@ function pageLibrary({world,binding,rootEvent,strict}) {
 
   // Handles for controls. A handle dies with its element, and is never reused.
   const ids=new WeakMap(), refs=new Map(), wasPassword=new WeakSet()
-  let issued=0
+  let issued=0, room=4000
   function idOf(el) {
     let id=ids.get(el)
-    if(!id) {
-      ids.set(el,id=++issued)
+    if(!id) ids.set(el,id=++issued)
+    // An element that was away while the table was cleared has its number still, and needs its way back.
+    if(!refs.has(id)) {
       refs.set(id,new WeakRef(el))
-      if(refs.size>4000) for(const [key,ref] of refs) if(!ref.deref()?.isConnected && key!==id) refs.delete(key)
+      if(refs.size>room) {
+        for(const [key,ref] of refs) if(!ref.deref()?.isConnected && key!==id) refs.delete(key)
+        // What is left is on the page. The next look is only due when the table has doubled, so a big
+        // page does not pay for one with every control, and what is gone never outnumbers this.
+        room=Math.max(4000,refs.size*2)
+      }
     }
     return id
   }
@@ -680,16 +695,23 @@ function pageLibrary({world,binding,rootEvent,strict}) {
   // Every press is armed with what it may land on. The gate runs before any listener of
   // the page. If the live target is no longer that, the page never learns of the press.
   // Without a window (strict) nobody else can press, so it also stops a press that was
-  // meant for the document before this one.
-  let landing=null, mute=false
+  // meant for the document before this one. Where a person can press too, a document only
+  // does that (braced) if it came while a step was under way, and until that step has asked.
+  let landing=null, mute=false, off=false, braced=false
   function gate(e) {
-    if(!e.isTrusted) return
+    if(!e.isTrusted || off && !landing) return
     if(e.type==='pointerdown') {
       mute=true
-      try { mute=landing ? !judge(e) : strict } catch { landing.refused='moved' }
+      try { mute=landing ? !judge(e) : strict || braced } catch { landing.refused='moved' }
       if(!mute) self[binding]?.('')
     }
     if(mute) { e.preventDefault(); e.stopImmediatePropagation() }
+  }
+  // Keys go to whatever has the focus. In a document where no step has put it, they were meant
+  // for the one before.
+  let typing=false
+  function keys(e) {
+    if(e.isTrusted && !off && !typing && (strict || braced)) { e.preventDefault(); e.stopImmediatePropagation() }
   }
   function judge(e) {
     let hit=e.composedPath()[0]
@@ -697,15 +719,17 @@ function pageLibrary({world,binding,rootEvent,strict}) {
     while(closed.has(hit)) { const next=closed.get(hit).elementFromPoint(e.clientX,e.clientY); if(!next || next===hit) break; hit=next }
     const {el,key}=landing, same=keyOf(ownerInfo(hit))===key
     landing.seen=true
+    // The window can have got another document since, see renew.
+    if(page!==document) landing.refused='moved'
     // A hover can make the page render the same control again as a new element.
-    if(el && !reaches(el,hit) && !(same && !el.isConnected)) landing.refused='moved'
+    else if(el && !reaches(el,hit) && !(same && !el.isConnected)) landing.refused='moved'
     else if(!same) landing.refused='changed'
     else if(strays(hit)) landing.refused='blocked_url'
     return !landing.refused
   }
   const steer=e=>{
     const {url,sameDocument}=e.destination
-    if(sameDocument || permitted(url) || e.currentTarget!==navigation && /^about:/.test(url)) return
+    if(off || sameDocument || permitted(url) || e.currentTarget!==navigation && /^about:/.test(url)) return
     e.preventDefault()
     denied.push(url)
   }
@@ -714,14 +738,17 @@ function pageLibrary({world,binding,rootEvent,strict}) {
   // is part of the visible page, and its changes count, is decided later.
   function adopt(view) {
     guardPasswords(view.document)
-    // The page's own world announces each shadow root as it is made, see shadowHook.
-    view.addEventListener(rootEvent,announced,true)
+    // The page's own world announces each shadow root as it is made, see pageHook. Unlike the
+    // window, this object keeps its listeners when the page calls document.open.
+    view.performance.addEventListener(rootEvent,announced)
     for(const type of ['pointerdown','mousedown','pointerup','mouseup','click','auxclick','dblclick','contextmenu']) view.addEventListener(type,gate,true)
+    for(const type of ['keydown','keypress','beforeinput']) view.addEventListener(type,keys,true)
     view.navigation?.addEventListener('navigate',steer)
   }
   function announced(e) {
     e.stopImmediatePropagation()
     const root=e.relatedTarget
+    if(root?.localName==='input') guardPasswords(root.ownerDocument)
     if(!root?.host) return
     if(root.mode==='closed') closed.set(root.host,root)
     guardPasswords(root)
@@ -893,25 +920,78 @@ function pageLibrary({world,binding,rootEvent,strict}) {
 
   const place=()=>({title:document.title,url:location.href})
   const cancelled=new Set()
+  // A popup keeps its window, and this library with it, when its first page takes the place of the
+  // empty one. The controls of that one are gone, although they still hang in their old document.
+  let page=document
+  function renew() {
+    page=document
+    told=landing=null
+    mute=typing=false
+    refs.clear()
+    watch(page)
+    adopt(self)
+    touch()
+  }
+  // What the last snapshot told the caller, by control, for the next one to compare with. It stays
+  // in here, because a private value is part of it. A password is not. unseen are the controls that
+  // the caller does not know, or not as they are now, since a limit or a filter held them back.
+  let told=null
+  // Everything that a row says. Of its place only a move of 8 pixels or more counts, so that a
+  // position which the caller still has cannot have left a control of a normal size.
+  const near=n=>Math.round(n/8)
+  const printOf=({el,row:{x,y,bounds,...state},modal})=>JSON.stringify([state,modal,near(bounds.x),near(bounds.y),near(bounds.w),near(bounds.h),
+    state.valueCut ? String(shownValue(el,state.role)) : ''])
   // The calls that can change the page. touched says whether this one got that far.
   const acting=new Set(['focusField','checkField','setSelect','chooseOption','scroll'])
   let touched=false
   const api={
     place,
-    snapshot({text,filter,limit}) {
+    // With since, the mark of a snapshot that the caller really got, only what is new after that one
+    // comes back. The survey always covers the whole page, so hasPassword and modal do too.
+    snapshot({text,filter,limit,since,mark}) {
       const seen=survey({text}), pattern=filter?.source!==undefined ? new RegExp(filter.source,filter.flags) : null
       const literal=filter?.literal!==undefined ? norm(filter.literal) : null
       const test=({row})=>[row.name,row.label,row.role,row.type,row.automationId].some(s=>s && (pattern ? pattern.test(s) : norm(s).includes(literal)))
-      let rows=filter ? seen.rows.filter(test) : seen.rows
-      const total=rows.length
-      if(total>limit) {
-        // Keep the open dialog and what is on screen, then restore reading order.
-        const weight=({el,row})=>(seen.modal && within(el,seen.modal.el) ? 2 : 0)+(row.offscreen ? 0 : 1)
+      const prints=new Map()
+      for(const r of seen.rows) {
+        r.id=idOf(r.el)
+        r.modal=!!seen.modal && within(r.el,seen.modal.el)
+        prints.set(r.id,(prints.get(r.id)??'')+printOf(r))
+      }
+      const asked=filter ? seen.rows.filter(test) : seen.rows, before=told && told.mark===since ? told : null
+      let rows=asked, counts
+      if(before) {
+        const added=[], changed=[], kept=[]
+        for(const r of asked) {
+          const old=before.prints.get(r.id)
+          if(old===undefined) added.push(r)
+          else if(old!==prints.get(r.id)) changed.push(r)
+          else if(r.modal || r.row.focused) kept.push(r)
+        }
+        rows=[...added,...changed,...kept]
+        counts={addedCount:added.length,changedCount:changed.length,removedCount:[...before.prints.keys()].filter(id=>!prints.has(id)).length,
+          unchangedCount:asked.length-rows.length,totalCount:asked.length}
+      }
+      if(rows.length>limit) {
+        // Keep the open dialog and what is on screen, then restore the order.
+        const weight=({modal,row})=>(modal ? 2 : 0)+(row.offscreen ? 0 : 1)
         const kept=new Set(rows.map((r,i)=>[weight(r),-i,r]).sort((a,b)=>b[0]-a[0] || b[1]-a[1]).slice(0,limit).map(r=>r[2]))
         rows=rows.filter(r=>kept.has(r))
       }
-      return {...place(),controls:rows.map(({el,row})=>({id:idOf(el),...row})),text:seen.lines.join('\n'),hasPassword:seen.hasPassword,
-        modal:seen.modal?.name,textCut:seen.textCut,omitted:total-rows.length,foreignFrames:seen.foreign}
+      const shown=new Set(rows.map(r=>r.id)), unseen=new Set()
+      for(const [id,print] of [...prints]) {
+        if(shown.has(id)) continue
+        const old=before?.prints.get(id)
+        if(!before || old===print) { if(!before || before.unseen.has(id)) unseen.add(id); continue }
+        // News that was held back is still news the next time.
+        unseen.add(id)
+        if(old===undefined) prints.delete(id)
+        else prints.set(id,old)
+      }
+      told={mark,prints,unseen}
+      return {...place(),controls:rows.map(({id,row})=>({id,...row})),text:seen.lines.join('\n'),hasPassword:seen.hasPassword,
+        modal:seen.modal?.name,textCut:seen.textCut,omitted:before ? asked.filter(r=>unseen.has(r.id)).length : asked.length-rows.length,
+        foreignFrames:seen.foreign,delta:!!before,...counts}
     },
     async aim({id,...query}) {
       const el=id===undefined ? null : byId(id)
@@ -932,7 +1012,7 @@ function pageLibrary({world,binding,rootEvent,strict}) {
     landed() {
       const state=landing
       landing=null
-      mute=false
+      mute=braced=false
       touch()
       return {...(state && {armed:true,seen:state.seen,refused:state.refused}),...place()}
     },
@@ -942,7 +1022,7 @@ function pageLibrary({world,binding,rootEvent,strict}) {
       if(!row.enabled) throw problem('disabled','"'+info.name+'" is disabled')
       if(row.readOnly) throw problem('readonly','"'+info.name+'" is read-only')
       const box=el.getBoundingClientRect()
-      touched=true
+      touched=typing=true
       if(box.top<0 || box.bottom>el.ownerDocument.defaultView.innerHeight) el.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'})
       el.focus({preventScroll:true})
       if(active()!==el) throw problem('focus','"'+info.name+'" did not take the focus')
@@ -1037,7 +1117,7 @@ function pageLibrary({world,binding,rootEvent,strict}) {
           if(plain.length===1) return optionSpot(plain[0],textOf(plain[0]),'generic',1,await aim(plain[0],option))
           const input=active()
           if(!typed && input?.localName==='input' && isField(input) && !isPassword(input) && (within(input,trigger) || input!==picking.focusBefore)) {
-            touched=true
+            touched=typing=true
             input.select()
             touch()
             return {type:true}
@@ -1133,9 +1213,20 @@ function pageLibrary({world,binding,rootEvent,strict}) {
         check()
       })
     },
-    cancel({token}) { cancelled.add(token); wake() }
+    cancel({token}) { cancelled.add(token); wake() },
+    // The page goes on without us. A press that is still on its way is judged before that.
+    release() {
+      const end=()=>{ landing=null; mute=false }
+      off=true
+      observer.disconnect()
+      unmasked.disconnect()
+      delete self[world]
+      if(landing) setTimeout(end,1000)
+      else end()
+    }
   }
   self[world]=async(name,args)=>{
+    if(page!==document) renew()
     const reply={}, acts=acting.has(name)
     if(acts) touched=false
     try { reply.value=await api[name](args) }
@@ -1145,17 +1236,39 @@ function pageLibrary({world,binding,rootEvent,strict}) {
     return JSON.stringify(reply)
   }
   self[world].adopt=adopt
+  // Runs in a document that comes while a step is under way, see brace in Tab. The time is for a step
+  // that ends without a question to this document. A person must not wait for longer.
+  self[world].brace=()=>{ braced=true; setTimeout(()=>{ braced=false },1000) }
+  // A closed shadow root that was there before this library, see reveal.
+  self[world].know=root=>{ closed.set(root.host,root); guardPasswords(root) }
 }
 // Runs in the page's own world, before its first script. It announces each shadow root
 // while that is still empty, so that a password field inside is known from the start.
 // The library takes the event before any listener of the page can see it.
-function shadowHook(rootEvent) {
-  const {apply}=Reflect, {dispatchEvent}=EventTarget.prototype, Announcement=FocusEvent, view=self
+function pageHook(rootEvent) {
+  const {apply}=Reflect, {dispatchEvent}=EventTarget.prototype, Announcement=FocusEvent, {performance}=self
+  const announce=relatedTarget=>apply(dispatchEvent,performance,[new Announcement(rootEvent,{relatedTarget})])
   Element.prototype.attachShadow=new Proxy(Element.prototype.attachShadow,{apply(attach,host,args) {
     const root=apply(attach,host,args)
-    apply(dispatchEvent,view,[new Announcement(rootEvent,{relatedTarget:root})])
+    announce(root)
     return root
   }})
+  // Chrome runs this once for each window. A popup on the site of its opener keeps the window of its
+  // first, empty document, so its real page comes without a warning. There the first script that is
+  // about to change a field announces it, and then these hooks go away.
+  if(self!==top || location.href!=='about:blank') return
+  const empty=document, undo=[]
+  for(const [owner,name,part] of [[HTMLInputElement.prototype,'type','set'],[Element.prototype,'setAttribute','value'],[Element.prototype,'removeAttribute','value']]) {
+    const native=Object.getOwnPropertyDescriptor(owner,name)
+    undo.push(()=>Object.defineProperty(owner,name,native))
+    Object.defineProperty(owner,name,{...native,[part]:new Proxy(native[part],{apply(change,el,args) {
+      if(el instanceof HTMLInputElement && el.ownerDocument!==empty) {
+        for(const run of undo) run()
+        announce(el)
+      }
+      return apply(change,el,args)
+    }})})
+  }
 }
 const librarySource=options=>'{const tidy='+tidy+',norm='+norm+',permitted='+permitted+';('+pageLibrary+')('+JSON.stringify(options)+')}'
 
@@ -1175,13 +1288,41 @@ const freePort=()=>new Promise((done,reject)=>{
   server.once('error',reject)
   server.listen(0,'127.0.0.1',()=>{ const {port}=server.address(); server.close(()=>done(port)) })
 })
-const getJson=(port,path,signal)=>new Promise((done,reject)=>{
-  http.get({host:'127.0.0.1',port,path,agent:false,signal},response=>{
+// The address of a debugging port on this computer. new URL would also take 127.1, 2130706433 or
+// a name before an @, so the text itself must have the one plain form.
+const loopback=/^(http|ws):\/\/(127\.0\.0\.1|localhost|\[::1\]):([1-9]\d{0,4})(\/[\w\-./]*)?$/
+function debugAddress(raw) {
+  const [,scheme,name,digits,path='/']=typeof raw==='string' && loopback.exec(raw)||[], port=Number(digits)
+  const [,kind,id]=/^\/devtools\/(browser|page)\/([\w-]+)$/.exec(path)??[]
+  if(!(port<=65535) || scheme==='ws' && path!=='/' && !kind)
+    throw fail('blocked_url','cdpUrl must be http:// or ws:// with 127.0.0.1, localhost or [::1] and a port, such as http://127.0.0.1:9222.',{attempted:false})
+  // Chrome listens on this address. What a hosts file says of the name must not matter.
+  const host=name==='localhost' ? '127.0.0.1' : name
+  return {host,port,...(scheme==='ws' && kind==='browser' && {url:'ws://'+host+':'+port+path}),...(scheme==='ws' && kind==='page' && {page:id})}
+}
+// The sockets of Node can go through a proxy, even to this computer.
+function proxied({host,port},env=process.env) {
+  if(env.NODE_USE_ENV_PROXY!=='1' && !/--use-env-proxy/.test([env.NODE_OPTIONS,...process.execArgv].join(' '))) return false
+  if(!(env.http_proxy || env.HTTP_PROXY || env.https_proxy || env.HTTPS_PROXY)) return false
+  return !(env.no_proxy??env.NO_PROXY??'').split(/[\s,]+/).some(entry=>['*',host,host+':'+port].includes(entry))
+}
+// No proxy, no redirect, and no trust in the answer.
+const getJson=({host,port},path,signal)=>new Promise((done,reject)=>{
+  const refuse=why=>reject(signal?.aborted ? signal.reason : fail('attach','No Chrome with remote debugging answers at '+host+':'+port+' ('+why+').',{attempted:false}))
+  http.get({host:host.replace(/[[\]]/g,''),port,path,agent:new http.Agent({proxyEnv:{}}),signal},response=>{
+    if(response.statusCode!==200) { response.destroy(); return refuse('status '+response.statusCode) }
     let body=''
-    response.setEncoding('utf8').on('data',part=>{ body+=part }).on('error',reject)
-      .on('end',()=>{ try { done(JSON.parse(body)) } catch(e) { reject(e) } })
-  }).on('error',reject)
+    response.setEncoding('utf8').on('data',part=>{ body+=part; if(body.length>2**24) response.destroy(Error('its answer is too long')) }).on('error',e=>refuse(e.message))
+      .on('end',()=>{ try { done(JSON.parse(body)) } catch { refuse('its answer is not JSON') } })
+  }).on('error',e=>refuse(e.code??e.message))
 })
+async function browserUrl(address,signal) {
+  const {webSocketDebuggerUrl}=await getJson(address,'/json/version',signal)??{}
+  let found
+  try { found=debugAddress(webSocketDebuggerUrl) } catch { /* It names another computer, or nothing. */ }
+  if(!found?.url || found.host!==address.host || found.port!==address.port) throw fail('blocked_url','That debugging port names a browser at another address.',{attempted:false})
+  return found.url
+}
 const system32=name=>join(process.env.SystemRoot??'C:\\Windows','System32',name)
 const running=child=>!!child?.pid && child.exitCode===null && child.signalCode===null
 
@@ -1244,32 +1385,462 @@ const switches=['--no-first-run','--no-default-browser-check','--no-service-auto
   // load a new document, and not bring an old one back to life.
   '--disable-features=MediaRouter,DialMediaRouteProvider,Translate,OptimizationHints,CalculateNativeWinOcclusion,BackForwardCache']
 
-// These count over every browser of this process, so that no old number fits a new page.
+// These count over every tab and every browser of this process, so that no old number fits a new page.
 let documents=0, controls=0
 
-class Chrome {
-  pending=new Map()
+// One line of commands to Chrome. The browser has one, and so has each tab. They share a
+// socket, and each has its own waiters and its own end.
+class Line {
   waiters=new Set()
+  failure=null
+
+  constructor(browser,sessionId) {
+    this.browser=browser??this
+    this.sessionId=sessionId
+  }
+
+  send(method,params={},signal) {
+    return new Promise((done,reject)=>{
+      if(this.failure) return reject(this.failure)
+      if(signal?.aborted) return reject(signal.reason)
+      const {browser,sessionId}=this, id=++browser.sequence
+      const stop=()=>{ browser.calls.delete(id); reject(signal.reason) }
+      const settle=end=>value=>{ signal?.removeEventListener('abort',stop); end(value) }
+      signal?.addEventListener('abort',stop,{once:true})
+      browser.calls.set(id,{line:this,resolve:settle(done),reject:settle(reject)})
+      browser.ws.send(JSON.stringify({id,method,params,...(sessionId && {sessionId})}))
+    })
+  }
+
+  // Resolves as soon as an event makes the test true.
+  until(test,signal) {
+    let check
+    return abortable(new Promise((done,reject)=>{
+      check=()=>{ const value=test(); if(value) done(value); else if(this.failure) reject(this.failure) }
+      this.waiters.add(check)
+      check()
+    }),signal).finally(()=>this.waiters.delete(check))
+  }
+  wake() { for(const check of [...this.waiters]) check() }
+
+  // Reject everything that still waits. The first reason wins.
+  stop(reason) {
+    this.failure??=reason
+    this.ready=false
+    for(const [id,call] of [...this.browser.calls]) if(call.line===this) {
+      this.browser.calls.delete(id)
+      call.reject(this.failure)
+    }
+    this.wake()
+  }
+}
+
+// One tab and the document in it. Every tab gets the same guards, whoever opened it.
+class Tab extends Line {
   loaders=[]
   dialogs=[]
   popups=[]
   denied=[] // Navigations and tabs that were stopped, and not yet told to the caller.
-  opening=[]
+  opening=[] // The addresses of the tabs that this page is about to open.
   buried=false
   presses=0
-  sequence=0
-  docGen=0
   loader=null
   banned='' // The main frame has shown a document that navigate would refuse.
   broken=false // It shows the error page of Chrome.
   context=null
-  failure=null
   ready=false
+  used=false // It has been the active tab.
+  mark=undefined // The last snapshot that the caller got from here.
+
+  constructor(browser,{id,asked},sessionId) {
+    super(browser,sessionId)
+    // The main frame of a tab has the ID of the tab.
+    this.id=this.frame=id
+    this.docGen=++documents
+    this.coming=!!asked && asked!=='about:blank' // Its first page is still on the way.
+  }
+
+  // Everything goes out at once and in this order. A tab that waits runs nothing before the end of it.
+  async prepare(waiting) {
+    const {browser}=this, {viewport}=browser, send=(method,params)=>this.send(method,params)
+    const rootEvent='r'+crypto.randomUUID(), library=librarySource({world,binding,rootEvent,strict:browser.alone})
+    const [,{frameTree:{frame}}]=await Promise.all([
+      send('Page.enable'),
+      send('Page.getFrameTree'),
+      send('Runtime.enable'),
+      send('Page.setLifecycleEventsEnabled',{enabled:true}),
+      // The page reports each press that it lets through. A navigation cannot hide that.
+      send('Runtime.addBinding',{name:binding,executionContextName:world}),
+      send('Page.addScriptToEvaluateOnNewDocument',{source:library,worldName:world,runImmediately:true}),
+      send('Page.addScriptToEvaluateOnNewDocument',{source:'('+pageHook+')('+JSON.stringify(rootEvent)+')',runImmediately:true}),
+      // A redirect is judged before Chrome follows it. A new tab is judged when it appears.
+      send('Fetch.enable',{patterns:[{urlPattern:'*',resourceType:'Document',requestStage:'Response'}]}),
+      viewport && send('Emulation.setDeviceMetricsOverride',{...viewport,deviceScaleFactor:1,mobile:false}),
+      send('Emulation.setFocusEmulationEnabled',{enabled:true}),
+      // No native file dialog may open on the host.
+      send('Page.setInterceptFileChooserDialog',{enabled:true,cancel:true}),
+      waiting && send('Runtime.runIfWaitingForDebugger')
+    ])
+    // Without a loader no other document has come since. A tab that waits has no address yet.
+    if(this.loader===null) {
+      this.loader=frame.loaderId
+      if(frame.url) this.#admit(frame.url)
+      if(frame.url && frame.url!=='about:blank') this.coming=false
+    }
+    // Only an address that is still on the way brings a document that has the hooks from its start.
+    if(!waiting || !this.coming) await this.#reveal()
+    this.ready=true
+  }
+
+  // The closed shadow roots of a page that was there first. Its library cannot find them, but Chrome can.
+  async #reveal() {
+    const {root}=await this.send('DOM.getDocument',{depth:-1,pierce:true}), queue=[root], found=[]
+    await this.send('DOM.disable')
+    for(const node of queue) {
+      for(const child of node.children??[]) queue.push(child)
+      for(const shadow of node.shadowRoots??[]) { queue.push(shadow); if(shadow.shadowRootType==='closed') found.push(shadow.backendNodeId) }
+      if(node.contentDocument) queue.push(node.contentDocument)
+    }
+    const executionContextId=this.context?.number
+    if(executionContextId) await Promise.all(found.map(async backendNodeId=>{
+      try {
+        const {object}=await this.send('DOM.resolveNode',{backendNodeId,executionContextId})
+        await this.send('Runtime.callFunctionOn',{objectId:object.objectId,functionDeclaration:'function(world) { self[world].know(this) }',arguments:[{value:world}]})
+      } catch(e) { if(this.failure) throw e /* Otherwise it is gone, or in a frame of another site. */ }
+    }))
+  }
+
+  receive(method,p) {
+    switch(method) {
+      case 'Runtime.executionContextCreated':
+        // Each document numbers its controls on its own. The caller only gets numbers that no other one has.
+        if(p.context.name===world && p.context.auxData?.frameId===this.frame)
+          this.context={id:p.context.uniqueId,number:p.context.id,docGen:this.docGen,given:new Map(),own:new Map()}
+        break
+      case 'Runtime.bindingCalled': if(p.name===binding) this.presses++; break
+      case 'Page.frameNavigated':
+        // A move within a document, such as to #part, has an event of its own and is not one of these.
+        if(p.frame.id!==this.frame || p.frame.loaderId===this.loader) break
+        this.loader=p.frame.loaderId
+        this.docGen=++documents
+        this.coming=false
+        this.#admit(p.frame.url)
+        this.#inherit()
+        break
+      case 'Fetch.requestPaused': {
+        const to=p.responseStatusCode>=300 && p.responseStatusCode<400 && p.responseHeaders?.find(h=>/^location$/i.test(h.name))?.value
+        const barred=to && !permitted(URL.parse(to,p.request.url)?.href)
+        if(barred) this.denied.push(publicUrl(URL.parse(to,p.request.url)?.href)||'invalid')
+        // Aborted leaves the current document in place.
+        this.send(barred ? 'Fetch.failRequest' : 'Fetch.continueRequest',{requestId:p.requestId,...(barred && {errorReason:'Aborted'})}).catch(()=>{})
+        break
+      }
+      case 'Runtime.executionContextDestroyed':
+        if(p.executionContextUniqueId===this.context?.id) this.context=null
+        break
+      case 'Runtime.executionContextsCleared': this.context=null; break
+      case 'Page.lifecycleEvent': {
+        if(p.frameId!==this.frame) break
+        let loader=this.loaders.find(l=>l.id===p.loaderId)
+        if(!loader) {
+          this.loaders.push(loader={id:p.loaderId,events:new Set()})
+          if(this.loaders.length>16) this.loaders.shift()
+        }
+        loader.events.add(p.name)
+        break
+      }
+      case 'Page.javascriptDialogOpening': {
+        // A dialog blocks the page. Agree to nothing: confirm and prompt are cancelled.
+        const accept=p.type==='alert' || p.type==='beforeunload'
+        this.dialogs.push({type:p.type,message:clean(String(p.message)).slice(0,300),accepted:accept})
+        this.send('Page.handleJavaScriptDialog',{accept}).catch(()=>{})
+        break
+      }
+      case 'Page.windowOpen': {
+        const url=p.url||'about:blank'
+        ;(permitted(url) ? this.popups : this.denied).push(publicUrl(url))
+        this.opening.push(url)
+        this.buried=true
+        break
+      }
+      case 'Inspector.targetCrashed': this.stop(fail('crashed','The page crashed.')); break
+      default: return
+    }
+    this.wake()
+  }
+
+  // The new document has a context of its own, except in a popup that keeps the window of its first,
+  // empty document. If the old context still answers after the change, it is now the one of the new.
+  #inherit() {
+    const {context,docGen}=this
+    if(!context) return
+    this.context=null
+    this.send('Runtime.evaluate',{expression:'1',uniqueContextId:context.id}).then(()=>{
+      if(this.context || this.docGen!==docGen) return
+      this.context={...context,docGen,given:new Map(),own:new Map()}
+      this.wake()
+    },()=>{})
+  }
+
+  // Nothing may work on a document that navigate would refuse. Leave it at once, and say so
+  // until the caller goes somewhere else. The page of a person stays, and is only off limits.
+  #admit(url) {
+    const {attached}=this.browser
+    this.broken=url.startsWith('chrome-error:')
+    if(this.broken || permitted(url)) { if(attached) this.banned=''; return }
+    this.banned=publicUrl(url)||'invalid'
+    if(!attached) this.send('Page.navigate',{url:'about:blank'}).catch(()=>{})
+  }
+  // Throws when a step has no business on the current document.
+  check({acts=false,docGen}={}) {
+    if(this.banned) throw fail('blocked_url','The page opened a blocked document ('+this.banned+'). Navigate to a web page first.')
+    if(acts && this.broken) throw fail('blocked_url','Chrome shows an error page. Navigate to a web page first.')
+    if(docGen!==undefined && docGen!==this.docGen) throw fail('stale','The page was replaced by another document. Take a new snapshot.')
+  }
+
+  // Between the last look at docGen and the arrival of an input, the page can still go. In a browser of
+  // our own that has no window, every document refuses input that it did not ask for. Anywhere else
+  // each document that comes from now on is told to, until the returned end. Once this has an answer,
+  // a new document either has the order or is known here.
+  brace() {
+    if(this.browser.alone) return {ready:undefined,end() {}}
+    // Without a signal, because an order that nobody knows of could not be taken back.
+    const ready=this.send('Page.addScriptToEvaluateOnNewDocument',{source:'self.'+world+'?.brace()',worldName:world})
+    ready.catch(()=>{})
+    return {ready,end:()=>{ ready.then(({identifier})=>this.send('Page.removeScriptToEvaluateOnNewDocument',{identifier})).catch(()=>{}) }}
+  }
+
+  get arrived() { return !this.coming && this.loaders.some(l=>l.id===this.loader && l.events.has('DOMContentLoaded')) }
+  // A tab that was opened a moment ago can still be loading. One that never gets there is taken as it is.
+  async arrive(signal) {
+    try { await this.until(()=>this.arrived,AbortSignal.any([signal,AbortSignal.timeout(3000)])) }
+    catch(e) { if(signal.aborted || this.failure) throw e }
+  }
+
+  // Call the page library. A navigation can replace the document at any time. Repeat
+  // the call in the new one only if it has no effect of its own. With op the call can
+  // change the page. It counts as an attempt from before it is sent, until the page
+  // itself answers that it changed nothing. With docGen no other document gets the call.
+  async page(name,args,signal,{repeat=false,op,docGen}={}) {
+    const replaced=()=>docGen!==undefined && docGen!==this.docGen
+    for(;;) {
+      const context=await this.until(()=>replaced() || this.context,signal)
+      if(replaced()) this.check({docGen})
+      let reply
+      try {
+        const input=typeof args==='function' ? args() : {...args}
+        if(input.control!==undefined) {
+          input.control=context.own.get(input.control)
+          if(input.control===undefined) throw fail('stale','That control is gone. Take a new snapshot.')
+        }
+        const before=op?.attempted
+        if(op && !this.failure && !signal?.aborted) op.attempted=true
+        const {result,exceptionDetails}=await this.send('Runtime.evaluate',{returnByValue:true,awaitPromise:true,uniqueContextId:context.id,
+          expression:world+'('+JSON.stringify(name)+','+JSON.stringify(input)+')'},signal)
+        if(exceptionDetails) throw fail('page',clean(exceptionDetails.exception?.description??exceptionDetails.text))
+        reply=JSON.parse(result.value)
+        if(op && !reply.touched) op.attempted=before
+        if(reply.denied) this.denied.push(...reply.denied.map(url=>publicUrl(url)||'invalid'))
+      } catch(e) {
+        const gone=e.code==='protocol' && /context|navigated|collected|uniqueContextId/i.test(e.message)
+        if(!gone) throw e
+        if(this.context===context) this.context=null
+        if(!repeat) throw fail('navigated','The page changed during this step. Take a new snapshot.')
+        continue
+      }
+      const number=id=>{
+        let control=context.given.get(id)
+        if(!control) { context.given.set(id,control=++controls); context.own.set(control,id) }
+        return control
+      }
+      if(reply.error) {
+        const {code,message,candidates,options}=reply.error
+        throw fail(code,clean(message),{...(candidates && {candidates:candidates.map(({id,name,...c})=>({control:number(id),...c,name:clean(name)}))}),
+          ...(options && {options:options.map(clean)})})
+      }
+      const {value}=reply
+      if(value?.controls) value.controls=value.controls.map(({id,...row})=>presentRow(row,number(id)))
+      return value && Object.assign(value,{docGen:context.docGen})
+    }
+  }
+}
+
+// A browser and its tabs. How it starts and how it ends is up to the two kinds below.
+class Connection extends Line {
+  sequence=0
+  calls=new Map()
+  pages=new Map() // Every tab that Chrome tells of, in the order in which they came.
+  sessions=new Map() // The tabs that are attached.
+  active=null
+  ready=false
+  attached=false // The browser belongs to somebody else.
+  denies=false // It was told to save no download.
+
+  // Nobody else can press or type here.
+  get alone() { return !!this.headless && !this.attached }
+
+  async connect(url,signal) {
+    // A busy computer can refuse a first try. Nothing has been sent by then, so another one is safe.
+    for(let tries=1;;tries++) {
+      try { await abortable(this.#dial(url),signal); break }
+      catch(e) {
+        if(tries>=4 || signal.aborted || this.failure) throw e
+        await pause(100,undefined,{signal})
+      }
+    }
+    await this.send('Target.setDiscoverTargets',{discover:true,filter:[{type:'page'}]},signal)
+    // No file is saved on the host. Chrome has no such rule for a single tab, so while a guest is
+    // there, it holds for the whole browser. A guest takes it back when it goes, and Chrome does
+    // that itself when a connection is lost. A rule that another client had set is not kept.
+    this.denies=true
+    await this.send('Browser.setDownloadBehavior',{behavior:'deny'},signal)
+  }
+
+  #dial(url) {
+    const ws=this.ws=new WebSocket(url)
+    return new Promise((done,reject)=>{
+      ws.onmessage=event=>this.#receive(event.data)
+      ws.onopen=()=>{
+        ws.onclose=()=>this.stop(fail('closed','The connection to Chrome closed.'))
+        done()
+      }
+      ws.onerror=({error})=>reject(fail(this.attached ? 'attach' : 'launch','Could not connect to Chrome'+(error?.cause??error ? ': '+(error.cause??error).message : '.'),{attempted:false}))
+    })
+  }
+
+  #receive(data) {
+    const {id,error,result,method,params:p,sessionId}=JSON.parse(data)
+    if(id) {
+      const call=this.calls.get(id)
+      if(!call) return
+      this.calls.delete(id)
+      if(error) call.reject(fail('protocol',error.message))
+      else call.resolve(result)
+      return
+    }
+    if(sessionId) return this.sessions.get(sessionId)?.receive(method,p)
+    switch(method) {
+      case 'Target.targetCreated':
+      case 'Target.targetInfoChanged': this.#note(p.targetInfo); break
+      case 'Target.targetDestroyed': {
+        const page=this.pages.get(p.targetId)
+        this.pages.delete(p.targetId)
+        if(page?.tab) this.#lose(page.tab)
+        break
+      }
+      case 'Target.attachedToTarget': {
+        const page=this.#note(p.targetInfo)
+        if(!page || page.barred || page.tab) {
+          // The page that opened a tab stands still for as long as the tab waits.
+          if(p.waitingForDebugger) new Line(this,p.sessionId).send('Runtime.runIfWaitingForDebugger').catch(()=>{})
+          break
+        }
+        const tab=page.tab=new Tab(this,page,p.sessionId)
+        this.sessions.set(p.sessionId,tab)
+        tab.prepared=tab.prepare(p.waitingForDebugger)
+        tab.prepared.catch(()=>{})
+        break
+      }
+      case 'Target.detachedFromTarget': {
+        const tab=this.sessions.get(p.sessionId)
+        if(tab) this.#lose(tab)
+        break
+      }
+      default: return
+    }
+    this.wake()
+  }
+  #lose(tab) {
+    const page=this.pages.get(tab.id)
+    if(page?.tab===tab) page.tab=page.joining=null
+    this.sessions.delete(tab.sessionId)
+    tab.stop(fail('closed','The tab was closed. Use switchTab to go on in another one.'))
+  }
+
+  // Keep up with one tab of the browser. One that a page opened for a blocked document is closed.
+  // The other tabs of a person are none of our business, whatever they show.
+  #note({targetId:id,type,subtype,url,title,openerId,browserContextId:context}) {
+    if(type!=='page' || subtype) return
+    const opener=this.pages.get(openerId)?.tab
+    let page=this.pages.get(id)
+    if(!page) {
+      // A new tab has no URL yet. The window.open just before it says what it is for.
+      const asked=opener?.opening.shift()
+      this.pages.set(id,page={id,opener:openerId,asked,tab:null,joining:null,barred:false})
+      if(asked && !permitted(asked)) this.#shut(page)
+      else if(this.attached && opener) this.#join(page).catch(()=>{})
+      if(this.active) this.active.buried=true
+    }
+    Object.assign(page,{url,title,context})
+    if(!page.barred && !page.tab?.used && url && !permitted(url) && (opener || !this.attached)) {
+      ;(opener??this.active)?.denied.push(publicUrl(url))
+      this.#shut(page)
+    }
+    return page
+  }
+  #shut(page) {
+    page.barred=true
+    this.send('Target.closeTarget',{targetId:page.id}).catch(()=>{})
+  }
+  #join(page) {
+    return page.joining??=this.send('Target.attachToTarget',{targetId:page.id,flatten:true}).catch(e=>{
+      page.joining=null
+      throw e.code==='protocol' ? fail('not_found','That tab is gone. Use listTabs.') : e
+    })
+  }
+
+  // The tab with its guards in place. In an owned browser each tab has them from the start.
+  async join(id,signal) {
+    const page=this.pages.get(id)
+    if(page && !page.tab) await abortable(this.#join(page),signal)
+    if(!page?.tab) throw fail('not_found','That tab is gone. Use listTabs.')
+    const {tab}=page
+    await abortable(tab.prepared,signal)
+    return tab
+  }
+  // A new tab starts empty, so that its first page already meets every guard.
+  async create(signal) {
+    const {targetId}=await this.send('Target.createTarget',{url:'about:blank'},signal)
+    return this.join(targetId,signal)
+  }
+  // It is out of the list at once, and Chrome closes it when it can.
+  drop(tab) {
+    const page=this.pages.get(tab.id)
+    if(page) this.#shut(page)
+  }
+  use(tab) {
+    this.active=tab
+    this.context=this.pages.get(tab.id)?.context??this.context
+    Object.assign(tab,{used:true,buried:false,mark:undefined})
+  }
+  async raise(tab,signal) {
+    await this.send('Target.activateTarget',{targetId:tab.id},signal)
+    this.use(tab)
+  }
+
+  // A tab is announced before this answer comes, so none is missing. The tabs of another
+  // profile, such as private ones, and the pages of Chrome's own tools and extensions stay out.
+  async list(signal) {
+    const {targetInfos}=await this.send('Target.getTargets',{filter:[{type:'page'}]},signal)
+    for(const {targetId,url,title} of targetInfos) if(this.pages.has(targetId)) Object.assign(this.pages.get(targetId),{url,title})
+    return [...this.pages.values()].filter(page=>!page.barred && page.context===this.context && !/^(?:devtools|chrome-extension|chrome-untrusted):/.test(page.url))
+  }
+
+  stop(reason) {
+    super.stop(reason)
+    for(const tab of this.sessions.values()) tab.stop(this.failure)
+    // It can have lost its session before.
+    this.active?.stop(this.failure)
+  }
+}
+
+class Chrome extends Connection {
   persistent=false
   lock=undefined
   started=false // Our own child got the profile, and did not hand it over.
 
   constructor({path,root,profileDir,headless,viewport}) {
+    super()
     this.viewport=viewport
     this.headless=headless
     this.path=path
@@ -1349,221 +1920,22 @@ class Chrome {
       child.once('exit',code=>reject(fail('launch','Chrome exited during startup with code '+code+'. '+log.trim().slice(-300),{exited:true})))
       child.stderr.setEncoding('utf8').on('data',part=>{
         log=(log+part).slice(-4000)
-        const found=/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\/devtools\/browser\//.exec(log)
-        if(found) done(Number(found[1]))
+        const found=/DevTools listening on (ws:\/\/127\.0\.0\.1:(\d+)\/devtools\/browser\/[\w-]+)\s/.exec(log)
+        if(found) done({url:found[1],port:Number(found[2])})
         else if(/Cannot start http server for devtools/i.test(log)) reject(fail('port','The debugging port is taken.'))
       })
     }),signal).catch(async e=>{ await this.#kill(); throw e })
-    if(browser!==port) throw fail('launch','Chrome opened an unexpected debugging port.')
+    if(browser.port!==port) throw fail('launch','Chrome opened an unexpected debugging port.')
     this.started=true
     child.once('exit',()=>this.stop(fail('closed','Chrome exited.')))
-    let page
-    while(!page) {
-      page=(await getJson(port,'/json/list',signal)).find(t=>t.type==='page')
-      if(!page) await pause(10,undefined,{signal})
-    }
-    this.pageId=page.id
-    await this.#connect('ws://127.0.0.1:'+port+'/devtools/page/'+encodeURIComponent(page.id),signal)
-  }
-
-  async #connect(url,signal) {
-    const ws=this.ws=new WebSocket(url)
-    ws.onmessage=event=>this.#receive(event.data)
-    ws.onclose=()=>this.stop(fail('closed','The connection to Chrome closed.'))
-    await abortable(new Promise((done,reject)=>{
-      ws.onopen=done
-      ws.onerror=()=>reject(fail('launch','Could not connect to Chrome.'))
-    }),signal)
-    const {width,height}=this.viewport
-    const send=(method,params)=>this.send(method,params,signal)
-    const {frame}=(await send('Page.getFrameTree')).frameTree
-    this.frame=frame.id
-    this.loader=frame.loaderId
-    this.docGen=++documents
-    const rootEvent='r'+crypto.randomUUID(), library=librarySource({world,binding,rootEvent,strict:this.headless})
-    await Promise.all([
-      send('Page.enable'),
-      send('Runtime.enable'),
-      send('Page.setLifecycleEventsEnabled',{enabled:true}),
-      // The page reports each press that it lets through. A navigation cannot hide that.
-      send('Runtime.addBinding',{name:binding,executionContextName:world}),
-      send('Page.addScriptToEvaluateOnNewDocument',{source:library,worldName:world,runImmediately:true}),
-      send('Page.addScriptToEvaluateOnNewDocument',{source:'('+shadowHook+')('+JSON.stringify(rootEvent)+')',runImmediately:true}),
-      // A redirect is judged before Chrome follows it. A new tab is judged when it appears.
-      send('Fetch.enable',{patterns:[{urlPattern:'*',resourceType:'Document',requestStage:'Response'}]}),
-      send('Target.setDiscoverTargets',{discover:true,filter:[{type:'page'}]}),
-      send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false}),
-      send('Emulation.setFocusEmulationEnabled',{enabled:true}),
-      // Nothing may reach the host: no saved file and no native file dialog.
-      send('Browser.setDownloadBehavior',{behavior:'deny'}),
-      send('Page.setInterceptFileChooserDialog',{enabled:true,cancel:true})
-    ])
+    await this.connect(browser.url,signal)
+    // Every tab waits before its first script until it has its guards, also one that a page opens.
+    await this.send('Target.setAutoAttach',{autoAttach:true,waitForDebuggerOnStart:true,flatten:true,filter:[{type:'page'}]},signal)
+    const tabs=await this.until(()=>this.sessions.size && [...this.sessions.values()],signal)
+    const tab=tabs.find(tab=>this.pages.get(tab.id)?.url==='about:blank')??tabs[0]
+    await abortable(tab.prepared,signal)
+    this.use(tab)
     this.ready=true
-  }
-
-  #receive(data) {
-    const message=JSON.parse(data)
-    if(message.id) {
-      const call=this.pending.get(message.id)
-      if(!call) return
-      this.pending.delete(message.id)
-      if(message.error) call.reject(fail('protocol',message.error.message))
-      else call.resolve(message.result)
-      return
-    }
-    const p=message.params
-    switch(message.method) {
-      case 'Runtime.executionContextCreated':
-        // Control IDs keep counting across documents, so an old one can never bind to a new page.
-        if(p.context.name===world && p.context.auxData?.frameId===this.frame) this.context={id:p.context.uniqueId,base:controls,docGen:this.docGen}
-        break
-      case 'Runtime.bindingCalled': if(p.name===binding) this.presses++; break
-      case 'Page.frameNavigated':
-        // A move within a document, such as to #part, has an event of its own and is not one of these.
-        if(p.frame.id!==this.frame || p.frame.loaderId===this.loader) break
-        this.loader=p.frame.loaderId
-        this.docGen=++documents
-        this.#admit(p.frame.url)
-        break
-      case 'Fetch.requestPaused': {
-        const to=p.responseStatusCode>=300 && p.responseStatusCode<400 && p.responseHeaders?.find(h=>/^location$/i.test(h.name))?.value
-        const barred=to && !permitted(URL.parse(to,p.request.url)?.href)
-        if(barred) this.denied.push(publicUrl(URL.parse(to,p.request.url)?.href)||'invalid')
-        // Aborted leaves the current document in place.
-        this.send(barred ? 'Fetch.failRequest' : 'Fetch.continueRequest',{requestId:p.requestId,...(barred && {errorReason:'Aborted'})}).catch(()=>{})
-        break
-      }
-      case 'Runtime.executionContextDestroyed':
-        if(p.executionContextUniqueId===this.context?.id) this.context=null
-        break
-      case 'Runtime.executionContextsCleared': this.context=null; break
-      case 'Page.lifecycleEvent': {
-        if(p.frameId!==this.frame) break
-        let loader=this.loaders.find(l=>l.id===p.loaderId)
-        if(!loader) {
-          this.loaders.push(loader={id:p.loaderId,events:new Set()})
-          if(this.loaders.length>16) this.loaders.shift()
-        }
-        loader.events.add(p.name)
-        break
-      }
-      case 'Page.javascriptDialogOpening': {
-        // A dialog blocks the page. Agree to nothing: confirm and prompt are cancelled.
-        const accept=p.type==='alert' || p.type==='beforeunload'
-        this.dialogs.push({type:p.type,message:clean(String(p.message)).slice(0,300),accepted:accept})
-        this.send('Page.handleJavaScriptDialog',{accept}).catch(()=>{})
-        break
-      }
-      case 'Page.windowOpen': {
-        const allowed=permitted(p.url||'about:blank')
-        ;(allowed ? this.popups : this.denied).push(publicUrl(p.url||'about:blank'))
-        this.opening.push(allowed)
-        this.buried=true
-        break
-      }
-      case 'Target.targetCreated':
-      case 'Target.targetInfoChanged': {
-        const {targetId,type,url}=p.targetInfo
-        if(type!=='page' || targetId===this.pageId) break
-        // A new tab has no URL yet. The window.open just before it says what it is for.
-        const barred=message.method==='Target.targetCreated' && this.opening.shift()===false
-        if(!barred && (!url || permitted(url))) break
-        if(!barred) this.denied.push(publicUrl(url))
-        this.send('Target.closeTarget',{targetId}).catch(()=>{})
-        break
-      }
-      case 'Inspector.targetCrashed': this.stop(fail('crashed','The page crashed.')); break
-      default: return
-    }
-    for(const check of [...this.waiters]) check()
-  }
-
-  // Nothing may work on a document that navigate would refuse. Leave it at once, and say so
-  // until the caller goes somewhere else.
-  #admit(url) {
-    this.broken=url.startsWith('chrome-error:')
-    if(this.broken || permitted(url)) return
-    this.banned=publicUrl(url)||'invalid'
-    this.send('Page.navigate',{url:'about:blank'}).catch(()=>{})
-  }
-  // Throws when a step has no business on the current document.
-  check({acts=false,docGen}={}) {
-    if(this.banned) throw fail('blocked_url','The page opened a blocked document ('+this.banned+'). Navigate to a web page first.')
-    if(acts && this.broken) throw fail('blocked_url','Chrome shows an error page. Navigate to a web page first.')
-    if(docGen!==undefined && docGen!==this.docGen) throw fail('stale','The page was replaced by another document. Take a new snapshot.')
-  }
-
-  send(method,params={},signal) {
-    return new Promise((done,reject)=>{
-      if(this.failure) return reject(this.failure)
-      if(signal?.aborted) return reject(signal.reason)
-      const id=++this.sequence
-      const stop=()=>{ this.pending.delete(id); reject(signal.reason) }
-      const settle=end=>value=>{ signal?.removeEventListener('abort',stop); end(value) }
-      signal?.addEventListener('abort',stop,{once:true})
-      this.pending.set(id,{resolve:settle(done),reject:settle(reject)})
-      this.ws.send(JSON.stringify({id,method,params}))
-    })
-  }
-
-  // Resolves as soon as an event makes the test true.
-  until(test,signal) {
-    let check
-    return abortable(new Promise((done,reject)=>{
-      check=()=>{ const value=test(); if(value) done(value); else if(this.failure) reject(this.failure) }
-      this.waiters.add(check)
-      check()
-    }),signal).finally(()=>this.waiters.delete(check))
-  }
-
-  // Call the page library. A navigation can replace the document at any time. Repeat
-  // the call in the new one only if it has no effect of its own. With op the call can
-  // change the page. It counts as an attempt from before it is sent, until the page
-  // itself answers that it changed nothing.
-  async page(name,args,signal,{repeat=false,op}={}) {
-    for(;;) {
-      const context=await this.until(()=>this.context,signal)
-      let reply
-      try {
-        const input=typeof args==='function' ? args() : {...args}
-        if(input.control!==undefined) {
-          if(input.control<=context.base || input.control>controls) throw fail('stale','That control is gone. Take a new snapshot.')
-          input.control-=context.base
-        }
-        const before=op?.attempted
-        if(op && !this.failure && !signal?.aborted) op.attempted=true
-        const {result,exceptionDetails}=await this.send('Runtime.evaluate',{returnByValue:true,awaitPromise:true,uniqueContextId:context.id,
-          expression:world+'('+JSON.stringify(name)+','+JSON.stringify(input)+')'},signal)
-        if(exceptionDetails) throw fail('page',clean(exceptionDetails.exception?.description??exceptionDetails.text))
-        reply=JSON.parse(result.value)
-        if(op && !reply.touched) op.attempted=before
-        if(reply.denied) this.denied.push(...reply.denied.map(url=>publicUrl(url)||'invalid'))
-      } catch(e) {
-        const gone=e.code==='protocol' && /context|navigated|collected|uniqueContextId/i.test(e.message)
-        if(!gone) throw e
-        if(this.context===context) this.context=null
-        if(!repeat) throw fail('navigated','The page changed during this step. Take a new snapshot.')
-        continue
-      }
-      const number=id=>{ const control=context.base+id; if(control>controls) controls=control; return control }
-      if(reply.error) {
-        const {code,message,candidates,options}=reply.error
-        throw fail(code,clean(message),{...(candidates && {candidates:candidates.map(({id,name,...c})=>({control:number(id),...c,name:clean(name)}))}),
-          ...(options && {options:options.map(clean)})})
-      }
-      const {value}=reply
-      if(value?.controls) value.controls=value.controls.map(({id,...row})=>presentRow(row,number(id)))
-      return value && Object.assign(value,{docGen:context.docGen})
-    }
-  }
-
-  // Reject everything that still waits. The first reason wins.
-  stop(reason) {
-    this.failure??=reason
-    this.ready=false
-    for(const call of this.pending.values()) call.reject(this.failure)
-    this.pending.clear()
-    for(const check of [...this.waiters]) check()
   }
 
   async #kill() {
@@ -1622,6 +1994,53 @@ class Chrome {
   }
 }
 
+// A guest in a browser that runs already. It knows neither the process nor the profile, so
+// there is nothing here that could end the one or delete the other.
+class Guest extends Connection {
+  attached=true
+  viewport=null // The window of a person keeps its size.
+
+  constructor(address) {
+    super()
+    this.address=address
+  }
+
+  // Resolves to the ID of the tab that was used last, if there is one on a web page.
+  async start(signal) {
+    const {address}=this
+    if(proxied(address)) throw fail('attach','NODE_USE_ENV_PROXY sends this connection to a proxy. Add '+address.host+' to NO_PROXY.',{attempted:false})
+    await this.connect(address.url??await browserUrl(address,signal),signal)
+    this.headless=/\bHeadless/.test((await this.send('Browser.getVersion',{},signal)).userAgent)
+    // Chrome lists its tabs by their last use. Not every debugging server has that list.
+    const recent=await getJson(address,'/json/list',signal).catch(()=>[])
+    signal.throwIfAborted()
+    const fits=id=>permitted(this.pages.get(id)?.url)
+    if(address.page && !fits(address.page)) throw fail(this.pages.has(address.page) ? 'blocked_url' : 'not_found','The tab of that cdpUrl is '+(this.pages.has(address.page) ? 'not on a web page.' : 'gone.'),{attempted:false})
+    return address.page??[...(Array.isArray(recent) ? recent.map(t=>t?.id) : []),...this.pages.keys()].find(fits)
+  }
+
+  // Only hang up. The pages go on without us, so nothing of ours may stay in the way there.
+  dispose() {
+    return this.disposal??=(async()=>{
+      const tabs=[...this.sessions.values()].filter(tab=>tab.context && !tab.failure)
+      this.stop(fail('closed','The browser was closed.'))
+      const {ws}=this
+      if(ws?.readyState===WebSocket.OPEN) {
+        const say=(method,params,sessionId)=>{ ws.send(JSON.stringify({id:++this.sequence,method,params,...(sessionId && {sessionId})})); return this.sequence }
+        for(const {sessionId,context} of tabs) say('Runtime.evaluate',{uniqueContextId:context.id,expression:world+'("release")'},sessionId)
+        if(this.denies) {
+          // Downloads work again before close returns. The end of the connection also settles this call.
+          const id=say('Browser.setDownloadBehavior',{behavior:'default'})
+          await Promise.race([new Promise(done=>this.calls.set(id,{line:this,resolve:done,reject:done})),pause(1000,undefined,{ref:false})])
+        }
+      }
+      const gone=new Promise(done=>ws ? ws.addEventListener('close',done,{once:true}) : done())
+      if(ws && ws.readyState!==WebSocket.CLOSED) { ws.close(); await Promise.race([gone,pause(1000,undefined,{ref:false})]) }
+      return {ok:true,exited:false,profileRemoved:false,attached:true}
+    })()
+  }
+}
+
 // ---------------------------------------------------------------- images
 
 // Read the real size from the image, because callers map its pixels to the page.
@@ -1668,6 +2087,8 @@ function queryOf({control,selector,target,role,exact}) {
   return control!==undefined ? {control,expect:named} : selector!==undefined ? {selector,expect:named} : named
 }
 
+// Under way while the step looks for its control. Whoever awaits it gets the error.
+const early=op=>{ const braced=op.brace(); braced.catch(()=>{}); return braced }
 const dropdowns=['combobox','listbox']
 const same=(a,b)=>!!norm(b) && (norm(a)===norm(b) || norm(a)===norm(clean(b)))
 // Whether a press may go ahead, judged on the live labels at the very point that it lands on.
@@ -1736,6 +2157,37 @@ function exposures({foreign,text,fields}) {
     foreign>0 && 'unreadable frame'].filter(Boolean)
 }
 
+// ---------------------------------------------------------------- tabs
+
+const addressOf=page=>page.url||page.asked||'about:blank'
+// A page without a title gets its address as one, and that can hold a secret.
+function showTab(page,active) {
+  const url=publicUrl(addressOf(page)), title=page.title??''
+  let host=''
+  try { ({host}=new URL(addressOf(page))) } catch { /* It has no address yet. */ }
+  const bare=title===addressOf(page) || host && title.startsWith(host) && !/\s/.test(title)
+  return {tabId:page.id,url,title:bare ? '' : clean(title),active}
+}
+// A whole title or URL comes before a part of one. A part must fit exactly one tab.
+function tabFrom(tabs,target) {
+  const missing=()=>fail('not_found','No tab matches '+JSON.stringify(target)+'. Use listTabs.')
+  if(typeof target==='number') {
+    if(!whole(target,0,Number.MAX_SAFE_INTEGER)) throw fail('invalid','A tab number counts from 0.')
+    if(!tabs[target]) throw missing()
+    return tabs[target]
+  }
+  if(!label(target)) throw fail('invalid','Name a tab by its tabId, its number or a part of its title or URL.')
+  const own=tabs.find(page=>page.id===target), wanted=norm(target)
+  if(own) return own
+  for(const fits of [text=>text===wanted,text=>text.includes(wanted)]) {
+    const hits=tabs.filter(page=>{ const {title,url}=showTab(page); return fits(norm(title)) || fits(norm(url)) })
+    if(hits.length>1) throw fail('ambiguous','Ambiguous tab '+JSON.stringify(target)+': '+hits.length+' matches. Pass a tabId.',
+      {tabs:hits.slice(0,8).map(page=>{ const {tabId,url,title}=showTab(page); return {tabId,url,title} })})
+    if(hits.length) return hits[0]
+  }
+  throw missing()
+}
+
 export class CdpBrowser {
   #options
   #chrome=null
@@ -1757,8 +2209,10 @@ export class CdpBrowser {
   }
 
   // Run one operation under a deadline and the caller's signal. Operations that act
-  // take turns, because two interleaved mouse presses would corrupt each other.
-  async #run(name,{signal,timeoutMs=this.#options.timeoutMs,acts=false,docGen},work) {
+  // take turns, because two interleaved mouse presses would corrupt each other. An operation
+  // stays with the tab that is active when its turn comes. With tabs it is about the tabs
+  // themselves, so it also works while the active one is gone or on a blocked page.
+  async #run(name,{signal,timeoutMs=this.#options.timeoutMs,acts=false,docGen,tabs=false},work) {
     if(docGen!==undefined && !whole(docGen,1,Number.MAX_SAFE_INTEGER)) throw fail('invalid','docGen must be the number from a snapshot.')
     signal?.throwIfAborted()
     const chrome=this.#chrome
@@ -1768,30 +2222,54 @@ export class CdpBrowser {
     const timer=setTimeout(()=>scope.abort(fail('timeout',name+' timed out after '+timeoutMs+' ms')),timeoutMs)
     const relay=()=>scope.abort(signal.reason)
     signal?.addEventListener('abort',relay,{once:true})
+    let release, dialogs, popups, brace
+    // A step belongs to one document: that of the caller's docGen, or else the first one that answers.
+    // Only a call that may be repeated, and so has no effect, can also ask the next one.
+    let own=docGen
+    const ask=async(call,args,options)=>{
+      if(options?.repeat) return op.tab.page(call,args,scope.signal,options)
+      const reply=await op.tab.page(call,args,scope.signal,{...options,docGen:own})
+      own??=reply?.docGen
+      return reply
+    }
     const op={chrome,signal:scope.signal,attempted:false,left:()=>Math.max(0,start+timeoutMs-performance.now()),
-      send:(method,params)=>chrome.send(method,params,scope.signal),
-      page:(call,args,options)=>chrome.page(call,args,scope.signal,options),
+      send:(method,params)=>op.tab.send(method,params,scope.signal),
+      page:ask,
       // These two can change the page. The mark is set before anything is sent.
-      act:(call,args,options)=>chrome.page(call,args,scope.signal,{...options,op}),
-      input:(method,params)=>{ if(!chrome.failure && !scope.signal.aborted) op.attempted=true; return chrome.send(method,params,scope.signal) }}
-    const dialogs=chrome.dialogs.length, popups=chrome.popups.length
-    let release
+      act:(call,args,options)=>ask(call,args,{...options,op}),
+      // The last look on this side happens in the same turn as the dispatch, for every single input.
+      input:(method,params)=>{
+        op.tab.check({acts:true,docGen:own})
+        if(!op.tab.failure && !scope.signal.aborted) op.attempted=true
+        return op.tab.send(method,params,scope.signal)
+      },
+      // Call it early, so that nobody has to wait, and await it before the first input.
+      brace:()=>abortable(Promise.resolve((brace??=op.tab.brace()).ready),scope.signal),
+      // What happens in this tab from now on is told with the result.
+      on:tab=>{ op.tab=tab; dialogs=tab.dialogs.length; popups=tab.popups.length }}
     try {
       if(acts) release=await this.#turn(scope.signal)
-      if(name!=='navigate') chrome.check({acts,docGen})
-      // A popup puts this page in a background tab, where a capture can wait for a frame
-      // forever. Only a headless browser has no window that this could raise on the host.
-      if(chrome.buried && chrome.headless) await op.send('Page.bringToFront')
-      const result=await work(op)
-      if(name!=='navigate') chrome.check()
-      const extra={...(chrome.dialogs.length>dialogs && {dialogs:chrome.dialogs.slice(dialogs)}),
-        ...(chrome.popups.length>popups && {popups:chrome.popups.slice(popups)}),
+      op.on(chrome.active)
+      if(!tabs) {
+        if(op.tab.failure) throw op.tab.failure
+        if(name!=='navigate') op.tab.check({acts,docGen})
+        // A popup puts this page in a background tab, where a capture can wait for a frame
+        // forever. Only a headless browser has no window that this could raise on the host.
+        if(op.tab.buried && chrome.headless) await op.send('Page.bringToFront')
+      }
+      const result=await work(op), {tab}=op
+      // A list has no room for more. What there is to tell waits for the next step.
+      if(Array.isArray(result)) return result
+      if(name!=='navigate') tab.check()
+      const extra={...(tab.dialogs.length>dialogs && {dialogs:tab.dialogs.slice(dialogs)}),
+        ...(tab.popups.length>popups && {popups:tab.popups.slice(popups)}),
         // Blocked navigations and tabs, also one that the page tried after the last step.
-        ...(chrome.denied.length && {blocked:chrome.denied.splice(0)})}
+        ...(tab.denied.length && {blocked:tab.denied.splice(0)})}
       return {...result,...extra,ms:round(performance.now()-start)}
     } catch(e) {
-      throw op.attempted ? uncertain(e,e===chrome.failure || e===signal?.reason) : e
+      throw op.attempted ? uncertain(e,e===chrome.failure || e===op.tab.failure || e===signal?.reason) : e
     } finally {
+      brace?.end()
       release?.()
       clearTimeout(timer)
       signal?.removeEventListener('abort',relay)
@@ -1807,23 +2285,37 @@ export class CdpBrowser {
     return release
   }
 
-  async open({url='about:blank',headless=this.#options.headless,timeoutMs=this.#options.timeoutMs,signal}={}) {
-    const start=performance.now(), href=allowedUrl(url)
+  // cdpUrl is the debugging port of a browser that runs already, such as http://127.0.0.1:9222.
+  // Without a url it goes on in the tab that was used last there. A url gets a tab of its own, so
+  // that it never replaces a page of a person. pageId is the tabId of the active tab.
+  async open({url='about:blank',headless=this.#options.headless,cdpUrl,persistent,profileDir,timeoutMs=this.#options.timeoutMs,signal}={}) {
+    const start=performance.now(), href=allowedUrl(url), address=cdpUrl===undefined ? undefined : debugAddress(cdpUrl)
+    if(address && (persistent || profileDir!==undefined || this.#options.profileDir!==undefined))
+      throw fail('invalid','cdpUrl is for a browser with a profile of its own, so it cannot be combined with persistent or profileDir.',{attempted:false})
     signal?.throwIfAborted()
     // Another open can start while this one waits, so look again after each close.
     while(this.#chrome) await this.close()
-    const path=this.#options.chromePath??findChromeExecutable()
-    if(!path || !existsSync(path)) throw fail('no_browser','Chrome or Edge was not found. Set CHROME_PATH.')
-    const chrome=this.#chrome=new Chrome({path,root:this.#options.root,profileDir:this.#options.profileDir,headless:headless!==false,viewport:this.#options.viewport})
+    const path=address ? undefined : this.#options.chromePath??findChromeExecutable()
+    if(!address && (!path || !existsSync(path))) throw fail('no_browser','Chrome or Edge was not found. Set CHROME_PATH.')
+    const chrome=this.#chrome=address ? new Guest(address) :
+      new Chrome({path,root:this.#options.root,profileDir:this.#options.profileDir,headless:headless!==false,viewport:this.#options.viewport})
     const scope=new AbortController()
     const timer=setTimeout(()=>scope.abort(fail('timeout','open timed out after '+timeoutMs+' ms')),timeoutMs)
     const relay=()=>scope.abort(signal.reason)
     signal?.addEventListener('abort',relay,{once:true})
     try {
-      await chrome.start(scope.signal)
-      const at=href==='about:blank' ? await chrome.page('place',{},scope.signal,{repeat:true}) : await this.#go(chrome,href,'domcontentloaded',scope.signal)
+      const last=await chrome.start(scope.signal), blank=href==='about:blank'
+      let at
+      if(address && (!blank || !last)) at=await this.#visit(chrome,href,'domcontentloaded',scope.signal)
+      else {
+        if(address) chrome.use(await chrome.join(last,scope.signal))
+        at=blank ? await chrome.active.page('place',{},scope.signal,{repeat:true}) : await this.#go(chrome.active,href,'domcontentloaded',scope.signal)
+      }
+      chrome.active.check()
+      chrome.ready=true
       this.#told=at.docGen
-      return {ok:true,pageId:chrome.pageId,url:publicUrl(at.url),title:clean(at.title),docGen:at.docGen,sameDocument:false,pid:chrome.child.pid,ms:round(performance.now()-start)}
+      return {ok:true,pageId:chrome.active.id,url:publicUrl(at.url),title:clean(at.title),docGen:at.docGen,sameDocument:false,
+        ...(address ? {attached:true} : {pid:chrome.child.pid}),ms:round(performance.now()-start)}
     } catch(e) {
       // A close or a crash during the launch can surface anywhere. Report the cause.
       const cause=scope.signal.aborted ? scope.signal.reason : chrome.failure??e
@@ -1835,22 +2327,34 @@ export class CdpBrowser {
     }
   }
 
-  async #go(chrome,href,waitUntil,signal) {
-    const event=loadEvents[waitUntil], denied=chrome.denied.length
-    chrome.banned=''
-    const {loaderId,errorText,isDownload}=await chrome.send('Page.navigate',{url:href},signal)
-    if(errorText && chrome.denied.length>denied) throw fail('blocked_url','The page redirected to a blocked URL ('+chrome.denied.pop()+').')
+  async #go(tab,href,waitUntil,signal) {
+    const event=loadEvents[waitUntil], denied=tab.denied.length
+    tab.banned=''
+    const {loaderId,errorText,isDownload}=await tab.send('Page.navigate',{url:href},signal)
+    if(errorText && tab.denied.length>denied) throw fail('blocked_url','The page redirected to a blocked URL ('+tab.denied.pop()+').')
     if(errorText || isDownload) throw fail('navigation','Navigation failed: '+(isDownload ? 'the URL is a download' : errorText))
     // No loader means a move within the same document. A redirect in the page can
     // replace our document before it is ready, so accept the ones after it too.
-    if(loaderId) await chrome.until(()=>{
-      const mine=chrome.loaders.findIndex(l=>l.id===loaderId)
-      return mine>=0 && chrome.loaders.slice(mine).some(l=>l.events.has(event)) && chrome.context
+    if(loaderId) await tab.until(()=>{
+      const mine=tab.loaders.findIndex(l=>l.id===loaderId)
+      return mine>=0 && tab.loaders.slice(mine).some(l=>l.events.has(event)) && tab.context
     },signal)
-    const at=await chrome.page('place',{},signal,{repeat:true})
-    chrome.check()
+    const at=await tab.page('place',{},signal,{repeat:true})
+    tab.check()
     if(!/^(?:https?:|about:blank)/.test(at.url)) throw fail('navigation','Navigation failed: the page could not be loaded')
     return {...at,sameDocument:!loaderId}
+  }
+  // Open an address in a new tab. If that fails, the tab goes again and the one before is back.
+  async #visit(chrome,href,waitUntil,signal,begin) {
+    const before=chrome.active, tab=await chrome.create(signal)
+    chrome.use(tab)
+    begin?.(tab)
+    try { return href==='about:blank' ? await tab.page('place',{},signal,{repeat:true}) : await this.#go(tab,href,waitUntil,signal) }
+    catch(e) {
+      chrome.drop(tab)
+      if(before) { chrome.use(before); chrome.raise(before).catch(()=>{}) }
+      throw e
+    }
   }
 
   async navigate(url,{waitUntil='domcontentloaded',timeoutMs=this.#options.timeoutMs,signal}={}) {
@@ -1858,23 +2362,103 @@ export class CdpBrowser {
     if(!Object.hasOwn(loadEvents,waitUntil)) throw fail('invalid','waitUntil must be '+Object.keys(loadEvents).join(', ')+'.')
     return this.#run('navigate',{signal,timeoutMs,acts:true},async op=>{
       op.attempted=true
-      const at=await this.#go(op.chrome,href,waitUntil,op.signal)
+      const at=await this.#go(op.tab,href,waitUntil,op.signal)
       this.#told=at.docGen
       return {ok:true,url:publicUrl(at.url),title:clean(at.title),docGen:at.docGen,sameDocument:at.sameDocument}
     })
   }
 
+  // ---- tabs. Every one of them follows the rules of the first. A tab that a page opens is in the
+  // list at once, but only switchTab makes it the active one.
+
+  async listTabs({timeoutMs,signal}={}) {
+    return this.#run('listTabs',{signal,timeoutMs,tabs:true},async({chrome,signal})=>
+      (await chrome.list(signal)).map(page=>showTab(page,page.id===chrome.active.id && !chrome.active.failure)))
+  }
+
+  async newTab(url='about:blank',{waitUntil='domcontentloaded',timeoutMs,signal}={}) {
+    const href=allowedUrl(url)
+    if(!Object.hasOwn(loadEvents,waitUntil)) throw fail('invalid','waitUntil must be '+Object.keys(loadEvents).join(', ')+'.')
+    return this.#run('newTab',{signal,timeoutMs,acts:true,tabs:true},async op=>
+      this.#here(await this.#visit(op.chrome,href,waitUntil,op.signal,tab=>{ op.on(tab); op.attempted=href!=='about:blank' }),op.tab))
+  }
+
+  // target is a tabId, a number from the list or a part of a title or URL that fits one tab only.
+  // The document of the tab is still the same one, so its docGen and its controls still count.
+  async switchTab(target,{timeoutMs,signal}={}) {
+    return this.#run('switchTab',{signal,timeoutMs,acts:true,tabs:true},async op=>{
+      const {chrome}=op, find=async()=>tabFrom(await chrome.list(op.signal),target)
+      const page=await find().catch(async e=>{
+        // A tab that is still loading has no title yet.
+        const late=[...chrome.sessions.values()].filter(tab=>!tab.arrived)
+        if(e.code!=='not_found' || typeof target==='number' || !late.length) throw e
+        await Promise.all(late.map(tab=>tab.arrive(op.signal).catch(()=>{})))
+        return find()
+      })
+      if(!permitted(addressOf(page))) throw fail('blocked_url','That tab is not on a web page.')
+      return this.#enter(op,await chrome.join(page.id,op.signal))
+    })
+  }
+
+  // Without a tabId it closes the active tab. The tab that opened that one comes next, or else its
+  // neighbour. The last tab that can be used stays, since close is what ends the browser.
+  async closeTab(tabId,{timeoutMs,signal}={}) {
+    if(tabId!==undefined && !label(tabId)) throw fail('invalid','tabId must be one from listTabs.')
+    return this.#run('closeTab',{signal,timeoutMs,acts:true,tabs:true},async op=>{
+      const {chrome}=op, tabs=await chrome.list(op.signal), id=tabId??chrome.active.id, at=tabs.findIndex(page=>page.id===id)
+      // The active tab can have closed itself. Then the change to the next one is left to do.
+      const leaves=id===chrome.active.id || !!chrome.active.failure
+      if(at<0 && id!==chrome.active.id) throw fail('not_found','No tab has that tabId. Use listTabs.')
+      const others=tabs.filter(page=>page.id!==id && permitted(addressOf(page)))
+      if(!others.length) throw fail('last_tab','That is the last tab. Use close to end the browser.')
+      const heir=leaves && (others.find(page=>page.id===tabs[at]?.opener)??others.find(page=>tabs.indexOf(page)>at)??others.at(-1))
+      // Be sure of the next tab before this one goes.
+      const next=heir ? await chrome.join(heir.id,op.signal) : chrome.active
+      if(at>=0) {
+        op.attempted=true
+        await chrome.send('Target.closeTarget',{targetId:id},op.signal)
+        await chrome.until(()=>!chrome.pages.has(id),op.signal)
+        op.attempted=false
+      }
+      if(heir) return {closed:id,...await this.#enter(op,next)}
+      return {closed:id,...this.#here(await op.page('place',{},{repeat:true}),op.tab)}
+    })
+  }
+
+  async #enter(op,tab) {
+    await op.chrome.raise(tab,op.signal)
+    op.on(tab)
+    await tab.arrive(op.signal)
+    tab.check()
+    return this.#here(await op.page('place',{},{repeat:true}),tab)
+  }
+  #here(at,tab) {
+    this.#told=at.docGen
+    return {ok:true,tabId:tab.id,url:publicUrl(at.url),title:clean(at.title),docGen:at.docGen}
+  }
+
   // Rows use the UIA type names, so the surface and macro code can read them as they are.
   // docGen changes only when another document replaces the page, never for a move to #part.
   // sameDocument says whether that is still the document of the last open, navigate or snapshot.
-  async snapshot({includeText=true,filter,limit=250,signal}={}) {
+  //
+  // With delta:true, controls has only what is new since the last snapshot: the added ones first, then
+  // the changed ones, and always the one with the focus and those of an open dialog. The others are
+  // counted, and their numbers still work. Everything else, such as text and hasPassword, still
+  // covers the whole page. A new document, another tab or fresh:true gives a full one, with
+  // delta:false. omitted counts the controls that no snapshot has shown as they are now.
+  async snapshot({includeText=true,filter,limit=250,delta=false,fresh=false,signal}={}) {
     if(!whole(limit,1,5000)) throw fail('invalid','limit must be from 1 to 5000.')
-    const pattern=filterOf(filter)
+    const pattern=filterOf(filter), mark=crypto.randomUUID()
     return this.#run('snapshot',{signal},async op=>{
-      const view=await op.page('snapshot',{text:includeText!==false,filter:pattern,limit},{repeat:true})
+      const {tab}=op, since=delta===true && fresh!==true ? tab.mark : undefined
+      const view=await op.page('snapshot',{text:includeText!==false,filter:pattern,limit,since,mark},{repeat:true})
+      // Only an answer that came through counts as seen. After any other one the next is full.
+      tab.mark=mark
       const sameDocument=view.docGen===this.#told
       this.#told=view.docGen
-      return {title:clean(view.title),url:publicUrl(view.url),docGen:view.docGen,sameDocument,controls:view.controls,text:clean(view.text),hasPassword:view.hasPassword,
+      return {title:clean(view.title),url:publicUrl(view.url),docGen:view.docGen,sameDocument,delta:view.delta,controls:view.controls,
+        ...(view.delta && {addedCount:view.addedCount,changedCount:view.changedCount,removedCount:view.removedCount,unchangedCount:view.unchangedCount,totalCount:view.totalCount}),
+        text:clean(view.text),hasPassword:view.hasPassword,
         // Never let a caller take a cut view as proof that something is absent.
         partial:!!(view.omitted || view.textCut || view.foreignFrames),
         ...(view.modal && {modal:clean(view.modal)}),...(view.omitted && {omitted:view.omitted}),...(view.textCut && {textCut:true}),
@@ -1886,19 +2470,18 @@ export class CdpBrowser {
   // the page lets the press pass only while they are the same. If a hover changed a label,
   // the page has not seen the press, so the new label is judged in the same way.
   async #press(op,spot,rules,{button='left',count=1,again=()=>op.page('aim',{id:spot.id,expect:{target:spot.name}})}={}) {
-    const {chrome}=op
+    const {tab}=op
     for(let passed=0,tries=0;;) {
+      await op.brace()
       authorize(spot,rules)
       const {x,y}=spot, events=[{type:'mouseMoved',x,y,button:'none',buttons:0}]
       for(let clickCount=passed+1;clickCount<=count;clickCount++)
         events.push({type:'mousePressed',x,y,button,buttons:buttonMask[button],clickCount},{type:'mouseReleased',x,y,button,buttons:0,clickCount})
-      // The last look on this side happens in the same turn as the dispatch.
-      chrome.check({acts:true,docGen:spot.docGen})
-      chrome.presses=0
+      tab.presses=0
       // Sent together, in order. Waiting for each reply would wait for a rendered frame.
       await Promise.all(events.map(event=>op.input('Input.dispatchMouseEvent',event)))
       const after=await op.page('landed',{},{repeat:true})
-      passed+=chrome.presses
+      passed+=tab.presses
       // In a new document there is nobody left to ask, but each press that passed was reported.
       if(after.armed ? after.seen && !after.refused : passed>=count) return after
       if(!after.armed) throw fail('navigated','The page changed before the click arrived. Take a new snapshot.')
@@ -1919,6 +2502,7 @@ export class CdpBrowser {
     if(byPoint && role!==undefined && !label(role)) throw fail('invalid','role must be a string.')
     const query=byPoint ? {x,y,expect:{role}} : queryOf({target,selector,control,role,exact})
     return this.#run('click',{signal,acts:true,docGen},async op=>{
+      early(op)
       const aim=()=>op.page(byPoint ? 'aimAt' : 'aim',query), spot=await aim()
       const again=byPoint ? aim : ()=>op.page('aim',{id:spot.id,expect:query.expect??query})
       const after=await this.#press(op,spot,{wanted:target,exactLabel,must:exactLabel!==undefined,allowCommit},{button,count:double ? 2 : 1,again})
@@ -1940,8 +2524,10 @@ export class CdpBrowser {
       if(shown) throw fail('commit_unauthorized','Enter would press "'+clean(shown)+'", which can commit something. It needs allowCommit:true.',{attempted:false})
     }
     return this.#run('fill',{signal,acts:true,docGen},async op=>{
+      const braced=early(op)
       if(enter) mayEnter(await op.page('enterTarget',query))
       const field=await op.act('focusField',{...query,value:text,replace:replace!==false})
+      await braced
       if(!field.done && text) await op.input('Input.insertText',{text})
       let check
       if(verify!==false) {
@@ -1969,6 +2555,7 @@ export class CdpBrowser {
     if(exactLabel!==undefined && !label(exactLabel)) throw fail('invalid','exactLabel must be the whole label of the option.')
     const query=queryOf({target,selector,control,role,exact}), rules={wanted:option,exactLabel:exactLabel??option,must:exactLabel!==undefined,allowCommit}
     return this.#run('select',{signal,acts:true,docGen},async op=>{
+      early(op)
       const list=await op.page('openSelect',{...query,option})
       // A dropdown called "Post to" only opens. A button called "Delete" may do more than that.
       const opener=dropdowns.includes(list.role) ? {wanted:target,exactLabel:list.tier<3 ? list.name : undefined,allowCommit:true,opens:true} :
@@ -2026,7 +2613,7 @@ export class CdpBrowser {
     const start=performance.now(), token=crypto.randomUUID()
     // The page keeps the deadline. The margin here is for one that cannot answer.
     return this.#run('waitFor',{signal,timeoutMs:ms+500},async op=>{
-      const stop=()=>op.chrome.context && op.chrome.page('cancel',{token}).catch(()=>{})
+      const stop=()=>op.tab.context && op.tab.page('cancel',{token}).catch(()=>{})
       op.signal.addEventListener('abort',stop,{once:true})
       const {met,settled,matched}=await op.page('wait',
         ()=>({token,text,selector,target,absent:absent===true,settleMs,ms:Math.max(0,start+ms-performance.now())}),{repeat:true})
@@ -2050,11 +2637,16 @@ export class CdpBrowser {
         if(reasons.length) throw fail('SENSITIVE_SCREENSHOT','No picture was taken, because the page shows a '+reasons.join(' and a ')+'. Use snapshot, which redacts it.',{reasons})
       }
       await inspect()
-      const {cssContentSize:page,cssVisualViewport:view}=await op.send('Page.getLayoutMetrics')
-      const area=fullPage ? {x:0,y:0,width:page.width,height:page.height} : {x:view.pageX,y:view.pageY,...op.chrome.viewport}
+      const {cssContentSize:page,cssVisualViewport:view,visualViewport:real}=await op.send('Page.getLayoutMetrics')
+      const size=op.chrome.viewport??{width:view.clientWidth,height:view.clientHeight}
+      const area=fullPage ? {x:0,y:0,width:page.width,height:page.height} : {x:view.pageX,y:view.pageY,...size}
       const scale=Math.min(1,max/Math.max(area.width,area.height))
+      // A person can have zoomed the page or have a dense screen. A clip is measured after the zoom
+      // and before the density, and the image has to come out in pixels of the page.
+      const zoom=op.chrome.viewport ? 1 : view.zoom??1, fine=op.chrome.viewport ? scale : scale*view.clientWidth/real.clientWidth
+      const clip={x:area.x*zoom,y:area.y*zoom,width:area.width*zoom,height:area.height*zoom,scale:fine}
       const {data}=await op.send('Page.captureScreenshot',{format:kind,...(kind!=='png' && {quality}),optimizeForSpeed:true,
-        captureBeyondViewport:fullPage===true,...((fullPage || scale<1) && {clip:{...area,scale}})})
+        captureBeyondViewport:fullPage===true,...((fullPage || fine!==1) && {clip})})
       // The page kept running. A value that has turned up since can be in the picture.
       await inspect()
       // Divide a position in the image by scale to get one in the page area.
@@ -2071,9 +2663,12 @@ export class CdpBrowser {
   }
   // Safe to call at any time, also during open and more than once. ok means that the process
   // and the profile are seen to be gone. If not, call close again to have another try. A persistent
-  // profile stays, so there ok only means that the process is gone.
+  // profile stays, so there ok only means that the process is gone. A browser of somebody else
+  // keeps running, and attached:true says so.
   async close() {
-    const results=await Promise.all([...new Set([...this.#left,this.#chrome])].filter(Boolean).map(chrome=>this.#retire(chrome)))
+    const all=await Promise.all([...new Set([...this.#left,this.#chrome])].filter(Boolean).map(chrome=>this.#retire(chrome)))
+    const results=all.filter(r=>!r.attached), guest=all.find(r=>r.attached)
+    if(guest && !results.length) return guest
     const exited=results.every(r=>r.exited), profileRemoved=results.every(r=>r.profileRemoved)
     if(this.#options.profileDir!==undefined) return {ok:exited,exited,profileRemoved:false,persistent:true}
     return {ok:exited && profileRemoved,exited,profileRemoved}

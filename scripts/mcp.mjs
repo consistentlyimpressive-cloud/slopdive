@@ -12,8 +12,11 @@ import { workflowSchema } from './workflow.mjs'
 import { routineFields } from './routines.mjs'
 
 const control = new Controller()
-const VERSION='6.2.0'
+const VERSION='6.3.0'
 const macroExample='{"command":"macro","keepSession":true,"macro":{"window":10,"scope":"window","steps":[]}}'
+// diff takes true, false or "auto" everywhere.
+const {type:_boolean,...diffNote}=actionSchema.properties.diff
+const diffActions={...actionSchema,properties:{...actionSchema.properties,diff:{enum:[true,false,'auto'],...diffNote}}}
 const legacyTool = {
   name:'desktop_legacy',
   description:`SlopDive ${VERSION} Windows desktop. Start with command:"macro" for UI Automation (UIA) and batched input.
@@ -59,7 +62,7 @@ Only take screenshots when needed. Keep max at 768–1024 (default 1024), never 
       session:{type:'string',description:'Active session from start, open or a retained macro or workflow. Optional for macro, workflow and lookup. Required on objective, live, flow, draw, collect, run and stop.'},
       finish:{type:'boolean',description:'Release control after this foreground request or collection. New macros and workflows release by default. Use false to start and retain a session on the first batch, then true with that session on the last batch.'},
       keepSession:{type:'boolean',description:'Macro only. Set true to retain the session like finish:false. An explicit finish takes precedence.'},
-      actions:{type:'array',maxItems:64,items:actionSchema,description:'Up to 64 expanded actions. Start observes only. Use click + look only from a matching look or snapshot open. After shot, click without look. Put shot or image watch last. Once is for center by exact title. Keyboard requires foreground window.'}
+      actions:{type:'array',maxItems:64,items:diffActions,description:'Up to 64 expanded actions. Start observes only. Use click + look only from a matching look or snapshot open. After shot, click without look. Put shot or image watch last. Once is for center by exact title. Keyboard requires foreground window.'}
     }
   }
 }
@@ -71,26 +74,27 @@ const fieldsOf=op=>variants.find(v=>v.properties.op.enum[0]===op)?.properties??{
 const int={type:'integer'}, bool={type:'boolean'}, str={type:'string'}
 const region={type:'array',items:int}, options={type:'array',items:{}}, nested=options
 const stepSchema={type:'object',required:['op'],properties:{
-  op:{type:'string',enum:opNames},target:{anyOf:[{type:'string'},{type:'array',items:{type:'string'}}]},
-  role:{type:'string'},exact:{type:'boolean'},optional:{type:'boolean'},control:{type:'integer'},
-  fields:{type:'object',description:'fillForm: label to text, {value,format} or bool.'},
+  op:{type:'string',enum:opNames},target:{anyOf:[str,int,{type:'array',items:str}]}, // An integer is the number of a tab.
+  exact:{type:'boolean'},optional:{type:'boolean'},control:{type:'integer'},
+  fields:{type:'object',description:'Label: text, {value,format} or bool.'},
   type:str,
   value:{type:'string'},name:{type:'string'},ms:{type:'integer'},keys:{type:'string'},hold:int,
   app:{type:'string'},url:{type:'string'},newTab:{type:'boolean'},text:{type:'string'},option:{type:'string'},
   format:fieldsOf('fill').format,
-  multiline:{type:'boolean'},desired:{type:'boolean'},enter:{type:'boolean'},verify:{type:'boolean'},
+  desired:{type:'boolean'},enter:{type:'boolean'},
   button:actionSchema.properties.button,double:{type:'boolean'},dx:{type:'integer'},dy:{type:'integer'},
   direction:fieldsOf('scroll').direction,amount:{type:'integer'},
-  action:str,find:{type:'string'},times:int,
+  action:str,tabId:str,times:int,
   untilText:{type:'string'},
-  // The rare allowOffscreen, unique, tol and output are left out here to save room. The engine
-  // still takes them. Advertised only while the macro engine accepts them too.
+  // The rare allowOffscreen, background, find, unique, tol, output and verify are left out here to
+  // save room, as are role, which is the same as type, and multiline, which a line break implies.
+  // The engine still takes them. Advertised only while the macro engine accepts them too.
   stableFrames:fieldsOf('reflex').stableFrames,
   icon:str,
   visualFallback:bool,
-  frame:{type:'integer'},points:{type:'array',items:{type:'array',items:{type:'integer'}}},x:{type:'integer'},y:{type:'integer'},background:{type:'boolean'},
+  frame:{type:'integer'},points:{type:'array',items:{type:'array',items:{type:'integer'}}},x:{type:'integer'},y:{type:'integer'},
   // A shot takes true. A watch takes a time in ms.
-  som:bool,settle:{anyOf:[bool,int]},diff:bool,diffPad:int,mark:int,gapMs:int,
+  som:bool,settle:{anyOf:[bool,int]},diff:fieldsOf('shot').diff,diffPad:int,mark:int,gapMs:int,
   draw:{type:'string',description:'ink: E cx,cy rx,ry; L x,y x,y. Also A B H M P R.'},shapes:options,
   test:{type:'object'},maxIterations:int,body:nested,then:nested,else:nested,checks:nested,dialog:str,stableMs:int,maxMs:int,
   color:str,region,options,
@@ -99,23 +103,24 @@ const stepSchema={type:'object',required:['op'],properties:{
 const checkSchema=macroSchema.properties.verify.items
 // The engine checks the full nested schemas, ranges and field combinations.
 const [shotFlag,{properties:shotFields}]=macroSchema.properties.shot.anyOf
-const plain=field=>field.type==='integer'?int:field
+const plain=field=>field.type==='integer'?int:field.type==='array'?region:field
 const plainShot={type:'object',properties:Object.fromEntries(Object.entries(shotFields).map(([k,v])=>[k,plain(v)]))}
 // autoStart is listed once, beside macro.
 const {autoStart:_,...macroFields}=macroSchema.properties
 const frontierMacroSchema={type:'object',additionalProperties:false,properties:{...macroFields,
   window:int,pid:int,ms:int,titlePattern:str,includeText:bool,allowLocalFara:bool,returnUi:bool,dismiss:{type:'array',items:str},
-  verify:{type:'array',items:{type:'object',properties:{...checkSchema.properties,ms:int,control:int,name:str,format:str,region,options},required:checkSchema.required}},
+  // A check also takes the ms, format, region and options of an assert step.
+  verify:{type:'array',items:{type:'object',properties:{type:checkSchema.properties.type,value:str,name:str,control:int},required:checkSchema.required}},
   shot:{anyOf:[shotFlag,plainShot]},
-  filter:str,fresh:bool,vjit:{type:'object'},
-  steps:{type:'array',maxItems:macroSchema.properties.steps.maxItems,items:stepSchema,description:'Omit to inspect. Commit by exact label after verified fills, never in repeat, until or via visual. Visual: question in value, region [x,y,w,h].'}
+  filter:str,fresh:bool,vjit:{type:'object'},uiRegion:region,cdpUrl:str,delta:{...bool,description:'Changed rows.'},
+  steps:{type:'array',maxItems:macroSchema.properties.steps.maxItems,items:stepSchema,description:'Omit to inspect. Commit by exact label after verified fills, never in repeat/until/visual. Visual: ask in value, region [x,y,w,h].'}
 }}
-const recovery={format:{type:'string',enum:['dense','json']},resume:{type:'string',description:'Single-use ID. Omit macro.'},
+const recovery={format:{type:'string',enum:['dense','json']},resume:{type:'string',description:'One-time ID. Omit macro.'},
   replace:{type:'object',required:['op'],description:'First step on resume.'},
-  jit:{description:'Learn verified steps. Replay with params, no steps.',anyOf:[{type:'boolean'},{type:'object',properties:{name:{type:'string'},params:{type:'object'}}}]}}
+  jit:{description:'Learn steps. Replay with params, no steps.',anyOf:[{type:'boolean'},{type:'object',properties:{name:{type:'string'},params:{type:'object'}}}]}}
 Object.assign(legacyTool.inputSchema.properties,recovery)
 const envelopeFields=['session','finish','keepSession','finishOnSuccess','autoStart',...Object.keys(recovery)]
-const tool={name:'desktop',description:`SlopDive ${VERSION}. Act and verify via macro. backend:"cdp" drives its own headless Chrome, persistent keeps logins. No UIA: shot som+settle, mark, then diff shots. End with finish:true or stop. Never replay uncertain input.`,
+const tool={name:'desktop',description:`SlopDive ${VERSION}. Act and verify via macro. backend:"cdp" runs its own headless Chrome, persistent keeps logins, cdpUrl attaches. No UIA: shot som+settle, mark. Repeat shots: diff:"auto". zoom: a part 1:1. End with finish:true or stop. Never replay uncertain input.`,
   inputSchema:{type:'object',additionalProperties:false,required:['command'],properties:{
     command:{type:'string',enum:['macro','run','stop','status']},macro:frontierMacroSchema,
     actions:{type:'array',maxItems:64,items:{type:'object',required:['op'],properties:{op:actionSchema.properties.op}}},

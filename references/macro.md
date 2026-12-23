@@ -1,10 +1,12 @@
-﻿# Macro reference (SlopDive v6.2.0)
+﻿# Macro reference (SlopDive v6.3.0)
 
 Call `desktop` with `command:"macro"`. Put `session`, `keepSession`, `finish`, `resume`, `replace`, `format` and `jit` at the envelope. A new macro session stays open across calls by default until `finish:true`, `command:"stop"`, or an explicit `keepSession:false` (with an automatic 90s idle release failsafe). If the compiler refuses a step before anything ran, a retained session called with `keepSession:true` stays open even with `finish:true`. Correct the step and send the macro again. A retained session owns desktop control.
 
 ## Observe and act
 
 - Set `window` or identify the window by `pid` or `titlePattern`. Use `scope:"page"` for browser content and `scope:"window"` for toolbars and native apps. Omit steps or use `steps:[]` to inspect. One macro takes up to 64 steps.
+- In an app with many panes, `scope:"panel"` reads only the pane that has the focus, such as an inspector. The header says `panel`, or `window` if no pane could be told apart. `uiRegion:[x,y,w,h]` reads only the controls in that part of the window, in client pixels. Both are much faster than a whole scan. They always count as `partial`, so they never prove that something is missing, and Slop infers no labels for unnamed inputs there. A dialog that opens is read whole.
+- To look at the same window again, set `delta:true`. You get the rows that are new, changed or in focus, and the header counts the others: `rows=2/57 unchanged=55`. `removed=3` counts rows that are gone. Rows that are not listed keep their control IDs, and Slop still uses all of them for targets and checks. The first look, another `filter`, `includeText` or `format`, `fresh:true` and a display reset give the full list. A failed macro also shows its rows as usual.
 - `titlePattern` matches the app name of a window that has no title, such as the Project Manager of Resolve (`"titlePattern":"Resolve"`). A matching window with a title always wins over one without.
 - Use `open`, `launch` or `window` to switch apps. Use `navigate` for HTTP(S) URLs with optional `newTab:true`. Use macro-level `includeText:true` for readable offscreen rows. `pageText` reads document text with optional `find` and `limit` up to 32000. An inspection, or the scan that finds a click target, can reuse rows up to 2.5 seconds old. Waits, checks, conditions, forms, toggles and commits always read the live tree. If an inspection looks out of date, set macro-level `fresh:true`.
 - A plain `filter` is a case-insensitive literal. Use `"$"` for prices or `"/^assign$/i"` for an explicit regex. Empty-matching regexes are rejected. Caps apply to filtered results. Partial scans cannot prove absence.
@@ -58,7 +60,9 @@ A shot takes the same wait with `settle:true` and the optional `settleMs`, `maxS
 
 ## Look only at what changed
 
-Add `diff:true` to a shot of a window that you have already seen. Slop compares it with your last image of that window. An ordinary shot of the client area seeds this comparison if nothing covers the window, so the first `diff:true` after it can already be small. A zoom or a shot with `crop:"full"` does not seed it.
+A shot of a window that you have already seen is a diff. Slop compares it with your last image of that window. An ordinary shot of the client area seeds this comparison if nothing covers the window. A zoom or a shot with `crop:"full"` does not seed it.
+
+You do not have to ask. A plain `shot:true` or `{"op":"shot"}` for the client area becomes `diff:"auto"` if you have a whole image of the same window with the same `max`, `quality`, `grid`, `marks` and `som`, and no later step of the macro points at pixels. With `som:true`, an automatic diff only saves the image if nothing changed. Otherwise you get the whole window, so that every number stays valid. `diff:true` asks for a diff in any case, and `diff:false` always sends the whole image.
 
 - Nothing changed: `@shot unchanged frame=12`. No image is sent, and that frame stays valid with its marks.
 - One area changed: you get only that area, with a margin of `diffPad` pixels (0-300, default 48). The header says `crop=420,260,300,180 saved=94%`. The crop is in window pixels. The new `frame`, its `marks`, `region` and every `x` and `y` count from the top left of the small image. The header also says `fullFrame=12` while your last whole image is still good. Use that number as `frame` to `click`, `drag`, `stroke` or `ink` anywhere in the window, by the pixels of that image: `frame=13 fullFrame=12` takes points in either one. Marks, `region` and input without a `frame` always mean the latest image. Any other look at the window ends the older frame, such as a whole shot, `findVisual`, a visual check or a `scroll`. So does a window that moves, changes size or gets covered.
@@ -72,18 +76,47 @@ Input without a `frame` uses the latest image that you received. If Slop has tak
 {"command":"macro","session":"SESSION","macro":{"window":10,"steps":[{"op":"click","frame":7,"mark":3},{"op":"shot","diff":true,"som":true,"settle":true}]}}
 ```
 
+### Zoom in
+
+`zoom:[x,y,w,h]` takes a part of your last whole shot, in the pixels of that image, and returns it at full physical size without scaling. Use it to read small text or to aim at a small target. The part must be at least 16 by 16 pixels, and a side longer than 1600 is cut.
+
+```json
+{"command":"macro","session":"SESSION","macro":{"window":10,"shot":{"zoom":[800,120,500,400]}}}
+```
+
+The header says `frame=7 fullFrame=4 zoom=800,120,500,400`, with the zoomed area in window pixels. Points in the small image go with frame 7, and points of the whole image still go with frame 4. The next automatic diff also still starts from frame 4. `zoom` does not work with `diff`, `png`, `copyToClipboard`, `x,y,w,h` or `crop:"full"`, or with `backend:"cdp"`. Without a whole shot, or after the window has moved, it fails as stale. Take a new shot first.
+
 ## Web pages without the desktop
 
-Set `backend:"cdp"` on the macro to work in a private Chrome of this session. It is headless unless you pass `headless:false`. Input goes to the page itself, so the focus, pointer and clipboard of the user stay free. By default the profile is fresh and empty; pass `persistent:true` (or set `SLOP_CDP_PERSISTENT=1` / `SLOP_CDP_PROFILE`) to reuse a dedicated SlopDive profile (`~/.slop/cdp-profile`, always separate from the user's own Chrome) across sessions. Use the desktop backend for the user's own browser.
+Set `backend:"cdp"` on the macro to work in a private Chrome of this session. It is headless unless you pass `headless:false`. Input goes to the page itself, so the focus, pointer and clipboard of the user stay free. By default the profile is fresh and empty; pass `persistent:true` (or set `SLOP_CDP_PERSISTENT=1` / `SLOP_CDP_PROFILE`) to reuse a dedicated SlopDive profile (`~/.slop/cdp-profile`, always separate from the user's own Chrome) across sessions. To work in a Chrome that is already running, see [Tabs and a running Chrome](#tabs-and-a-running-chrome). Use the desktop backend for any other browser of the user.
 
 ```json
 {"command":"macro","keepSession":true,"macro":{"backend":"cdp","steps":[{"op":"open","url":"https://example.com/form"},{"op":"fillForm","fields":{"Name":"Ari","Subscribe":true}},{"op":"assert","type":"fieldEquals","name":"Name","value":"Ari"},{"op":"click","target":"Next"},{"op":"waitFor","target":"Thank you"}]}}
 ```
 
 - Start with `open` and a `url`. Later macros keep the page if they pass `backend:"cdp"` and the same session. `steps:[]` inspects it. `finish:true` or `command:"stop"` closes Chrome and deletes temporary profiles (keeping persistent profiles intact).
-- It takes `open`, `navigate`, `click`, `fill`, `fillForm`, `select`, `toggle`, `scroll`, `waitFor`, `wait`, `waitStable`, `assert`, `shot`, `extract`, `until`, `branch` and `dismiss`. One tick of `scroll` is 100 pixels. A shot with `crop:"full"` shows the whole page. Everything else, such as keys, marks, pixels and visual checks, needs the desktop.
+- It takes `open`, `navigate`, `click`, `fill`, `fillForm`, `select`, `toggle`, `scroll`, `waitFor`, `wait`, `waitStable`, `assert`, `shot`, `extract`, `until`, `branch`, `dismiss` and `tab`. One tick of `scroll` is 100 pixels. A shot with `crop:"full"` shows the whole page. Everything else, such as keys, marks, pixels and visual checks, needs the desktop.
 - Rows use the same names, control IDs and `filter`. `includeText:true` adds the page text. After a click, Slop waits for the DOM to rest, and up to 3 seconds for the next target to appear.
-- All commit gates apply. Password fields are never listed or filled. Links that open a new tab are not followed. Their addresses appear in `popups`.
+- All commit gates apply. Password fields are never listed or filled. A link that opens a new tab leaves the active tab as it is. Its address appears in `popups`, and `tab` with `"action":"switch"` goes there.
+
+### Tabs and a running Chrome
+
+`tab` steps need `backend:"cdp"`. Every other step works in the active tab.
+
+- `"action":"list"` returns `tabs` with `tabId`, `title`, `url` and `active`.
+- `"action":"new"` opens a tab, with an optional `url`.
+- `"action":"switch"` takes a `target`: a `tabId`, or a part of a title or URL that fits one tab.
+- `"action":"close"` closes the active tab, or the one with that `tabId`. The last tab stays.
+
+A tab that the page opens itself is listed, but only `switch` makes it active. An open field in one tab still blocks a commit in another.
+
+```json
+{"command":"macro","keepSession":true,"macro":{"backend":"cdp","cdpUrl":"http://127.0.0.1:9222","delta":true,"steps":[{"op":"tab","action":"switch","target":"Invoices"},{"op":"click","target":"Refresh"}]}}
+```
+
+`cdpUrl` attaches to a Chrome that the user started with `--remote-debugging-port` and a profile directory of its own. Only `127.0.0.1`, `localhost` and `[::1]` with a port are accepted. Slop goes on in the tab that was used last there. An `open` with a `url` gets a new tab, and only `navigate` replaces a page. `finish:true` or `command:"stop"` only disconnects, so that Chrome and its tabs stay. Later macros of the session stay attached without `cdpUrl`. It cannot be combined with `headless` or `persistent`. These are the user's own logins, so only do what they asked for.
+
+`delta:true` works here as well. Chrome then sends only the new and changed rows. Another tab or a new document gives the full list.
 
 ## Opt-in visual checks
 
@@ -158,7 +191,7 @@ Consecutive unguarded frame strokes and pixel drags can share one native packet 
 
 ### Draw shapes with ink
 
-Use the current brush and the latest shot of this window. One `ink` step takes 1-32 shapes and produces up to 64 native strokes. The compiler checks the brush centers against the frame before input. Leave room for brush width. Each stroke takes the optional `ms`, `gapMs` and `button` settings. The defaults are 28 ms, 14 ms and left. Ink never enters the `jit` cache, but `vjit` can learn it from `draw`. A partial pass reports `inkCompleted` and does not count as a completed macro step.
+Use the current brush and the latest shot of this window. One `ink` step takes 1-32 shapes and produces up to 64 native strokes. The compiler checks the brush centers against the frame before input. Leave room for brush width. Each stroke takes the optional `ms`, `gapMs` and `button` settings. The defaults are 28 ms, 14 ms and left. If a click comes next, Slop first waits at least 18 ms, so that the app has taken the last pen-up. Ink never enters the `jit` cache, but `vjit` can learn it from `draw`. A partial pass reports `inkCompleted` and does not count as a completed macro step.
 
 ```json
 {"command":"macro","session":"SESSION","macro":{"window":10,"steps":[{"op":"ink","frame":7,"ms":30,"gapMs":14,"shapes":[{"kind":"ellipse","cx":100,"cy":80,"rx":42,"ry":30},{"kind":"path","d":"M80 85 Q100 100 120 85"}]}],"shot":true}}
@@ -171,7 +204,7 @@ Instead of `shapes`, pass the same shapes as a short string in `draw`. Separate 
 | Command | Shape |
 | --- | --- |
 | `L x,y x,y ...` | open line through 2-64 points |
-| `D x,y ...` | a dab of the brush at each of 1-32 points, such as an eye or a highlight |
+| `D x,y ...` | a dab of the brush at each of 1-32 points, such as an eye or a highlight. The button goes down and up on one pixel, for at most 12 ms, so it never smears or starts a selection |
 | `P x,y x,y x,y ...` | closed polygon |
 | `B x,y cx,cy cx,cy x,y` | cubic curve |
 | `E cx,cy rx,ry [rot]` | ellipse |

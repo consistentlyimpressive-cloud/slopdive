@@ -43,13 +43,13 @@ function vertices(p,min,max,path) {
 // least two different points, even when a closed outline ends on a seam.
 function writer(strokes,{ms=28,gapMs=14,button='left'},w,h,path) {
   let points=[]
-  function press(points,ms) {
+  function press(shape,ms) {
     if(strokes.length>=maxStrokes) invalid(path,'Ink exceeds 64 strokes. Split the step')
-    strokes.push({points,ms,gapMs,button})
+    strokes.push({...shape,ms,gapMs,button})
   }
   function lift() {
     if(points.length<2) invalid(path,'Stroke needs two different points after rounding')
-    press(points,ms)
+    press({points},ms)
     points=[]
   }
   function pixel([u,v]) {
@@ -57,12 +57,11 @@ function writer(strokes,{ms=28,gapMs=14,button='left'},w,h,path) {
     if(!(x>=0 && x<w && y>=0 && y<h)) invalid(path,'Point ['+x+','+y+'] is outside the frame')
     return [x,y]
   }
-  // A native stroke needs two different points, so a dab ends on the next pixel. At the
-  // right edge that is the previous one, and in a frame one pixel wide the one below or above.
+  // A dab presses and releases on one pixel. A drag of even one pixel can start a marquee or
+  // smear the brush.
   function dot(vertex) {
     const [x,y]=pixel(vertex)
-    if(w<2 && h<2) invalid(path,'A dot needs a frame of at least two pixels')
-    press([[x,y],w>1 ? [x+1<w?x+1:x-1,y] : [x,y+1<h?y+1:y-1]],Math.min(ms,dotMs))
+    press({tap:true,x,y},Math.min(ms,dotMs))
   }
   function point(vertex) {
     const [x,y]=pixel(vertex), prev=points.at(-1)
@@ -399,7 +398,8 @@ export function validateInkStep(step,path='step') {
   return step
 }
 /** Recheck against the current {w,h} if known. Each result is one press:
- * {points, ms, gapMs, button}. Frame/window binding belongs to the caller. */
+ * {points, ms, gapMs, button}, or {tap:true, x, y, ms, gapMs, button} for a dab that
+ * must not move. Frame/window binding belongs to the caller. */
 export function compileInk(step,bounds) {
   return compile(step,bounds,'step')
 }

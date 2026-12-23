@@ -390,7 +390,8 @@ namespace Slop
                 using (var input = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false, true)))
                 {
                     CheckDesktop();
-                    Send(new { ready = true, accessibility = Accessibility.Status, idleSeconds = 0,
+                    Send(new { ready = true, version = FileVersionInfo.GetVersionInfo(typeof(Session).Assembly.Location).ProductVersion,
+                               accessibility = Accessibility.Status, idleSeconds = 0,
                                displays = Desktop.Displays(overlay.StopBounds) });
                     ReadCommands(input);
                 }
@@ -446,7 +447,14 @@ namespace Slop
 
         const int MaxStrokePoints=64;
 
-        static bool DrawingAction(string op) { return op=="stroke" || op=="drag"; }
+        static int ReleaseGap(Map a,string op,string next)
+        {
+            if(op=="tap") return Opt.Num(a,"gapMs",0,200,14);
+            if(op!="stroke" && op!="drag") return 0;
+            // Adjacency affects the default only. An explicit dwell also
+            // belongs to the last stroke, even at the end of a batch.
+            return Opt.Num(a,"gapMs",0,200,next=="stroke" || next=="drag" || next=="tap" ? 12 : 0);
+        }
 
         static Som.Target ResolveMark(Map a)
         {
@@ -614,7 +622,7 @@ namespace Slop
                     takingShot=op=="shot";
                     if(op=="hover") a["op"]=op="move";
                     string nextOp=i+1<actions.Length ? Opt.Str(actions[i+1],"op") : null;
-                    int gapMs=DrawingAction(op) ? Opt.Num(a,"gapMs",0,200,DrawingAction(nextOp) ? 12 : 0) : 0;
+                    int gapMs=ReleaseGap(a,op,nextOp);
                     background=(op=="setValue" || op=="scrollIntoView" || op=="activate" || op=="selectItem") &&
                         a.ContainsKey("background") && Equals(a["background"],true);
                     // Focus, placement and launches note no dispatch. Drop every
@@ -643,7 +651,7 @@ namespace Slop
                     if(a.ContainsKey("sourceFrame")) Capture.RequireFrame(a);
                     if(nextOp=="see")
                     {
-                        if(i+2!=actions.Length || (op!="click" && op!="key" && op!="text" && op!="pasteText" && op!="scroll" && op!="drag" && op!="stroke" && op!="use") ||
+                        if(i+2!=actions.Length || (op!="click" && op!="tap" && op!="key" && op!="text" && op!="pasteText" && op!="scroll" && op!="drag" && op!="stroke" && op!="use") ||
                             Desktop.Window(a)!=Desktop.Window(actions[i+1]))
                             throw new Exception("Use see immediately after input on the same window.");
                         feedback=new Capture.Feedback(Desktop.Window(a));
@@ -699,7 +707,7 @@ namespace Slop
                                 response["skipped"]="Owned popup detected. Remaining actions skipped. Inspect this popup by window ID.";
                                 Desktop.Focus(blocker);
                                 if(i+1<actions.Length && Opt.Str(actions[i+1],"op")=="shot" &&
-                                   Desktop.ActivePopup(requested)==blocker && Desktop.Foreground()==blocker)
+                                   !actions[i+1].ContainsKey("zoom") && Desktop.ActivePopup(requested)==blocker && Desktop.Foreground()==blocker)
                                 {
                                     var view=new Map{{"window",blocker.ToInt32()},{"crop","client"}};
                                     if(Opt.Flag(actions[i+1],"som")) view["som"]=true;
@@ -779,7 +787,7 @@ namespace Slop
                                     throw new ArgumentException("Use som separately from grid, marks and boxes.");
                             }
                             // Take refuses lookup and evidence shots, which also retires their frame.
-                            if(Opt.Flag(a,"diff") && (a.ContainsKey("x") || a.ContainsKey("y") || a.ContainsKey("w") || a.ContainsKey("h")))
+                            if(Opt.Diff(a) && (a.ContainsKey("x") || a.ContainsKey("y") || a.ContainsKey("w") || a.ContainsKey("h")))
                                 throw new ArgumentException("Use diff without x, y, w and h. It finds the changed part itself.");
                             shot = TakeShot(a,changed,results,settled,verified,onDispatch); break;
                         case "waitStable": results.Add(WaitStable(a,verified)); break;
@@ -827,7 +835,11 @@ namespace Slop
                             break;
                         case "stroke": results.Add(Stroke(a,onDispatch)); break;
                         case "pasteText":
-                        case "key": case "text": case "click": case "move": case "moveRel": case "drag": case "scroll":
+                        case "key": case "text": case "click": case "tap": case "move": case "moveRel": case "drag": case "scroll":
+                            if(op=="tap" && (a.ContainsKey("token") || a.ContainsKey("mark") || a.ContainsKey("control") ||
+                               a.ContainsKey("popup") || a.ContainsKey("editOnly") || a.ContainsKey("count") || a.ContainsKey("modifiers") ||
+                               a.ContainsKey("points") || a.ContainsKey("toX") || a.ContainsKey("toY")))
+                                throw new ArgumentException("Use tap with a single window point and an optional button, ms and gapMs.");
                             bool keyboard = op == "key" || op == "text" || op == "pasteText";
                             IntPtr target = keyboard || op=="moveRel" || a.ContainsKey("window") ? Desktop.Window(a) : IntPtr.Zero;
                             int relativePid=op=="moveRel" ? Desktop.ProcessOf(target) : 0;
@@ -836,7 +848,7 @@ namespace Slop
                             {
                                 var prev=actions[i-1];
                                 string previous=Opt.Str(prev,"op");
-                                if((previous=="click" || previous=="drag" || previous=="stroke") && prev.ContainsKey("window"))
+                                if((previous=="click" || previous=="tap" || previous=="drag" || previous=="stroke") && prev.ContainsKey("window"))
                                     Desktop.WaitPointerRelease(Desktop.Window(prev));
                             }
                             bool guarded = a.ContainsKey("control"), initial = true;
@@ -854,10 +866,10 @@ namespace Slop
                             if(bounded) Objective.InputGuard(a,true);
                             Som.Target mark=null;
                             if(a.ContainsKey("mark") && (op=="click" || op=="move" || op=="drag")) mark=ResolveMark(a);
-                            // Bind before Live translates away the frame. A false
-                            // option cannot relax a frame's own press guard.
-                            bool activePress=(op=="click" || op=="drag") && (Opt.Flag(a,"requireActive") ||
-                                a.ContainsKey("frame") || a.ContainsKey("sourceFrame") || a.ContainsKey("liveFrame"));
+                            // Bind before Live translates away the frame. Like a stroke,
+                            // a tap holds a button and always needs the active window.
+                            bool activePress=(op=="click" || op=="tap" || op=="drag") && (Opt.Flag(a,"requireActive") ||
+                                op=="tap" || a.ContainsKey("frame") || a.ContainsKey("sourceFrame") || a.ContainsKey("liveFrame"));
                             if (guarded) Desktop.ResolveControl(a,target);
                             Live.Bind(a);
                             if (!keyboard && op!="moveRel")
@@ -868,6 +880,7 @@ namespace Slop
                                 // Snapshot points inherit the captured owner even
                                 // when the caller supplied only frame, x and y.
                                 if(target==IntPtr.Zero && a.ContainsKey("window")) target=Desktop.Window(a);
+                                if(op=="tap" && target==IntPtr.Zero) throw new ArgumentException("A tap needs a window or a window frame.");
                                 if (op=="click" && a.ContainsKey("popup") && (bool)a["popup"])
                                     popup=Desktop.OwnedPopup(a,target);
                                 else if (target != IntPtr.Zero) Desktop.CheckPoint(a, target);
@@ -904,6 +917,8 @@ namespace Slop
                                 if(!keyboard && op!="moveRel" && popup==IntPtr.Zero && target!=IntPtr.Zero)
                                 {
                                     if(pointerWindow.HasValue) Desktop.RequireActive(pointerWindow.Value);
+                                    if(op=="tap" && !Desktop.Client(target).Contains(Opt.Num(a,"x"),Opt.Num(a,"y")))
+                                        throw new ArgumentException("Tap point is outside the window client area.");
                                     Desktop.CheckPoint(a,target);
                                     if(destination!=null) Desktop.CheckPoint(destination,target);
                                 }
@@ -971,7 +986,7 @@ namespace Slop
                     // the following dwell belongs after this completed action.
                     attempted=false;
                     completed++;
-                    finalClick = completed == actionCount && op == "click";
+                    finalClick = completed == actionCount && (op=="click" || op=="tap");
                     if(gapMs>0) Input.ReleaseGap(gapMs,Cancel);
                     Check();
                     if (op == "mark" || op == "watch" || op == "ocr" || op=="peek") changed = false;
@@ -1031,6 +1046,21 @@ namespace Slop
 
     internal static class Opt
     {
+        public static bool Diff(Map a)
+        {
+            object value;
+            return (a.TryGetValue("diff",out value) && Equals(value,"auto")) || Flag(a,"diff");
+        }
+        public static Rectangle Box(Map a,string key,int minimum,bool nonNegativeOrigin=false)
+        {
+            var box=a[key] as IList;
+            if(box==null || box.Count!=4 || !(box[0] is int) || !(box[1] is int) ||
+               !(box[2] is int) || !(box[3] is int) || (int)box[2]<minimum || (int)box[3]<minimum)
+                throw new ArgumentException("Expected "+key+" as four integers [x,y,w,h] with w and h at least "+minimum+".");
+            if(nonNegativeOrigin && ((int)box[0]<0 || (int)box[1]<0))
+                throw new ArgumentException("Expected non-negative x and y for "+key+".");
+            return new Rectangle((int)box[0],(int)box[1],(int)box[2],(int)box[3]);
+        }
         public static bool Flag(Map a, string key, bool fallback = false)
         {
             object raw;

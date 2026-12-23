@@ -1167,10 +1167,12 @@ namespace Slop
         {
             var target=verified ?? new WindowIdentity(a);
             IntPtr h = target.Handle;
-            bool page=PageScope(a),includeText=publicValues && IncludeText(a),fresh=Opt.Flag(a,"fresh",false);
+            bool panel=Opt.Str(a,"scope","window")=="panel",scoped=panel || a.ContainsKey("region");
+            bool page=!panel && PageScope(a),includeText=publicValues && IncludeText(a),fresh=Opt.Flag(a,"fresh",false);
+            if(scoped && a.ContainsKey("control")) throw new ArgumentException("Use region or panel scope without a control ID.");
             if (a.ContainsKey("control")) return ResolveControl(a,h,publicValues:publicValues);
             int pid=target.Pid,previous;
-            string view=publicValues && related==null && exactNames==null && Opt.Str(a,"op")=="ui" ?
+            string view=!scoped && publicValues && related==null && exactNames==null && Opt.Str(a,"op")=="ui" ?
                 MirrorView(a,page,includeText) : null;
             if(fresh) mirrors.Remove(h);
             else if(view!=null)
@@ -1417,9 +1419,11 @@ namespace Slop
         {
             // Only complete, unfiltered scans can teach us about a native
             // wrapper chain. Only owner-guarded task reads use the hint.
+            bool scoped=a.ContainsKey("region") || Opt.Str(a,"scope","window")=="panel";
             var prior=lastShell;
-            lastShell=null;
-            bool broad=!page && !includeText && related==null && exactNames==null && Opt.Str(a,"op")=="ui" &&
+            if(!scoped) lastShell=null;
+            bool broad=!page && !scoped &&
+                !includeText && related==null && exactNames==null && Opt.Str(a,"op")=="ui" &&
                 !a.ContainsKey("title") && !a.ContainsKey("exact");
             var path=broad ? new List<AutomationElement>(4) : null;
             NativeShell read=null;
@@ -1458,12 +1462,13 @@ namespace Slop
         }
         static readonly Dictionary<IntPtr,TreeShape> shapes=new Dictionary<IntPtr,TreeShape>();
 
-        static TreeShape ShapeOf(IntPtr h,int pid)
+        static TreeShape ShapeOf(IntPtr h,int pid,bool remember=true)
         {
             TreeShape shape;
             string title=ReadTitle(h);
             if(shapes.TryGetValue(h,out shape) && shape.Pid==pid && shape.Title==title) return shape;
             shape=new TreeShape {Pid=pid,Title=title};
+            if(!remember) return shape; // A scoped walk must not replace or evict a full walk.
             if(title==null) { shapes.Remove(h); return shape; } // no cheap way to notice another page
             if(shapes.Count>=64) shapes.Clear();
             return shapes[h]=shape;
@@ -1505,6 +1510,21 @@ namespace Slop
         // first prove, by one complete walk, that its siblings end. Even after
         // that, no provider call can be trusted to finish in time.
         sealed class ScanTimeout : TimeoutException { }
+        static Rectangle? ScanRegion(Map a,IntPtr h)
+        {
+            if(!a.ContainsKey("region")) return null;
+            var box=Opt.Box(a,"region",1,nonNegativeOrigin:true);
+            var client=Client(h);
+            long x=(long)client.X+box.X,y=(long)client.Y+box.Y;
+            if(x<int.MinValue || y<int.MinValue || x+box.Width>int.MaxValue || y+box.Height>int.MaxValue)
+                throw new ArgumentException("UI region is outside the screen coordinate range.");
+            return new Rectangle((int)x,(int)y,box.Width,box.Height);
+        }
+        static bool ValidBounds(System.Windows.Rect b)
+        {
+            return !b.IsEmpty && b.Width>0 && b.Height>0 && b.Left>=int.MinValue && b.Top>=int.MinValue &&
+                   b.Right<=int.MaxValue && b.Bottom<=int.MaxValue;
+        }
         sealed class ScanReader
         {
             const int WideChildren=400,SlowMs=600;
@@ -1520,12 +1540,18 @@ namespace Slop
             AutomationElement.AutomationElementInformation info;
             bool password,wide,slow;
             internal bool TooDeep,Incomplete;
+            internal readonly Rectangle? Region;
+            internal readonly bool Panel;
+            internal bool Scoped { get { return Region.HasValue || Panel; } }
+            internal bool FoundPanel,Outside,Unlocated;
 
-            internal ScanReader(IntPtr h,int pid,bool page,Func<long> remaining)
+            internal ScanReader(IntPtr h,int pid,bool page,Func<long> remaining,Rectangle? region=null,bool panel=false)
             {
+                Region=region;
+                Panel=panel;
                 this.remaining=remaining;
                 host=h;
-                shape=ShapeOf(h,pid);
+                shape=ShapeOf(h,pid,remember:!Scoped);
                 wide=shape.Wide;
                 slow=shape.Slow;
                 scope=page ? 1 : 0;
@@ -1578,7 +1604,15 @@ namespace Slop
             {
                 if(el==last) return info;
                 last=el;
-                return info=Snapshot(el);
+                info=Snapshot(el);
+                if(Region.HasValue)
+                {
+                    var b=info.BoundingRectangle;
+                    var r=Region.Value;
+                    Unlocated=!ValidBounds(b);
+                    Outside=!Unlocated && (b.Right<=r.Left || b.Bottom<=r.Top || b.Left>=r.Right || b.Top>=r.Bottom);
+                }
+                return info;
             }
             AutomationElement.AutomationElementInformation Snapshot(AutomationElement el)
             {
@@ -1648,6 +1682,64 @@ namespace Slop
                 return password;
             }
 
+            internal bool Descend(AutomationElement el)
+            {
+                // Virtualized roots can have no geometry and visible children.
+                return !Password(el) && !Outside;
+            }
+
+            internal AutomationElement ScopedRoot(AutomationElement root)
+            {
+                if(Foreground()!=host) return root;
+                if(Password(root)) { passwordMet=true; return root; }
+                try
+                {
+                    // Verify ancestry before using a candidate. Focus belongs
+                    // to the desktop and can change while the cache is read.
+                    var path=Read(delegate {
+                        var chain=new List<AutomationElement>();
+                        var tree=TreeWalker.ControlViewWalker;
+                        AutomationElement node;
+                        using(Element.Activate()) node=AutomationElement.FocusedElement;
+                        // A region can prune the focused field's entire branch.
+                        // Only climb for a potential password or to locate a panel.
+                        if(!Panel && node!=null && Equals(CachedPassword(node),false)) return null;
+                        while(node!=null && node!=root && chain.Count<64)
+                        {
+                            Session.Check();
+                            if(Done()) throw new ScanTimeout();
+                            chain.Add(node);
+                            node=tree.GetParent(node,Element);
+                        }
+                        return node==root ? chain : null;
+                    });
+                    if(path==null || Foreground()!=host) return root;
+                    var panel=root;
+                    // Check protection from the window down. Never start a
+                    // walk inside a protected or unverified ancestor.
+                    for(int i=path.Count-1;i>=0;i--)
+                    {
+                        var node=path[i];
+                        if(Password(node)) { passwordMet=true; break; }
+                        if(!Panel) continue;
+                        var cur=Info(node);
+                        var type=cur.ControlType;
+                        var b=cur.BoundingRectangle;
+                        if(!cur.IsOffscreen && ValidBounds(b) && b.Width>=120 && b.Height>=80 &&
+                           (type==ControlType.Pane || type==ControlType.Group || type==ControlType.ToolBar ||
+                            type==ControlType.Window || Equals(CachedProperty(node,AutomationElement.IsDialogProperty),true)))
+                            panel=node;
+                    }
+                    FoundPanel=panel!=root;
+                    return panel;
+                }
+                catch(OperationCanceledException) { throw; }
+                catch(ScanTimeout) { throw; }
+                catch(ElementNotAvailableException) { return root; }
+                catch(InvalidOperationException) { return root; }
+                catch(COMException) { return root; }
+            }
+
             internal void Protect() { password=Incomplete=passwordMet=true; }
 
             // Call only after a walk that met every node.
@@ -1698,7 +1790,9 @@ namespace Slop
                 // a complete walk has established its size. Never promote an
                 // arbitrary native parent or a list to a subtree request.
                 bool qtWindow=framework=="Qt" && type==ControlType.Window;
-                bool subtree=!slow && ((small && parent.Depth==0 && (web || qtWindow)) ||
+                // With geometry filtering, fetch one level at a time so even
+                // a previously learned tree stops at an excluded container.
+                bool subtree=!Region.HasValue && !slow && ((small && parent.Depth==0 && (web || qtWindow)) ||
                     (web && shape.Nodes[scope]>0 && CompactTypes.Contains(type)));
                 long start=clock.ElapsedMilliseconds;
                 try
@@ -1711,7 +1805,7 @@ namespace Slop
                         known=int.MaxValue;
                         slow=clock.ElapsedMilliseconds-start>=SlowMs;
                     }
-                    else if(web && !wide && !ItemContainers.Contains(type) && type!=ControlType.Edit)
+                    else if(!Region.HasValue && web && !wide && !ItemContainers.Contains(type) && type!=ControlType.Edit)
                     {
                         // The children and theirs, so that no leaf needs a call.
                         found=Read(delegate {
@@ -1778,8 +1872,9 @@ namespace Slop
                 if(page && !reader.Password(root) && root.Cached.ControlType!=ControlType.Document)
                     root=PageDocument(root,h,pid,reader) ?? root;
             }
+            if(reader.Scoped) root=reader.ScopedRoot(root);
             yield return root;
-            if(reader.Password(root)) yield break;
+            if(!reader.Descend(root)) yield break;
             var top=new ScanNode {Element=root};
             if(includeText)
             {
@@ -1795,7 +1890,7 @@ namespace Slop
                     var node=siblings.Current;
                     yield return node.Element;
                     if(reader.Done()) yield break;
-                    if(!reader.Password(node.Element)) branch.Push(reader.Children(node).GetEnumerator());
+                    if(reader.Descend(node.Element)) branch.Push(reader.Children(node).GetEnumerator());
                 }
                 yield break;
             }
@@ -1818,7 +1913,7 @@ namespace Slop
                     first=false;
                     yield return child.Element;
                     if(reader.Done()) yield break;
-                    if(!reader.Password(child.Element)) (Hollow(child.Element) ? hollow : parents).Enqueue(child);
+                    if(reader.Descend(child.Element)) (Hollow(child.Element) ? hollow : parents).Enqueue(child);
                     Session.Check();
                 }
             }
@@ -1841,7 +1936,7 @@ namespace Slop
             // Fetch the properties every row needs with each navigation call.
             // Electron apps with the screen reader flag expose 1,000+ nodes, and
             // a cached walk reads them about three times faster than Current.
-            var reader = new ScanReader(h,pid,page,remaining);
+            var reader = new ScanReader(h,pid,page,remaining,ScanRegion(a,h),Opt.Str(a,"scope","window")=="panel");
             // Stable IDs use cached runtime IDs. Only hybrid scans expose them.
             bool identities = values && a.ContainsKey("hybridIds");
 
@@ -1864,11 +1959,11 @@ namespace Slop
                     if(visibleCount==limit && offscreenCount==scrollLimit) { ended=true; break; }
                     var cur = reader.Info(el);
                     bool password=reader.Password(el);
-                    if(password) passwordMet=true;
+                    if(password && (!reader.Outside || cur.HasKeyboardFocus)) passwordMet=true;
                     // Probe one more node so an exact fit is still complete.
                     if(!password && Nameless(cur) ?
                        wrappers++>=ScanWrappers : seen++>=ScanNodes) { ended=true; break; }
-                    if(password) continue;
+                    if(password || reader.Outside || reader.Unlocated) continue;
                     if(bare)
                     {
                         var kind=cur.ControlType;
@@ -1908,8 +2003,7 @@ namespace Slop
                         }
                         if(visibleCount==limit) { visibleCut=true; continue; }
                         var b = cur.BoundingRectangle;
-                        if (!b.IsEmpty && b.Width > 0 && b.Height > 0 &&
-                            b.Left>=int.MinValue && b.Top>=int.MinValue && b.Right<=int.MaxValue && b.Bottom<=int.MaxValue &&
+                        if (ValidBounds(b) &&
                             (name.Length > 0 || type == ControlType.Edit || type == ControlType.Document ||
                              (publicValues && (type==ControlType.ComboBox || type==ControlType.Button)) ||
                              (values && a.ContainsKey("lookup") && (type==ControlType.Button || type==ControlType.Hyperlink))))
@@ -1958,12 +2052,16 @@ namespace Slop
                 visibleCut=true;
                 offscreenCut=collectOffscreen;
             }
-            bool partial=timedOut || visibleCut || offscreenCut || reader.Incomplete;
-            if(!partial && !bare) reader.Learn(seen+wrappers);
-            else reader.Forget();
+            bool partial=reader.Scoped || timedOut || visibleCut || offscreenCut || reader.Incomplete;
+            if(!reader.Scoped)
+            {
+                if(!partial && !bare) reader.Learn(seen+wrappers);
+                else reader.Forget();
+            }
             var result=new Map {{"window",h.ToInt64()},{"controls",results},{"partial",partial},
                 {"timedOut",timedOut},{"visibleCut",visibleCut},{"offscreenCut",offscreenCut}};
             if(changed) result["changed"]=true;
+            if(reader.Panel) result["scope"]=reader.FoundPanel ? "panel" : "window";
             if(passwordMet) result["hasPassword"]=true;
             return result;
         }

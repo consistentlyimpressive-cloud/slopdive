@@ -1,6 +1,6 @@
-# SlopDive v6.2.0
+# SlopDive v6.3.0
 
-SlopDive gives Claude Code, Codex, Antigravity, T3 Code, Cursor, and other MCP assistants fast, reliable control of your Windows desktop — combining a zero-focus-hijack Chrome DevTools Protocol (CDP) lane for heavy web apps, native UIA Turbo for desktop apps, and a DXGI ROI diff-crop + compact `ink` + optional local-GPU Vision Velocity lane for creative suites and canvases. Ask your AI to fill out a form, drive a React SPA, paint or wire nodes in native apps, or check what changed, and watch it work.
+SlopDive gives Claude Code, Codex, Antigravity, T3 Code, Cursor, and other MCP assistants fast, reliable control of your Windows desktop — combining a zero-focus-hijack Chrome DevTools Protocol (CDP) lane (multi-tab, delta snapshots, loopback Chrome attach) for heavy web apps, panel-pruned native UIA Turbo for desktop apps, and a universal auto-diff + 1:1 physical Loupe + zero-bridge `ink` v3 lane for creative suites and canvases. Ask your AI to fill out a form, drive a React SPA, paint or wire nodes in native apps, or check what changed, and watch it work.
 
 ![Boreal Veil’s glowing cursor trail and the Stop button at the top of the screen](assets/boreal-veil-showcase.png)
 
@@ -63,6 +63,14 @@ Measured live back-to-back on the exact same maximized `3440×1440` studio windo
 | **`findVisual` template `icon` (`SlopVision.exe`)** | `55.7 ms` | `38.4 ms` | **`24.8 ms`** | **2.2× faster** |
 | **Full-frame WinRT OCR (unchanged repeat)** | `99.2 ms` | `26.0 ms` | **`21.8 ms`** | **4.5× faster** |
 | **Panel OCR (`420×900` inspector)** | `13.4 ms` | `6.4 ms` | **`6.2 ms`** | **2.2× faster** |
+
+### What's New in `v6.3.0` ("Adaptive Precision & Zero-Waste Context")
+
+- **Universal Smart Auto-Diff (`diff: "auto"` Default) & 1:1 Physical Loupe (`zoom: [x, y, w, h]`):** Repeat client screenshots across **every** vision app now default automatically to adaptive ROI diff-crops (or 0-byte `unchanged` replies when nothing moved) with `fullFrame` retention — no per-app prompting required. Pass `zoom: [x, y, w, h]` to inspect tiny targets (node pins, sliders, small icons) at **1:1 native physical resolution** without losing your full-window click coordinates.
+- **Delta UIA & CDP Snapshots (`delta: true`), Multi-Tab CDP & Loopback Attach (`cdpUrl`):** `delta: true` emits only new, changed, and focused controls (`+ unchanged=N`) computed over the complete candidate list before presentation limits — cutting context bloat and TTFT on large SPAs and desktop trees while preserving internal full-page target lookup and password redaction. Added `op: "tab"` (`list`, `new`, `switch`, `close`) and loopback-only `cdpUrl` attach (disconnect-only on `close()`, never killing your browser).
+- **Zero-Bridge `ink` v3 (True Stationary `tap` & Post-Ink Pen-Up Dwell):** `D x,y` dabs and 1-pixel strokes now compile to native single-point `op: "tap"` actions (eliminating 2-pixel drags), and clicks immediately following an `ink` batch wait at least 18 ms after pen-up to prevent diagonal brush bridging.
+- **Region & Panel-Scoped UIA Pruning (`region` & `scope: "panel"`):** Walks only the focused panel or client-relative bounding box instead of the entire window tree (reducing simulated UIA walks from **359 → 22 nodes** while keeping results safely marked `partial: true` and preserving password guards).
+- **Pro-App Structured Accelerators (`references/pro-apps.md`) & Independent Review:** Added optional zero-MCP-bloat structured workflow shortcuts (Fusion `.setting`, Blender Python, Excel shortcuts) and completed a full 11-finding independent review + hardening pass (including `docGen` TOCTOU guards across CDP `click`/`fill`/`select`, reinserted-DOM ID restoration, and full MCP schema parity inside **5,990 characters**).
 
 ### What's New in `v6.2.0` ("Vision Velocity")
 
