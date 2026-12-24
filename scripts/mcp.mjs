@@ -122,7 +122,7 @@ const recovery={format:{type:'string',enum:['dense','json']},resume:{type:'strin
 Object.assign(legacyTool.inputSchema.properties,recovery)
 const envelopeFields=['session','finish','keepSession','finishOnSuccess','autoStart',...Object.keys(recovery)]
 // Some clients show steps as a list of unknown, so the text alone must be enough to start.
-const tool={name:'desktop',description:`SlopDive ${VERSION}. Open window: first read rows, macro{pid,scope:"page",includeText:true,steps:[]} (apps: scope:"window"), then act by label: fillForm{fields}, click{target}, assert. No rows: shot som+settle, mark. Moving targets: reflex{color,times}, within names the canvas. Repeat shots: diff:"auto". New web work: backend:"cdp" runs own headless Chrome, persistent keeps logins, cdpUrl attaches. End with finish:true or stop. Never replay uncertain input.`,
+const tool={name:'desktop',description:`SlopDive ${VERSION}. Read macro{pid,scope:"page",includeText:true,steps:[]} (apps: "window"). Use fillForm{fields}, click{target}, assert. No rows: shot som+settle, mark. Hover or scroll with frame,x,y. Moving: reflex{color,times} within canvas. Repeat shots: diff:"auto". Web: backend:"cdp" runs headless Chrome, persistent keeps logins, cdpUrl attaches. End with finish:true or stop. Never replay uncertain input.`,
   inputSchema:{type:'object',additionalProperties:false,required:['command'],properties:{
     command:{type:'string',enum:['macro','run','stop','status']},macro:frontierMacroSchema,
     actions:{type:'array',maxItems:64,items:{type:'object',required:['op'],properties:{op:actionSchema.properties.op}}},

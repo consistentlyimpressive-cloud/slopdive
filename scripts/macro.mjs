@@ -112,7 +112,7 @@ const operations={
   click:{hold,frame:id,mark,x:coord,y:coord,...selector,intent:label,visual:label,region,
     visualFallback:{...bool,description:'If UIA does not expose the target at all, click its unique on-screen text. Never for a commit.'},button:{...str,enum:['left','right','middle']},count:{...id,maximum:3},double:bool},
   fill:{...selector,value:str,text:str,format,multiline:bool,replace:{...bool,default:true},enter:{...bool,default:false},verify:{...bool,default:true}},
-  hover:{...selector,frame:id,mark},wait:{ms:{...id,maximum:5000}},
+  hover:{...selector,frame:id,mark,x:coord,y:coord},wait:{ms:{...id,maximum:5000}},
   waitStable:{stableMs:calm,maxMs:calmMax,minChangeMs:reaction},
   type:{...selector,text:{...str,minLength:1,description:'Insert short single-line text at the focused caret. Use paste for long or multiline text.'}},
   paste:{...selector,text:pastePayload,value:pastePayload},
@@ -127,7 +127,7 @@ const operations={
   stroke:{frame:id,gapMs,points:{type:'array',minItems:2,maxItems:64,items:strokePoint},button:{...str,enum:['left','right','middle']},ms:{...id,maximum:5000}},
   key:{hold,...selector,keys:label,key:label,value:label},
   scrollIntoView:selector,
-  scroll:{direction:{...str,enum:['up','down','left','right']},amount:{...id,maximum:1000},dx:ticks,dy:ticks,times:{...id,maximum:20}},
+  scroll:{frame:id,x:coord,y:coord,direction:{...str,enum:['up','down','left','right']},amount:{...id,maximum:1000},dx:ticks,dy:ticks,times:{...id,maximum:20}},
   fillForm:{fields:{type:'object',additionalProperties:{anyOf:[str,bool,object({value:str,format},['value'])]}}},
   extract:{...selector,into:label},
   activate:{allowOffscreen:bool,action:label,ms,window:id,control:id,background:bool},
@@ -148,7 +148,7 @@ const operations={
 const required={fillForm:['fields'],extract:['target','into'],open:['app'],launch:['app'],window:['window'],navigate:['url'],wait:['ms'],type:['text'],local:['goal'],stroke:['points'],
   until:['test','maxIterations','body'],branch:['test','then'],dismiss:['dialog','target'],tab:['action']}
 const targets=['name','target','control']
-const groups={ink:[['shapes','draw']],click:[[...targets,'frame','mark','intent','visual']],hover:[[...targets,'mark']],fill:[targets,['value','text']],toggle:[targets,['desired','on','checked']],
+const groups={ink:[['shapes','draw']],click:[[...targets,'frame','mark','intent','visual']],hover:[[...targets,'mark','frame']],fill:[targets,['value','text']],toggle:[targets,['desired','on','checked']],
   scrollIntoView:[targets],scroll:[['direction','dx','dy']],
   key:[['keys','key','value']],select:[targets,['option','value']],filePick:[['files','path']],waitFor:[[...targets,'role','type','title','untilText']],drag:[[...targets,'x','mark'],['value','dx','dy']],findVisual:[['text','color','icon']]}
 const repeatLimit={...id,maximum:25}
@@ -295,7 +295,8 @@ const panel=s=>s.op==='ocr' && (s.region || s.target)
 const panelRead=(s,window)=>({op:'findVisual',window,labels:[s.target??[]].flat(),
   ...Object.fromEntries(['frame','region','limit'].filter(k=>k in s).map(k=>[k,s[k]]))})
 const picks=s=>s?.op==='click' && !!s.region
-const pixel=s=>s && (s.mark || picks(s) || s.frame && s.op==='click' || s.op==='drag' && s.x!==undefined || heldKey(s) || ['watch','ocr','reflex','findVisual','activate','pageText','moveRel','shot','stroke','ink'].includes(s.op))
+const pointed=s=>s.frame && !s.mark && (s.op==='hover' || s.op==='scroll')
+const pixel=s=>s && (s.mark || picks(s) || pointed(s) || s.frame && s.op==='click' || s.op==='drag' && s.x!==undefined || heldKey(s) || ['watch','ocr','reflex','findVisual','activate','pageText','moveRel','shot','stroke','ink'].includes(s.op))
 const pairOfNumbers=(b,n)=>Array.isArray(b) && b.length===n && b.every(Number.isFinite)
 /** What later steps need to know of an image. area is the part of the client area that it
  * shows, in client pixels, if the image is known to show that. A diff shows only what changed, a zoom
@@ -354,7 +355,7 @@ function moveInkDraw(draw,{x,y,kx,ky}) {
   }).join(';')
 }
 // Input at the pixels of one frame, so it belongs to the one window in that image.
-const framed=s=>pixel(s) && ['click','hover','drag','stroke','ink'].includes(s.op)
+const framed=s=>pixel(s) && ['click','hover','scroll','drag','stroke','ink'].includes(s.op)
 // A visual decision cannot authorize input whose effect has no independent
 // control label, including a default button reached through the keyboard.
 const opaquePress=s=>s.enter || ['activate','reflex','local','filePick','navigate','drag','stroke','ink'].includes(s.op) ||
@@ -489,7 +490,13 @@ function compileStep(s,i,path='macro.steps['+i+']',inside) {
     if(s.count && 'double' in s) check(s.count===(s.double?2:1),'count','Conflicting count and double')
     return s
   }
-  if(s.op==='hover') check(!s.frame,'frame','Hover with frame requires mark')
+  if(['hover','scroll'].includes(s.op) && ['frame','x','y'].some(k=>k in s)) {
+    check(s.frame && s.x>=0 && s.y>=0,'frame','Expected frame, x and y')
+    if(s.op==='hover') {
+      check(!Object.keys(selector).some(k=>k in s),'frame','Use frame coordinates without a selector')
+      return s
+    }
+  }
   if(s.op==='extract') check(/^[a-z_]\w*$/i.test(s.into),'into','Invalid variable')
   if(s.op==='fillForm') {
     const fields=Object.entries(s.fields)
@@ -523,7 +530,7 @@ function compileStep(s,i,path='macro.steps['+i+']',inside) {
     check(!isCommitText(area),'target','Commit requires an exact named click, never a reflex')
     return {...compileStep(rest,i,path,inside),target:area}
   }
-  if(pixel(s) && !['click','shot','key'].includes(s.op)) {
+  if(pixel(s) && !['click','shot','key','scroll'].includes(s.op)) {
     if(panel(s)) {
       const extra=Object.keys(s).find(k=>!['op','when','window','frame','region','target','limit'].includes(k))
       check(!extra,extra,'Region OCR takes only frame, region, target and limit')
@@ -805,8 +812,10 @@ function pageContent(view) {
 // The window can disappear after one of these.
 const closeLabel=/^(?:close(?: .+)?|yes|ok|no|cancel|don['’]t save|exit|quit)$/
 const insertion=s=>s.op==='type' || s.op==='paste'
+const captionRow=c=>['Window','Dialog'].includes(c.type) && !c.invoke && !c.invokable && !c.writable && !protectedValue(c)
 function score(c,s,eligible,win) {
   if(!enabled(c,eligible) || !matchesRole(c,s)) return 0
+  if(s.visualFallback && (captionRow(c) || protectedValue(c))) return 0
   if((s.op==='fill' || insertion(s)) && !editable(c,win)) return 0
   if(s.op==='toggle' && typeof state(c)!=='boolean') return 0
   if(s.op==='select' && !['combobox','button','splitbutton','menuitem','listitem','menu'].includes(role(c.type))) return 0
@@ -922,7 +931,9 @@ function lockNames(locks) {
   const names=[...new Set(locks.map(l=>tidy(l.field ? titleOf(l.field) : l.name)).filter(Boolean))].slice(0,3)
   return names.length ? ' ('+names.map(n=>JSON.stringify(n.length>80 ? n.slice(0,77)+'...' : n)).join(', ')+')' : ''
 }
-const unproven=(locks,advice='Verify with assert fieldEquals.')=>'Unverified prior fill'+lockNames(locks)+'. '+advice
+const lockAdvice=(locks,advice)=>locks.some(l=>l.state==='noEditor') ?
+  'No UIA editor could verify the typed text. Inspect the result visually. Commits stay blocked for this app in this session.' : advice
+const unproven=(locks,advice='Verify with assert fieldEquals.')=>locks.length ? 'Unverified prior fill'+lockNames(locks)+'. '+lockAdvice(locks,advice) : advice
 const unsupported=/^(?:unsupported|not supported|unknown (?:action|op)(?: at index \d+)?)\.?$/i
 const windowUnavailable=/^Window unavailable\b/i
 const enterKey=/(?:^|\+)(?:enter|return|space)$/i
@@ -1616,12 +1627,12 @@ export async function executeMacro(controller, session, spec, options = {}) {
   }
   const covers=(c,l)=>l.window===owner.window && near(l) && !!l.field && sameField(c,l)
   // A passing fieldEquals opens the locks of the field that it read, web locks too, and no
-  // other. Only a lock that names no field is open to any explicit check in its window.
-  // An inferred label is too weak for both.
+  // other. A legacy lock without a field accepts any explicit check in its window.
+  // Typing without an editor cannot be verified by checking an unrelated field.
   function prove(c,inferred) {
     const rows=[c,...ui.controls.filter(d=>fresh(d) && norm(d.name)===norm(c.name) && twins(d,c))]
     for(const l of locks) if(l.field ? !(inferred && l.web) && rows.some(r=>covers(r,l)) :
-      !inferred && (l.window==null || l.window===owner.window && near(l))) proved.add(l.id)
+      l.state!=='noEditor' && !inferred && (l.window==null || l.window===owner.window && near(l))) proved.add(l.id)
   }
   // Rows that were repeated or cut short can offer a target, never rule one out.
   const weak=()=>!!(ui?.mirrorHit || ui?.brief)
@@ -1653,6 +1664,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
   }
   const near=l=>l.pid==null || owner.pid==null || l.pid===owner.pid
   const commitBlocked=()=>locks.some(l=>l.web || near(l)) || locks.length>0 && !nativeView(owner,ui)
+  const commitMessage=()=>'Commit blocked by unverified input. '+lockAdvice(locks,'Verify with assert fieldEquals before committing.')
   // Web pages keep the strict rule: no Enter or pixel input while a lock is open.
   // A native lock covers its own window. Its process stays closed for commits, so
   // Enter needs a view without one. True means that a pixel also needs a clear line.
@@ -1861,10 +1873,15 @@ export async function executeMacro(controller, session, spec, options = {}) {
     }
   }
 
-  // True only if no UIA row in any state carries the label. A disabled,
+  // Captions name the window itself. Every other row counts, in any state. A disabled,
   // offscreen, protected or ambiguous control must not be clicked by its pixels.
   function unlisted(s) {
-    return !ui.controls.some(({type,name,label})=>score({type,name,label,control:1},{op:s.op,target:s.target},()=>true,owner)>=0.6)
+    return !ui.controls.some(c=>{
+      if(captionRow(c) && live(c) && !c.disabled && c.enabled!==false) return false
+      const {type,name,label}=c, row={type,name,label,control:1}
+      // Even an exact request must not click a substring of a real button by OCR.
+      return score(row,{op:s.op,target:s.target},()=>true,owner)>=0.6
+    })
   }
   function clickPoint(s,point) {
     dirty=true
@@ -1891,7 +1908,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     // The reader always returns every line. Anything else cannot clear a click.
     const readable=Array.isArray(lines) && partial!==true && lines.every(line=>typeof line?.text==='string')
     const labels=readable?lines.filter(line=>target===undefined ? line.text.trim() : readsAs(line.text,target)):[]
-    requireThat(labels.length || (blank || speaks) && readable,target===undefined ? unproven(locks,'The line at that point is unreadable') : 'Unconfirmed visual match for '+target)
+    requireThat(labels.length || (blank || speaks) && readable,target===undefined ? unproven(locks,'The line at that point is unreadable.') : 'Unconfirmed visual match for '+target)
     requireThat(!labels.some(line=>isCommitText(line.text) || lines.some(other=>other!==line && wrapped(line,other))),refuse)
     requireThat(!speaks || spoken || labels.some(speaks),'Commit requires an exact UIA label. Nothing at that point says what it is: its label is missing or unreadable')
     return labels
@@ -2006,22 +2023,32 @@ export async function executeMacro(controller, session, spec, options = {}) {
   }
   // A popup that a step followed has a parent. A caller can also name a popup by its own ID.
   // While it is in front, the row of its owner names it, so look once before the first pixel input.
-  async function inPopup() {
+  async function inPopup(refocus=true) {
     if(owner.parent) return true
     // The real controller is always asked. An adapter is only asked about a window it has described.
     if(owner.owned===undefined && (owner.pid || !legacy)) {
       const {window}=owner
       let r=await run({op:'windows'})
-      if(r.foreground!=null && r.foreground!==window) {
+      if(refocus && r.foreground!=null && r.foreground!==window) {
         const focus=await run({op:'focus',window})
         requireThat(focus.foreground===window,'Window focus failed')
         r=await run({op:'windows'})
       }
       // The helper always sends a list, and stops at 60 windows. A full one can lack the owner.
       const list=r.results?.[0]
-      owner.owned=Array.isArray(list) && (!windowIds(list) || list.some(w=>w.popup?.window===window || w.window===window && w.className==='#32770'))
+      owner.popupConfirmed=Array.isArray(list) && list.some(w=>w.popup?.window===window || w.window===window && ['#32770','#32768'].includes(w.className))
+      owner.owned=owner.popupConfirmed || Array.isArray(list) && !windowIds(list)
     }
     return !!owner.owned
+  }
+  // A full window list warrants extra pixel checks, but cannot prove ownership.
+  async function mayClosePopup(label,menu=false) {
+    if(owner.parent || owner.popupConfirmed || ['#32770','#32768'].includes(owner.className) ||
+       ui?.controls[0]?.type==='Dialog' || ui?.controls[0]?.isDialog) return true
+    if(!menu && !/^(select folder|continue|apply|done|finish|accept|proceed|save|open|enter|return|esc|escape)$/.test(norm(label))) return false
+    if(follows || !nativeApp(owner)) return false
+    await inPopup(false)
+    return owner.popupConfirmed
   }
   // Opt-in. One unique on-screen match allows one click, bound to the image
   // that was searched. A miss or an ambiguous match sends no input.
@@ -2042,8 +2069,9 @@ export async function executeMacro(controller, session, spec, options = {}) {
     await confirmLine(s.target,hit)
     const source=typeof hit.source==='string' && hit.source || 'ocr'
     ;(out.bound??=[]).push({step:stepNumber(),requested:s.target,actual,source})
+    const closes=(!s.button || s.button==='left') && (closeLabel.test(norm(s.target)) || await mayClosePopup(s.target))
     await clickPoint(s,{frame:hit.frame,x:hit.x,y:hit.y})
-    closeRequested=(!s.button || s.button==='left') && closeLabel.test(norm(s.target))
+    closeRequested=closes
   }
 
   function frameOf(s,what) {
@@ -2374,7 +2402,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     if(!isCommitText(label)) return
     requireThat(norm(label)===norm(s.option) && !s.repeat && !guardedBlocks && (s.when?.check??s.when)?.type!=='visual' && !depended(),
       'Commit cannot be selected without its exact label, or in repeat, until or a visual branch')
-    requireThat(!commitBlocked(),'Commit blocked by unverified input. Verify with assert fieldEquals before committing.')
+    requireThat(!commitBlocked(),commitMessage())
   }
   // The helper resolves a label to an item by itself, so look at what is known about it before
   // and check what it chose after.
@@ -3369,11 +3397,24 @@ export async function executeMacro(controller, session, spec, options = {}) {
   }
   // Enter can close a popup before the helper has finished its own checks.
   async function press(action) {
-    try { return await run(action) }
-    catch(e) {
+    const closes=norm(action.keys)==='alt+f4' || /^(enter|return|esc|escape)$/i.test(action.keys) && await mayClosePopup(action.keys)
+    try {
+      await run(action)
+      closeRequested=closes
+    } catch(e) {
       guard()
       if(!owner.parent || !e.response || noDispatch(e.response) || !enterKey.test(action.keys) || !windowUnavailable.test(e.message)) throw e
     }
+  }
+  // Only a complete scan of a native window can establish that the provider
+  // exposes no editor. A focused row, even a system button, rules this out.
+  function chromeOnly() {
+    return nativeView(owner,ui) && !incomplete(ui) && !weak() && !privateRow(ui) &&
+      !sensitiveField({name:ui.title}) && !/\b(?:sign[ -]?in|log[ -]?in|payment|checkout)\b/i.test(ui.title) &&
+      ui.controls.every(c=>
+        fresh(c) && !c.focused && !c.readOnly && !c.writable && !c.truncated && !privateRow(c) && !sensitiveField(c) &&
+        (captionRow(c) || c.type==='Button' && norm(c.name)==='close' ||
+          ['MenuBar','MenuItem','Button'].includes(c.type) && norm(c.name)==='system'))
   }
   // After a failure the rows near the failed step matter, not all of a dense window. Take the
   // focused control and the labels that the step or a check asked for, then rows that share a
@@ -3579,6 +3620,17 @@ export async function executeMacro(controller, session, spec, options = {}) {
       return
     }
     if(pixel(s)) {
+      if(pointed(s)) {
+        const {frame,x,y,dx,dy}=s, image=imageOf(frame)
+        requireThat(image?.window===window && !image.internal && (s.op!=='scroll' || image===lastFrame),'Use a seen frame of this window (latest for scroll)')
+        requireThat(inFrame({points:[[x,y]]},image),'Point leaves the frame')
+        await guardFrame(frame)
+        const action={op:s.op==='hover'?'move':'scroll',window,frame,x,y,...(dx && {dx}),...(dy && {dy})}
+        for(let i=0;i<(s.times??1);i++) await run(action)
+        ui=undefined
+        dirty=false
+        return
+      }
       if(s.mark || picks(s) || s.op==='drag' || s.op==='stroke' || s.op==='ink') {
         if(picks(s) && (!ui || dirty)) await scan()
         await (picks(s) ? pickMark(s) : s.mark ? marked(s) : draw(s,steps))
@@ -3737,6 +3789,19 @@ export async function executeMacro(controller, session, spec, options = {}) {
       const targeted=s.target || s.control
       const focused=ui.controls.filter(c=>c.focused && enabled(c) && editable(c,owner))
       const c=targeted ? await choose({...s,exact:true},false) : focused.length===1 && focused[0]
+      if(!c && !targeted && s.op==='type' && !blind() && !depended() && !commitBlocked() && chromeOnly() &&
+         redactCard('text',s.text)===s.text && !privateValues.has(s.text)) {
+        disqualify('The focused input has no UIA editor')
+        const lock=hold('noEditor')
+        wrote.push({lock})
+        dirty=true
+        try { await run({op:'text',window,text:s.text}) }
+        catch(e) {
+          if(e.response && noDispatch(e.response)) locks=locks.filter(l=>l!==lock)
+          throw e
+        }
+        return
+      }
       if(!c && s.optional) return false
       requireThat(c && c.focused!==false && (!focused.length || focused.includes(c)),'Expected a focused writable editor')
       const text=s.text??s.value, target={window,control:c.control}
@@ -3765,7 +3830,6 @@ export async function executeMacro(controller, session, spec, options = {}) {
       dirty=true
       await press({op:'key',window,keys:s.keys,...(s.hold && {hold:s.hold}),...(ui.title?{title:ui.title}:{})})
       if(changesDocument(s.keys)) owner.title=undefined
-      closeRequested=norm(s.keys)==='alt+f4'
       return
     }
     if(s.visual && (isCommitText(s.target) || isCommitText(s.visual) || commitBlocked())) throw Error('Commit requires an exact UIA label')
@@ -3778,7 +3842,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       requireThat(!s.repeat && !guardedBlocks && (s.when?.check??s.when)?.type!=='visual' && !c.truncated && !s.double && !(s.count>1) && !s.hold &&
         [s.target].flat().some(t=>t && norm(t)===norm(c.name)),
         'Commit requires exact label, verified fills and no repeat, until or visual branch')
-      requireThat(!commitBlocked(),'Commit blocked by unverified input. Verify with assert fieldEquals before committing.')
+      requireThat(!commitBlocked(),commitMessage())
       requireThat(!depended(),'A visual check cannot authorize a commit. Verify with a local assertion first.')
     }
     if(s.enter) c=await clearEnter(c) // Before anything is written. form() asks again after it.
@@ -3790,12 +3854,14 @@ export async function executeMacro(controller, session, spec, options = {}) {
         return
       case 'hover': return hover(c)
       case 'click': {
+        const popup=(!s.button || s.button==='left') && !c.truncated && !closeLabel.test(norm(c.name)) &&
+          await mayClosePopup(c.name,c.type==='MenuItem')
         const clicked=await clickBatch(owner,c,undefined,false,undefined,{button:s.button,hold:s.hold,count:s.count??(s.double?2:undefined)})
         const name=norm(clicked.name)
         const fileAction=/^(save|open)$/.test(name) && ['Button','SplitButton'].includes(clicked.type) &&
           (owner.className==='#32770' || /save as|open/i.test(owner.title || ''))
         closeRequested=(!s.button || s.button==='left') && !clicked.truncated &&
-          (fileAction || closeLabel.test(name))
+          (popup || fileAction || closeLabel.test(name))
         return
       }
       case 'select':
@@ -3817,7 +3883,6 @@ export async function executeMacro(controller, session, spec, options = {}) {
         dirty=true
         await press({op:'key',window,control:c.control,keys:s.keys,...(s.hold && {hold:s.hold})})
         if(changesDocument(s.keys)) owner.title=undefined
-        closeRequested=norm(s.keys)==='alt+f4'
         break
     }
   }

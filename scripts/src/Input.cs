@@ -432,9 +432,15 @@ namespace Slop
 
             internal Event Move(int x, int y)
             {
-                if (x < clip.left || x >= clip.right || y < clip.top || y >= clip.bottom ||
-                    MonitorFromPoint(new Point { x = x, y = y }, 0) == IntPtr.Zero)
-                    throw new ArgumentException("Offscreen or clipped point (" + x + ", " + y + ")");
+                bool clipped = x < clip.left || x >= clip.right || y < clip.top || y >= clip.bottom;
+                if (clipped || MonitorFromPoint(new Point { x = x, y = y }, 0) == IntPtr.Zero)
+                {
+                    string message = "Offscreen or clipped point (" + x + ", " + y + ")";
+                    if (clipped && (clip.left > left || clip.top > top || clip.right < left + width || clip.bottom < top + height))
+                        message += "; cursor clipped to [" + clip.left + "," + clip.top + "," +
+                            (clip.right - clip.left) + "x" + (clip.bottom - clip.top) + "] (app may have mouse-lock active)";
+                    throw new ArgumentException(message);
+                }
                 if (stop(x, y)) throw new ArgumentException("Point intersects a Stop button");
                 Event e = Pointer(MoveAbsolute);
                 // Aim for the middle of this physical pixel in the 16-bit virtual desktop.

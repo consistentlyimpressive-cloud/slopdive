@@ -1475,7 +1475,7 @@ namespace Slop
                 throw new ArgumentException("Use zoom on the client without diff, export, display, control, padding or x/y/w/h.");
             var box=Opt.Box(a,"zoom",16,nonNegativeOrigin:true);
             if(fullFrame==0 || snapshot==null || seen==null)
-                throw new ArgumentException("Zoom needs a delivered, unobstructed full client shot.");
+                throw new ArgumentException("Zoom needs a delivered, unobstructed full client shot. Take one full {op:\"shot\"} first, then pass zoom:[x,y,w,h] in that frame's coordinates.");
             int id=Opt.Num(a,"frame",1,int.MaxValue,fullFrame);
             if((id!=fullFrame && id!=frame) || (a.ContainsKey("window") && Opt.Num(a,"window",1,int.MaxValue)!=fullOwner.ToInt32()))
                 throw new ArgumentException("Stale screenshot. Use the same window and current fullFrame for zoom.");

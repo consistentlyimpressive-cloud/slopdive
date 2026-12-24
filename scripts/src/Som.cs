@@ -224,18 +224,35 @@ namespace Slop
 
             internal bool Contains(int x,int y) { return screen.Contains(x,y); }
 
+            // Check all eight neighbors, including diagonal strokes. Only a
+            // high-contrast outlier needs this extra look at the padded DIB.
+            bool HasChangedNeighbor(byte[] live,int stride,int x,int y)
+            {
+                for(int j=Math.Max(0,y-1);j<=Math.Min(screen.Height-1,y+1);j++)
+                    for(int i=Math.Max(0,x-1);i<=Math.Min(screen.Width-1,x+1);i++)
+                    {
+                        if(i==x && j==y) continue;
+                        int p=(j*screen.Width+i)*3,q=j*stride+i*3;
+                        for(int c=0;c<3;c++)
+                            if(Math.Abs(pixels[p+c]-live[q+c])>32) return true;
+                    }
+                return false;
+            }
+
             bool Matches(byte[] live)
             {
-                int stride=(screen.Width*3+3)&~3,delta=0,changed=0;
+                int stride=(screen.Width*3+3)&~3,delta=0,changed=0,outliers=0;
                 for(int y=0,p=0;y<screen.Height;y++)
                     for(int x=0,q=y*stride;x<screen.Width;x++)
                     {
                         int b=Math.Abs(pixels[p++]-live[q++]);
                         int g=Math.Abs(pixels[p++]-live[q++]);
                         int r=Math.Abs(pixels[p++]-live[q++]);
-                        // A small changed letter can hide in a large flat button.
+                        // Keep a fixed cap even on a large flat button where
+                        // a changed letter could fit inside a percentage limit.
                         int peak=Math.Max(b,Math.Max(g,r));
-                        if(peak>32) return false;
+                        if(peak>32 && ++outliers>4) return false;
+                        if(peak>96 && HasChangedNeighbor(live,stride,x,y)) return false;
                         if(peak>12) changed++;
                         delta+=b+g+r;
                     }
@@ -952,6 +969,9 @@ namespace Slop
                 (b.Bottom * dst.Height + src.Height - 1) / src.Height);
         }
 
+        // A sidebar caption may be absent from the detected target boxes.
+        static readonly int[] SidebarSides = { 1, 2, 3, 0 }; // left, above, below, right
+
         static bool Place(List<Mark> all, int k, Size size)
         {
             var m = all[k];
@@ -959,12 +979,14 @@ namespace Slop
             int bw = k < 9 ? 19 : k < 99 ? 25 : 31, bh = 16, x = X(r), y = Y(r);
             if (size.Width < bw + 2 || size.Height < bh + 2)
                 return false;
+            bool sidebar = x < size.Width / 5 && r.Width <= 48 &&
+                (m.Kind == "icon" || m.Kind == "rail" || m.Kind == "button");
             for (int radius = 0; radius <= 3; radius++)
                 for (int z = 0; z <= 2 * radius; z++)
                     for (int j = 0; j < 4; j++)
                     {
                         int shift = z % 2 == 0 ? z / 2 : -(z + 1) / 2;
-                        int side = m.Kind == "icon" && m.Label != null && j < 2 ? 1 - j : j;
+                        int side = sidebar ? SidebarSides[j] : m.Kind == "icon" && m.Label != null && j < 2 ? 1 - j : j;
                         int along = shift * (side < 2 ? bh + 1 : bw + 1), extra = (radius - Math.Abs(shift)) * (side < 2 ? bw + 1 : bh + 1);
                         int l = side == 0 ? r.Right + 2 + extra : side == 1 ? r.Left - 2 - bw - extra : x - bw / 2 + along;
                         int t = side == 2 ? r.Top - 2 - bh - extra : side == 3 ? r.Bottom + 2 + extra : y - bh / 2 + along;
