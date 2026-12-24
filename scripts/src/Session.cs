@@ -94,6 +94,7 @@ namespace Slop
         }
         internal static bool IsStopPoint(int x,int y) { return overlay!=null && overlay.IsStopPoint(x,y); }
         internal static Rectangle[] HaloBounds { get { return overlay==null ? null : overlay.HaloBounds; } }
+        internal static void SuppressTrail(bool value) { if(overlay!=null) overlay.SuppressTrail(value); }
         static StreamWriter writer;
         static readonly object WriteLock = new object();
         static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 32000000, RecursionLimit = 16 };

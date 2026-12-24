@@ -104,6 +104,10 @@ namespace Slop
         // Opt in to a visible overlay in OBS and other recordings, demo videos included.
         internal static readonly bool Recordable = Environment.GetEnvironmentVariable("SLOP_SHOW_OVERLAY_IN_RECORDINGS") == "1"
             || File.Exists(Path.Combine(Path.GetTempPath(), "slop-record-overlay.flag"));
+        internal void SuppressTrail(bool value)
+        {
+            if (Recordable && trail != null) trail.SuppressTrail(value);
+        }
         public bool IsStopPoint(int x, int y)
         {
             foreach (Rectangle rect in buttons) if (rect.Contains(x, y)) return true;

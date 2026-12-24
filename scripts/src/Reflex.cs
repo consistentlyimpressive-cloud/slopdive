@@ -258,6 +258,7 @@ namespace Slop
         sealed class ColorRule
         {
             internal int rgb,tol,min;
+            KnownColor family;
             int[] queue;
             int[] data;
             int tail,visited,press;
@@ -269,10 +270,34 @@ namespace Slop
             internal Blob Rival { get { return rival; } }
             internal bool Matches(int c)
             {
+                if(family!=0) return MatchesFamily((c>>16)&255,(c>>8)&255,c&255);
                 // One unsigned comparison per channel covers both ends of the range.
                 uint span=(uint)(2*tol);
                 return (uint)((c&255)-(rgb&255)+tol)<=span && (uint)(((c>>8)&255)-((rgb>>8)&255)+tol)<=span &&
                     (uint)(((c>>16)&255)-(rgb>>16)+tol)<=span;
+            }
+
+            bool MatchesFamily(int r,int g,int b)
+            {
+                int hi=Math.Max(r,Math.Max(g,b)),lo=Math.Min(r,Math.Min(g,b)),delta=hi-lo;
+                if(family==KnownColor.White) return lo>=255-Math.Min(tol,40);
+                // Reject shadows and near-neutrals. Tolerance adjusts the minimum
+                // saturation (50% by default) without crossing into another hue.
+                if(hi<96 || delta<64 || delta*256<hi*(160-tol)) return false;
+                // HSV hue in degrees times delta, avoiding division per pixel.
+                int h=hi==r ? 60*(g-b) : hi==g ? 120*delta+60*(b-r) : 240*delta+60*(r-g);
+                if(h<0) h+=360*delta;
+                switch(family)
+                {
+                    case KnownColor.Red:    return h>=345*delta || h<15*delta;
+                    case KnownColor.Orange: return h>=15*delta && h<46*delta;
+                    case KnownColor.Yellow: return h>=46*delta && h<75*delta;
+                    case KnownColor.Green:  return h>=80*delta && h<165*delta;
+                    case KnownColor.Cyan:   return h>=165*delta && h<200*delta;
+                    case KnownColor.Blue:   return h>=200*delta && h<255*delta;
+                    case KnownColor.Purple: return h>=255*delta && h<315*delta;
+                    default: return false;
+                }
             }
 
             void Visit(int i)
@@ -362,8 +387,8 @@ namespace Slop
                 // Targets are small. Do not reserve a queue as large as the client.
                 if(queue==null) queue=new int[Math.Min(65536,data.Length)];
                 // Flipping each channel's high bit puts it 128 away (tol <= 80),
-                // even for black targets and DIBs with arbitrary alpha bytes.
-                visited=rgb^0x808080;
+                // even for black targets. Black itself matches no named family.
+                visited=family==0 ? rgb^0x808080 : 0;
                 int w=r.Width;
                 Session.Check();
                 var halo=Session.HaloBounds;
@@ -392,6 +417,8 @@ namespace Slop
                 const int stride=4;
                 int gap=0,blue=(rgb&255)-tol;
                 uint range=(uint)(2*tol);
+                // The blue-channel shortcut only bounds a fixed RGB box.
+                if(family!=0) { blue=0; range=255; }
                 for(int pass=0;pass<2;pass++)
                 {
                     for(int y=0;y<r.Height;y+=pass==0 ? stride : 1)
@@ -414,6 +441,7 @@ namespace Slop
 
             internal void Seed(Map a,Region area,Rectangle scan)
             {
+                family=0;
                 bool explicitColor=a.ContainsKey("color");
                 tol=Opt.Num(a,"tol",4,80,explicitColor?32:28);
                 int minimum=400;
@@ -425,7 +453,9 @@ namespace Slop
                     {
                         case "blue": case "red": case "green": case "yellow": case "cyan":
                         case "orange": case "purple": case "white":
-                            rgb=Color.FromName(name).ToArgb()&0xffffff;
+                            var color=Color.FromName(name);
+                            rgb=color.ToArgb()&0xffffff;
+                            family=color.ToKnownColor();
                             break;
                         default:
                             if(name.Length!=7 || name[0]!='#' || !int.TryParse(name.Substring(1),
@@ -468,6 +498,11 @@ namespace Slop
             var clock=Stopwatch.StartNew();
             try
             {
+                if(Overlay.Recordable)
+                {
+                    Session.SuppressTrail(true);
+                    NextFrame();
+                }
                 bool framed=a.ContainsKey("frame");
                 bool guarded=framed || a.ContainsKey("sourceFrame");
                 if(guarded) RequireFrame(a);
@@ -499,6 +534,7 @@ namespace Slop
                 int want=Opt.Num(a,"times",1,50,1),ms=Opt.Num(a,"ms",100,20000,8000);
                 int stableFrames=Opt.Num(a,"stableFrames",1,5,2),stable=0;
                 bool unique=a.ContainsKey("unique") && (bool)a["unique"];
+                bool sawAmbiguous=false,ambiguous=false;
                 string until=Opt.Str(a,"untilText","");
                 var query=new Map{{"title",until},{"limit",1}};
                 long lastHit=0,nextRead=0,gone=-1,deadline=Session.UiTime+ms-clock.ElapsedMilliseconds;
@@ -518,7 +554,8 @@ namespace Slop
                     Point cursor;
                     Point? hotspot=Overlay.Recordable && !unique && GetCursorPos(out cursor) ? cursor : (Point?)null;
                     var b=dib.Locate(rule,unique,hotspot);
-                    if(unique && rule.Ambiguous) throw new Exception("Multiple comparable targets. Narrow the region.");
+                    ambiguous=unique && rule.Ambiguous;
+                    if(ambiguous) { sawAmbiguous=true; stable=0; }
                     long now=clock.ElapsedMilliseconds;
                     if(now>=ms) break;
                     // The next target can appear where the last one was. Skip that
@@ -544,7 +581,7 @@ namespace Slop
                                 if(ReadText.Read(image ?? buffer.Image,area.Box,query,deadline:deadline).lines.Count>0)
                                 { report["reason"]="untilText"; return; }
                             }
-                            catch(TimeoutException) { report["reason"]="deadline"; return; }
+                            catch(TimeoutException) { break; }
                         }
                         nextRead=clock.ElapsedMilliseconds+300;
                         VerifyLive(area);
@@ -552,8 +589,16 @@ namespace Slop
                         stable=0;
                         continue;
                     }
+                    // Rivals interrupt agreement, but are neither an empty frame
+                    // nor a reason to stop watching for completion text.
+                    if(ambiguous) continue;
                     if(b==null || (clicked.HasValue && clicked.Value.Near(b.Value)))
-                    { stable=0; continue; }
+                    {
+                        stable=0;
+                        if(hits.Count>0 && until.Length==0 && now-lastHit>=1500)
+                        { report["reason"]="empty"; return; }
+                        continue;
+                    }
                     // Count the first frame at a different location immediately.
                     // Anchor agreement to that frame so slowly drifting blobs reset.
                     if(!confirming) { candidate=b.Value; stable=0; }
@@ -570,9 +615,15 @@ namespace Slop
                     nextRead=Math.Max(nextRead,lastHit+100);
                     if(hits.Count==want) { report["reason"]="times"; return; }
                 }
+                if(sawAmbiguous && (hits.Count==0 || ambiguous))
+                    throw new Exception("Multiple comparable targets. Narrow the region.");
                 report["reason"]="deadline";
             }
-            finally { report["elapsedMs"]=clock.ElapsedMilliseconds; }
+            finally
+            {
+                if(Overlay.Recordable) Session.SuppressTrail(false);
+                report["elapsedMs"]=clock.ElapsedMilliseconds;
+            }
         }
 
         // Allocate the input callbacks only for a confirmed target. Exceptions

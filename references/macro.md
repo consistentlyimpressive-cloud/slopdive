@@ -4,7 +4,7 @@ Call `desktop` with `command:"macro"`. Put `session`, `keepSession`, `finish`, `
 
 ## Observe and act
 
-- Set `window` or identify the window by `pid` or `titlePattern`. Use `scope:"page"` for browser content and `scope:"window"` for toolbars and native apps. Omit steps or use `steps:[]` to inspect. One macro takes up to 64 steps.
+- Set `window` or identify the window by `pid` or `titlePattern`. `window` takes the ID of a window, as in an `@w10` header. A process ID goes in `pid`. If you mix them up, the error says which `pid` to send. Use `scope:"page"` for browser content and `scope:"window"` for toolbars and native apps. Omit steps or use `steps:[]` to inspect. One macro takes up to 64 steps.
 - In an app with many panes, `scope:"panel"` reads only the pane that has the focus, such as an inspector. The header says `panel`, or `window` if no pane could be told apart. `uiRegion:[x,y,w,h]` reads only the controls in that part of the window, in client pixels. Both are much faster than a whole scan. They always count as `partial`, so they never prove that something is missing, and Slop infers no labels for unnamed inputs there. A dialog that opens is read whole.
 - To look at the same window again, set `delta:true`. You get the rows that are new, changed or in focus, and the header counts the others: `rows=2/57 unchanged=55`. `removed=3` counts rows that are gone. Rows that are not listed keep their control IDs, and Slop still uses all of them for targets and checks. The first look, another `filter`, `includeText` or `format`, `fresh:true` and a display reset give the full list. A failed macro also shows its rows as usual.
 - `titlePattern` matches the app name of a window that has no title, such as the Project Manager of Resolve (`"titlePattern":"Resolve"`). A matching window with a title always wins over one without.
@@ -26,13 +26,13 @@ Call `desktop` with `command:"macro"`. Put `session`, `keepSession`, `finish`, `
 
 ## Repeat until a check passes
 
-Add `repeat` to one reversible step. Slop checks `until` before the first action and after each iteration, including the last. The example below clicks Next at most 20 times. If Results is already visible, it clicks zero times.
+Add `repeat` to one reversible step. `"times":3` alone runs it three times. With `until`, Slop checks before the first action and after each iteration, including the last. The example below clicks Next at most 20 times. If Results is already visible, it clicks zero times.
 
 ```json
 {"command":"macro","macro":{"window":10,"ms":15000,"steps":[{"op":"click","target":"Next","repeat":{"times":20,"until":{"type":"controlExists","value":"Results"}}}]}}
 ```
 
-Use `times` from 1 to 25. The older spelling `max` has the same limit. Choose one. The macro deadline still applies. An unmet final check stops the macro with `Repeat exhausted`. Each completed iteration counts toward `stepsExecuted`. A failed loop has one source index in `failedAt` and no resume ID. Commits, Enter, opaque actions and pixel input are forbidden in a repeat.
+Use `times` from 1 to 25. The older spelling `max` has the same limit and always needs `until`. Choose one. The macro deadline still applies. An unmet final check stops the macro with `Repeat exhausted`. Each completed iteration counts toward `stepsExecuted`. A failed loop has one source index in `failedAt` and no resume ID. Commits, Enter, opaque actions and pixel input are forbidden in a repeat.
 
 ## Until, branch and dismiss
 
@@ -255,17 +255,25 @@ To do both in one step, add `visualFallback:true` to a named click. Slop tries U
 
 ### Held input and reflex
 
-Use `hold` in milliseconds (10–5000) on a key or click, `moveRel` with `dx,dy`, and `ocr` for image text. For reversible canvas work, `reflex` accepts a color or a frame seed with x and y. Its region is [x,y,width,height]. Measure from the top left in frame pixels when you supply `frame`, otherwise in window client-area pixels. `stableFrames` (1–5, default 2) sets how many matching frames must agree before each click. Lower is faster. Raise it for flickering or animated targets.
+Use `hold` in milliseconds (10–5000) on a key or click, `moveRel` with `dx,dy`, and `ocr` for image text. For reversible canvas work, `reflex` finds targets by color and presses each one, without a screenshot. Give `color` as a name such as `"red"` or `"blue"`, or as `#RRGGBB`, or give a frame seed with x and y. Set `times` to the number of targets.
 
 ```json
-{"command":"macro","macro":{"window":10,"steps":[{"op":"reflex","color":"#ff0000","region":[20,20,640,360],"tol":12,"times":1,"unique":true}]}}
+{"command":"macro","macro":{"window":10,"steps":[{"op":"reflex","color":"blue","within":"Game board","times":4}]}}
 ```
+
+- `within` or `target` limits the search to one control, by its label. `target` also takes a control ID. Slop reads its place from UI Automation and searches the part that is visible. It needs a color, not a frame seed.
+- For an area without a control, use `region` as [x,y,width,height] instead. Measure from the top left in frame pixels when you supply `frame`, otherwise in window client-area pixels.
+- `tol` (4–80) sets how far a color can be off. `stableFrames` (1–5, default 2) sets how many matching frames must agree before each click. Lower is faster. Raise it for flickering or animated targets.
+- Add `unique:true` only to refuse the press while more than one target matches. Leave it out to hit several.
+- If you set `times` and fewer targets were hit, the step fails and no later step runs. The result keeps the `hits` and shows a line such as `reflex 1/4 hit; resend times:3`. Send the step again with that number if the targets that were hit are gone. If the line says that one more press may have landed, look first. A stop at `untilText` is a success with any count.
 
 ## Commit gates and recovery
 
 Use a single exact named click for an authorized commit such as Pay, Place Order, Send or Delete. Verify prior fills and assert the expected amount or destination first. Never use a repeat, guessed ID, pixel, shortcut or background action to commit. Check the resulting receipt or status. Dispatch alone does not prove success.
 
 A safe partial failure in a retained session can return `resumeId` (dense `resume`). Supply that ID once with the same session. Omit `macro`. An optional `replace` step replaces only the failed step and keeps the remaining steps. A `local` step that fails after it started, or after earlier input, returns no ID, because the local model may have sent input. Inspect instead. Invalid replacements fail preflight. Never replay uncertain input. Halt on abnormal stop. Discard old IDs after a display reset.
+
+`Unverified prior fill ("Email")` names a field whose value could not be read back. Check it with `assert` `fieldEquals`, then send the refused step. If another element covers a control and nothing was sent, Slop waits a moment, reads the window again and tries once more. A macro-level `dismiss` label that is on screen goes first.
 
 ```json
 {"command":"macro","session":"SESSION","resume":"RESUME_ID","replace":{"op":"click","target":"Next","exact":true},"finish":true}
@@ -305,7 +313,7 @@ A replay takes its own shot and works in that one window. Before each press and 
 
 ## Output
 
-Dense MCP rows start with an `@w` window header, or `@web` for `backend:"cdp"`, and JSON-quoted labels and values. Codes include e (edit), b (button), c (checkbox), r (radio), o (combo), l (link) and t (text). Flags show offscreen (^), disabled (-), read-only (!), focused (*) and truncated (~). `rows` gives the rows shown and the total found, also with `returnUi:false`. Use envelope `format:"json"` for structured rows. Programmatic `connect()` defaults to JSON. `returnUi:false` suppresses successful rows. Failures include available fresh UI, limited to 48 rows: the focused control, rows that match the failed step or check, then the nearest controls. `rows=48/190` shows that there are more. Inspect with `steps:[]`, and a `filter` if you need one, to read them all. `SLOP_LEGACY=1` additionally lists `desktop_legacy`.
+Dense MCP rows start with an `@w` window header, or `@web` for `backend:"cdp"`, and JSON-quoted labels and values. Codes include e (edit), b (button), c (checkbox), r (radio), o (combo), l (link) and t (text). Flags show offscreen (^), disabled (-), read-only (!), focused (*) and truncated (~). `rows` gives the rows shown and the total found, also with `returnUi:false`. `rows=0/0 partial ui=unread` follows a macro that ends with a pixel step such as `shot`: the rows were not read, so it says nothing about how many there are. Use envelope `format:"json"` for structured rows. Programmatic `connect()` defaults to JSON. `returnUi:false` suppresses successful rows. Failures include available fresh UI, limited to 48 rows: the focused control, rows that match the failed step or check, then the nearest controls. `rows=48/190` shows that there are more. Inspect with `steps:[]`, and a `filter` if you need one, to read them all. `SLOP_LEGACY=1` additionally lists `desktop_legacy`.
 
 The response that releases a session ends with one timing row. `slop` is time spent in Slop and `between` is time spent waiting for the caller. `command:"status"` returns the same totals as `timing` until another session starts.
 

@@ -135,7 +135,8 @@ const operations={
   watch:{frame:id,output:{...str,enum:['regions','ocr','none','shot']},ms,settle:{...id,minimum:0,maximum:750},crop:str,pad:coord,language:str,title:str,limit:id,max:id},
   ocr:{window:id,display:coord,x:coord,y:coord,w:size,h:size,max:id,frame:id,control:id,crop:str,pad:coord,title:str,language:str,limit:id,uncovered:bool,
     region:pixelSearch.region,target:selector.target},
-  reflex:{window:id,frame:id,x:coord,y:coord,color:str,...pixelSearch,times:{...id,maximum:50},stableFrames:{...id,minimum:1,maximum:5},ms,untilText:str},
+  // target or within names the control to search in, by label or ID, instead of a region in pixels.
+  reflex:{window:id,frame:id,x:coord,y:coord,color:str,target:{anyOf:[label,id]},within:{anyOf:[label,id]},...pixelSearch,times:{...id,maximum:50},stableFrames:{...id,minimum:1,maximum:5},ms,untilText:str},
   findVisual:{window:id,frame:id,text:optionLabel,color:label,icon:label,...pixelSearch},
   pageText:{window:id,limit:id,find:str},
   assert:{...check,checks:{type:'array',minItems:1,maxItems:16,items:condition}},
@@ -151,7 +152,7 @@ const groups={ink:[['shapes','draw']],click:[[...targets,'frame','mark','intent'
   scrollIntoView:[targets],scroll:[['direction','dx','dy']],
   key:[['keys','key','value']],select:[targets,['option','value']],filePick:[['files','path']],waitFor:[[...targets,'role','type','title','untilText']],drag:[[...targets,'x','mark'],['value','dx','dy']],findVisual:[['text','color','icon']]}
 const repeatLimit={...id,maximum:25}
-const repeat=object({times:repeatLimit,max:repeatLimit,until:condition},['until'])
+const repeat=object({times:repeatLimit,max:repeatLimit,until:condition})
 const variants=Object.entries(operations).map(([op,fields])=>{
   const guards=['until','branch','dismiss'].includes(op) ? {} : {when:{anyOf:[condition,object({check:condition},['check'])]},repeat}
   const variant=object({op:{...str,enum:[op]},...guards,...fields},['op',...(required[op]??[])])
@@ -462,7 +463,8 @@ function compileStep(s,i,path='macro.steps['+i+']',inside) {
   }
   if(s.repeat) {
     check(('max' in s.repeat)!==('times' in s.repeat),'repeat','Specify repeat.times from 1 to 25 (or max)')
-    validateCheck(s.repeat.until,path+'.repeat.until')
+    check(s.repeat.until || s.repeat.times,'repeat','Give repeat.max an until check, or use times alone')
+    if(s.repeat.until) validateCheck(s.repeat.until,path+'.repeat.until')
     const implicitEnter=s.multiline || s.op==='fill' && hasLineBreak(s.value??s.text) ||
       Object.values(s.fields??{}).some(v=>hasLineBreak(v.value??v))
     check(!switchesOwner(s) && !pixel(s) && !s.visual && !s.visualFallback && !['local','key','filePick','type','paste','drag','navigate'].includes(s.op) &&
@@ -513,6 +515,13 @@ function compileStep(s,i,path='macro.steps['+i+']',inside) {
     const {when,...action}=s
     try { validateActions([{...action,window:1,frame:s.frame??1}]) } catch(e) { invalid(path+'.points',e.message,'INVALID_STEP') }
     return s
+  }
+  if(s.op==='reflex' && (s.target!==undefined || s.within!==undefined)) {
+    const area=alias('target','within'), {target,within,...rest}=s
+    check(!s.region,'region','Name a control or give a region, not both')
+    check(!s.frame,'frame','A named control needs a color, not a frame')
+    check(!isCommitText(area),'target','Commit requires an exact named click, never a reflex')
+    return {...compileStep(rest,i,path,inside),target:area}
   }
   if(pixel(s) && !['click','shot','key'].includes(s.op)) {
     if(panel(s)) {
@@ -900,7 +909,20 @@ const signature=ui=>JSON.stringify([ui.title,ui.controls.map(c=>[c.type,c.name,c
 
 const dispatchRisk=r=>r.attempted || r.uncertain || r.sent || r.openAttempted || r.filePick?.attempted || r.filePick?.openAttempted
 // Native skips a background activation without a pattern before it sends anything.
-const noDispatch=r=>r.completed===0 && !r.stopped && !r.displayReset && (!r.skipped || r.needsForeground===true) && !dispatchRisk(r)
+const noDispatch=r=>r.completed===0 && !r.stopped && !r.displayReset && (!r.skipped || r.needsForeground===true) && !dispatchRisk(r) && !hitCount({},r)?.count
+// What a reflex hit before it ended, and how much of an explicit times is left. Undefined if nobody counted.
+function hitCount({times},r) {
+  const report=[r?.results,r?.reflex].flat().findLast(row=>Number.isInteger(row?.count) || Array.isArray(row?.hits))
+  if(!report) return
+  const count=report.count??report.hits.length
+  return {...report,count,...(times>count && {times,remaining:times-count})}
+}
+// The locked fields, for an error. A label is text from the screen, so it is quoted and kept short.
+function lockNames(locks) {
+  const names=[...new Set(locks.map(l=>tidy(l.field ? titleOf(l.field) : l.name)).filter(Boolean))].slice(0,3)
+  return names.length ? ' ('+names.map(n=>JSON.stringify(n.length>80 ? n.slice(0,77)+'...' : n)).join(', ')+')' : ''
+}
+const unproven=(locks,advice='Verify with assert fieldEquals.')=>'Unverified prior fill'+lockNames(locks)+'. '+advice
 const unsupported=/^(?:unsupported|not supported|unknown (?:action|op)(?: at index \d+)?)\.?$/i
 const windowUnavailable=/^Window unavailable\b/i
 const enterKey=/(?:^|\+)(?:enter|return|space)$/i
@@ -1291,7 +1313,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     signal.throwIfAborted()
     requireThat(now()<deadline,'Macro deadline exceeded')
   }
-  async function send(actions,observation=false,packet) {
+  async function send(actions,observation=false,packet,received) {
     guard()
     const mutating=actions.some(a=>!['windows','state','ui','value','settle','wait','waitStable','pageText','ocr','watch','findVisual','peek'].includes(a.op))
     const input=!!owner && actions.some(a=>inputOps.has(a.op))
@@ -1309,6 +1331,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     // Save this exact receipt before a stop, reset or expired deadline can
     // throw, or any recovery observation can replace the native evidence.
     if(packet) packet.receipt=r
+    received?.(r)
     requireThat(r,'Missing native receipt')
     if(mutating && noDispatch(r)) dispatched=previous
     else if(input) {
@@ -1635,16 +1658,17 @@ export async function executeMacro(controller, session, spec, options = {}) {
   // Enter needs a view without one. True means that a pixel also needs a clear line.
   async function gate(pixels=false) {
     if(!locks.length) return false
-    const refuse='Unverified prior fill'
-    requireThat(!locks.some(l=>l.web),refuse)
+    const web=locks.filter(l=>l.web)
+    requireThat(!web.length,unproven(web))
     if(!ui || dirty || weak()) await scan()
     await readBack()
     if(!locks.length) return false
-    requireThat(nativeView(owner,ui),refuse)
+    requireThat(nativeView(owner,ui),unproven(locks))
     const open=locks.filter(near), here=open.filter(l=>l.window===owner.window)
     if(!open.length) return false
-    requireThat(here.every(l=>l.state==='unreadable'),refuse+'. Check it with assert fieldEquals.')
-    if(here.length || !pixels) requireThat(!ui.controls.some(c=>c.type==='Document') && !namesCommit(ui),refuse+' in a window with a commit')
+    const unread=here.filter(l=>l.state!=='unreadable')
+    requireThat(!unread.length,unproven(unread))
+    if(here.length || !pixels) requireThat(!ui.controls.some(c=>c.type==='Document') && !namesCommit(ui),'Unverified prior fill in a window with a commit'+lockNames(open))
     return true
   }
   // Nobody has seen this popup when the macro was written. Its default button can
@@ -1716,6 +1740,11 @@ export async function executeMacro(controller, session, spec, options = {}) {
     if(s.target && !s.role && ['click','toggle','hover','scrollIntoView','drag'].includes(s.op) && ties.length>1 && ties[0].score===1) {
       const controls=ties.filter(r=>!passiveTypes.has(r.c.type))
       if(controls.length===1 && interactiveTypes.has(controls[0].c.type)) return controls
+    }
+    // A heading often carries the name of the canvas below it. Only the canvas has an area to search.
+    if(s.op==='reflex' && ties.length>1) {
+      const areas=ties.filter(r=>r.c.type!=='Text')
+      if(areas.length===1) return areas
     }
     // Common file dialogs expose the same label on the combo and its inner edit.
     if((s.op==='fill' || s.op==='type') && s.target && ties.length===2 && ties[0].score===1 &&
@@ -1862,7 +1891,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     // The reader always returns every line. Anything else cannot clear a click.
     const readable=Array.isArray(lines) && partial!==true && lines.every(line=>typeof line?.text==='string')
     const labels=readable?lines.filter(line=>target===undefined ? line.text.trim() : readsAs(line.text,target)):[]
-    requireThat(labels.length || (blank || speaks) && readable,target===undefined ? 'Unverified prior fill. The line at that point is unreadable' : 'Unconfirmed visual match for '+target)
+    requireThat(labels.length || (blank || speaks) && readable,target===undefined ? unproven(locks,'The line at that point is unreadable') : 'Unconfirmed visual match for '+target)
     requireThat(!labels.some(line=>isCommitText(line.text) || lines.some(other=>other!==line && wrapped(line,other))),refuse)
     requireThat(!speaks || spoken || labels.some(speaks),'Commit requires an exact UIA label. Nothing at that point says what it is: its label is missing or unreadable')
     return labels
@@ -2208,6 +2237,58 @@ export async function executeMacro(controller, session, spec, options = {}) {
     return move(points[0],points[1] ? {toX:points[1].x,toY:points[1].y} : by(points[0]),image.frame)
   }
 
+  // The client area on the screen, in pixels. An image that this macro took tells it too. The window
+  // can have moved since an older one.
+  async function clientBox() {
+    const win=owner.bounds
+    for(const f of [lastFrame,lastFull]) {
+      if(f?.window!==owner.window || had.includes(f) || !f.bounds || !f.area || f.clipped || !(win?.w>0) || clippedBy(win,f)) continue
+      const {fw:w,fh:h}=f.area, x=f.bounds.x-f.area.x, y=f.bounds.y-f.area.y
+      if(x>=win.x && y>=win.y && x+w<=win.x+win.w && y+h<=win.y+win.h) return {x,y,w,h}
+    }
+    const before=dispatched
+    const {shot}=await privately(()=>run({op:'shot',window:owner.window,crop:'client',max:128}))
+    dispatched=before
+    requireThat(shot?.window===owner.window && shot.bounds?.w>0 && shot.bounds.h>0,'The client area of this window is unknown. Use region')
+    return shot.bounds
+  }
+  // The visible part of a control as a region in client pixels.
+  async function regionOf(target) {
+    if(!ui || dirty || weak()) await scan()
+    const c=await choose({op:'reflex',...(Number.isInteger(target) ? {control:target} : {target})}), name=titleOf(c) || c.type
+    requireThat(![c.name,c.label].some(isCommitText),'Commit requires an exact named click, never a reflex')
+    const box=c.rect??c.bounds
+    requireThat(box?.w>0 && box.h>0,name+' has no place on the screen. Use region')
+    const client=await clientBox()
+    const [left,top]=[Math.max(client.x,Math.floor(box.x)),Math.max(client.y,Math.floor(box.y))]
+    const w=Math.min(client.x+client.w,Math.ceil(box.x+box.w))-left, h=Math.min(client.y+client.h,Math.ceil(box.y+box.h))-top
+    requireThat(w>0 && h>0,name+' is outside of the visible window')
+    return [left-client.x,top-client.y,w,h]
+  }
+  // It presses what it finds by color, so its own count is all that says how much is done. A number that
+  // falls short is a failure, or the next step could commit on half of the work.
+  async function reflex(s,{target,...action}) {
+    if(target!==undefined) action.region=await regionOf(target)
+    const before=dirty
+    let receipt
+    dirty=true
+    try { checked(await send([action],false,undefined,r=>{ receipt=r }),1) }
+    catch(e) {
+      const report=hitCount(s,receipt??e.response??e)
+      if(report) out.reflex=report
+      throw e
+    }
+    const report=hitCount(s,receipt)
+    // Unless it stopped at the very text that the caller was waiting for.
+    if(report?.remaining && !(s.untilText && report.reason==='untilText')) {
+      out.reflex=report
+      throw Object.assign(Error('Reflex hit '+report.count+' of '+s.times+' targets'+(report.reason ? ' ('+report.reason+')' : '')+'. Later steps did not run'),{code:'REFLEX_SHORT'})
+    }
+    out.reflex=receipt.results?.[0]??receipt.reflex
+    ui=undefined
+    dirty=before
+  }
+
   async function visualClick(s) {
     const {window}=owner
     if(spec.allowLocalFara===false) {
@@ -2244,6 +2325,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     await clickPoint(s,{frame:shot.frame,...point})
   }
 
+  const canDismiss=view=>dismissals<2 && !!spec.dismiss?.some(target=>candidates(view.controls,{op:'click',target,exact:true}).length===1)
   // A failed first action can already have delivered input.
   async function clickBatch(win,c,build=()=>[],edit=false,desired,opts) {
     for(let attempt=0;;attempt++) {
@@ -2256,7 +2338,8 @@ export async function executeMacro(controller, session, spec, options = {}) {
       const batch=actions.slice(0,32)
       const r=await send(batch)
       const stale=/^(?:stale(?: control)?|control moved (?:before click|during pointer verification)|unknown control|control changed or left the screen)\b/i.test(r.error)
-      if(attempt || !noDispatch(r) || !(stale || (legacy && r.error==='failed'))) {
+      const covered=/^Control covered\b/i.test(r.error)
+      if(attempt || !noDispatch(r) || !(stale || covered || (legacy && r.error==='failed'))) {
         checked(r,batch.length)
         for(let offset=32;offset<actions.length;offset+=32) {
           requireThat(!r.displayReset && dirty,'Display reset during document input')
@@ -2265,7 +2348,11 @@ export async function executeMacro(controller, session, spec, options = {}) {
         return c
       }
       const barrier=writeBarrier
-      c=rebind(await scan(win),c)
+      // A toast or a closing menu can lie over a control for a moment. Look once more after that.
+      if(covered) await delay(120,undefined,{signal})
+      const view=await scan(win)
+      if(covered && canDismiss(view)) checked(r,batch.length) // The caller said what to do about this one.
+      c=rebind(view,c)
       requireThat(writeBarrier===barrier,'Cannot retry input across a display reset')
       if(edit) requireThat(editable(c,win),'Field became read-only')
       if(desired!==undefined) {
@@ -2857,7 +2944,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     if(v.test) safe.test=safeCheck(v.test)
     if(v.checks) safe.checks=v.checks.map(safeCheck)
     if(v.when) safe.when=v.when.check?{check:safeCheck(v.when.check)}:safeCheck(v.when)
-    if(v.repeat) safe.repeat={...v.repeat,until:safeCheck(v.repeat.until)}
+    if(v.repeat?.until) safe.repeat={...v.repeat,until:safeCheck(v.repeat.until)}
     for(const [name,input] of Object.entries(v.fields??{})) safeCheck({name,value:input?.value??input}) // Remembers the private ones.
     const targets=[v.target??v.name??titleOf(bindings.get(v.control)??{})].flat()
     const hidden=/password/i.test(v.name) || targets.some(privateField) ||
@@ -2886,7 +2973,8 @@ export async function executeMacro(controller, session, spec, options = {}) {
       const s=steps[i], switches=switchesOwner(s)
       bindingIndex=i
       for(const n of walk([s])) {
-        if(!pixel(n) && !switches) await bind(n,n.control)
+        if(n.op==='reflex' && Number.isInteger(n.target)) await bind(n,n.target)
+        else if(!pixel(n) && !switches) await bind(n,n.control)
         for(const v of checksOf(n)) await bind(v,v.control)
       }
       if(switches) break
@@ -3523,7 +3611,11 @@ export async function executeMacro(controller, session, spec, options = {}) {
       if(s.op!=='watch' && !panel(s) && !(s.op==='ocr' && (s.frame || s.display!==undefined || s.x!==undefined))) action.window??=window
       requireThat(!action.window || action.window===window,'Window mismatch')
       // Neither can be checked for a commit, so any lock on this process blocks both.
-      if(['activate','reflex'].includes(s.op)) requireThat(!locks.some(l=>l.web || near(l)) && (!locks.length || nativeApp(owner)),'Unverified prior fill')
+      if(['activate','reflex'].includes(s.op)) {
+        const open=locks.filter(l=>l.web || near(l))
+        requireThat(!open.length && (!locks.length || nativeApp(owner)),unproven(open.length ? open : locks))
+      }
+      if(s.op==='reflex') return reflex(s,action)
       if(s.op==='click') {
         requireThat(inFrame({points:[[s.x,s.y]]},imageOf(s.frame)),'Click leaves the frame')
         const guarded=await guardFrame(s.frame)
@@ -3609,7 +3701,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
 
     if(s.op==='local') {
       // Nothing can check what the local model will press, so any lock that blocks a commit blocks it.
-      requireThat(!commitBlocked(),'Unverified prior fill. Check it with assert fieldEquals before a local step.')
+      requireThat(!commitBlocked(),unproven(locks,'Check it with assert fieldEquals before a local step.'))
       dirty=true
       out.faraGroundCalls++
       // The local model sends its own input. Assume that some went out until the next step begins,
@@ -3749,7 +3841,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
         if(!trail.length) memorize(s,lastFrame,index) // It can be skipped, so it cannot be learned.
         if(s.repeat || (s.when?.check??s.when)?.type==='visual' || !ui || dirty || weak()) await scan()
         if(s.when && !await check(s.when.check??s.when)) continue
-        if(s.repeat && await check(s.repeat.until)) continue
+        if(s.repeat?.until && await check(s.repeat.until)) continue
       }
       if(switchesOwner(s)) {
         invalidate()
@@ -3794,8 +3886,9 @@ export async function executeMacro(controller, session, spec, options = {}) {
             if(weak()) await scan()
           } else await scan() // The step sent nothing, but the page may have changed.
           guard()
-          if(await check(s.repeat.until)) break
-          requireThat(n<(s.repeat.times??s.repeat.max),'Repeat exhausted')
+          const {until,times,max}=s.repeat
+          if(until ? await check(until) : n>=times) break
+          requireThat(n<(times??max),'Repeat exhausted')
         }
       }
       if(lesson && !trail.length) {
@@ -3991,7 +4084,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       out.window=owner.window
       const dialog=steps[0]?.op==='filePick' && !steps[0].trigger
       const boundary=steps.findIndex(switchesOwner)
-      const bound=walk(steps.slice(0,boundary<0?steps.length:boundary)).some(s=>s.control && !pixel(s) || checksOf(s).some(v=>v.control)) ||
+      const bound=walk(steps.slice(0,boundary<0?steps.length:boundary)).some(s=>s.control && !pixel(s) || s.op==='reflex' && Number.isInteger(s.target) || checksOf(s).some(v=>v.control)) ||
         boundary<0 && spec.verify?.some(v=>v.control)
       if(replays || initialWindow && (owner.pattern || bound || (owner.pid && pixel(steps[0])) || (steps[0]?.op==='shot' && steps[0].x===undefined) || (dialog && !owner.pid)))
         await checkInitialOwner(owner,dialog || steps[0]?.background===true)
@@ -4075,6 +4168,14 @@ export async function executeMacro(controller, session, spec, options = {}) {
     }
     const named=fault?.step??compiled?.steps[index]??{}
     out.error=safeError(e.message,[named.target,named.name,Object.keys(named.fields??{})])
+    if(windowUnavailable.test(e.message) && spec.window && owner?.window===spec.window && !inputs) {
+      // A process ID looks just like a window ID. Say so, but leave the choice of a window to the caller.
+      try {
+        const {results:[list]}=checked(await send([{op:'windows'}],true),1)
+        if(list.some(w=>w.pid===spec.window && w.window!==spec.window))
+          out.error=out.error.replace(/\.?$/,'. ')+spec.window+' is a process ID. Send "pid":'+spec.window+' instead of "window".'
+      } catch { /* Preserve the original failure. */ }
+    }
     if(!out.stopped && !resetPending && (dirty || !ui || ui.brief) && owner && index!=null && !pixel(fault?.step??compiled.steps[index])) {
       try { await scan(owner,false) } catch { /* Preserve the original failure. */ }
     }
@@ -4482,7 +4583,7 @@ async function executeWebMacro(session,spec,options={}) {
     supplied.add(value)
     if(privateField(name) || protectedValue(c)) privateValues.add(value)
     // Enter can submit the whole form, so nothing in it may be in doubt, this field included.
-    if(s.enter) requireThat(!guardedBlocks && !locks.length,'Unverified prior fill. Verify with assert fieldEquals before Enter.')
+    if(s.enter) requireThat(!guardedBlocks && !locks.length,unproven(locks,'Verify with assert fieldEquals before Enter.'))
     const before=c.value
     const [r,lock]=await locked(c,()=>input('fill',{control:c.control,...(c.docGen!==undefined && {docGen:c.docGen}),value,replace:s.replace!==false,
       enter:s.enter===true,verify:s.verify!==false,...(s.format && s.replace!==false && {format:s.format})}))
@@ -5125,6 +5226,8 @@ export function formatDenseMacroResult(result) {
     'rows='+rows.length+'/'+number(result.total??result.controls?.length)]
   for(const k of ['unchanged','removed']) if(Number.isSafeInteger(result[k])) header.push(k+'='+result[k])
   if(result.partial) header.push('partial')
+  // A last pixel step reads no rows. That is not the same as a window without any.
+  if(result.partial && result.total==null && !rows.length && result.stepsExecuted>0) header.push('ui=unread')
   if(result.session!=null) header.push('session='+quote(result.session))
   if(result.stopped) header.push('stopped='+quote(result.stopped))
   if(result.ok!=null) header.push('ok='+Number(result.ok===true),'steps='+number(result.stepsExecuted))
@@ -5144,6 +5247,8 @@ export function formatDenseMacroResult(result) {
   if(shot?.zoom && pairOfNumbers(shot.zoomBounds,4)) header.push('zoom='+shot.zoomBounds.map(number).join(','))
   const lines=[header.join(' ')]
   if(result.error) lines.push('! '+quote(redactCard('error',result.error)))
+  if(result.ok===false && result.reflex?.remaining>0) lines.push('reflex '+number(result.reflex.count)+'/'+number(result.reflex.times)+' hit; resend times:'+number(result.reflex.remaining)+
+    (result.uncertain ? ' after a look, as one more press may have landed' : ''))
   if(shot?.changed===false) lines.push('@shot unchanged frame='+number(shot.frame))
   for(const mark of result.marks??[]) {
     const {x,y}=markCenter(mark)

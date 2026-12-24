@@ -75,19 +75,20 @@ const int={type:'integer'}, bool={type:'boolean'}, str={type:'string'}
 const region={type:'array',items:int}, options={type:'array',items:{}}, nested=options
 const stepSchema={type:'object',required:['op'],properties:{
   op:{type:'string',enum:opNames},target:{anyOf:[str,int,{type:'array',items:str}]}, // An integer is the number of a tab.
-  exact:{type:'boolean'},optional:{type:'boolean'},control:{type:'integer'},
+  exact:{type:'boolean'},control:{type:'integer'},
   fields:{type:'object',description:'Label: text, {value,format} or bool.'},
   type:str,
-  value:{type:'string'},name:{type:'string'},ms:{type:'integer'},keys:{type:'string'},hold:int,
-  app:{type:'string'},url:{type:'string'},newTab:{type:'boolean'},text:{type:'string'},option:{type:'string'},
-  format:fieldsOf('fill').format,
+  value:{type:'string'},name:{type:'string'},ms:{type:'integer'},keys:{type:'string'},
+  app:{type:'string'},url:{type:'string'},text:{type:'string'},
+  format:str,
   desired:{type:'boolean'},enter:{type:'boolean'},
-  button:actionSchema.properties.button,double:{type:'boolean'},dx:{type:'integer'},dy:{type:'integer'},
+  button:str,double:{type:'boolean'},dx:{type:'integer'},dy:{type:'integer'},
   direction:fieldsOf('scroll').direction,amount:{type:'integer'},
   action:str,tabId:str,times:int,
   untilText:{type:'string'},
-  // The rare allowOffscreen, background, find, unique, tol, output and verify are left out here to
-  // save room, as are role, which is the same as type, and multiline, which a line break implies.
+  // The rare allowOffscreen, background, find, hold, newTab, optional, output and verify are left out
+  // here to save room, as are the values of format and button, the check of repeat, option, which is
+  // the same as value, role, which is the same as type, and multiline, which a line break implies.
   // The engine still takes them. Advertised only while the macro engine accepts them too.
   stableFrames:fieldsOf('reflex').stableFrames,
   icon:str,
@@ -97,8 +98,8 @@ const stepSchema={type:'object',required:['op'],properties:{
   som:bool,settle:{anyOf:[bool,int]},diff:fieldsOf('shot').diff,diffPad:int,mark:int,gapMs:int,
   draw:{type:'string',description:'ink: E cx,cy rx,ry; L x,y x,y. Also A B H M P R.'},shapes:options,
   test:{type:'object'},maxIterations:int,body:nested,then:nested,else:nested,checks:nested,dialog:str,stableMs:int,maxMs:int,
-  color:str,region,options,
-  when:{type:'object'},repeat:{type:'object',properties:{times:{type:'integer',maximum:25},until:{type:'object'}}}
+  color:str,within:str,tol:int,unique:bool,region,options,
+  when:{type:'object'},repeat:{type:'object',properties:{times:{type:'integer',maximum:25}}}
 }}
 const checkSchema=macroSchema.properties.verify.items
 // The engine checks the full nested schemas, ranges and field combinations.
@@ -112,15 +113,16 @@ const frontierMacroSchema={type:'object',additionalProperties:false,properties:{
   // A check also takes the ms, format, region and options of an assert step.
   verify:{type:'array',items:{type:'object',properties:{type:checkSchema.properties.type,value:str,name:str,control:int},required:checkSchema.required}},
   shot:{anyOf:[shotFlag,plainShot]},
-  filter:str,fresh:bool,vjit:{type:'object'},uiRegion:region,cdpUrl:str,delta:{...bool,description:'Changed rows.'},
-  steps:{type:'array',maxItems:macroSchema.properties.steps.maxItems,items:stepSchema,description:'Omit to inspect. Commit by exact label after verified fills, never in repeat/until/visual. Visual: ask in value, region [x,y,w,h].'}
+  filter:str,fresh:bool,vjit:{type:'object'},uiRegion:region,cdpUrl:str,delta:bool,
+  steps:{type:'array',maxItems:macroSchema.properties.steps.maxItems,items:stepSchema,description:'Commit by exact label after verified fills, never in repeat/until/visual. Visual: ask in value, region [x,y,w,h].'}
 }}
 const recovery={format:{type:'string',enum:['dense','json']},resume:{type:'string',description:'One-time ID. Omit macro.'},
   replace:{type:'object',required:['op'],description:'First step on resume.'},
   jit:{description:'Learn steps. Replay with params, no steps.',anyOf:[{type:'boolean'},{type:'object',properties:{name:{type:'string'},params:{type:'object'}}}]}}
 Object.assign(legacyTool.inputSchema.properties,recovery)
 const envelopeFields=['session','finish','keepSession','finishOnSuccess','autoStart',...Object.keys(recovery)]
-const tool={name:'desktop',description:`SlopDive ${VERSION}. Act and verify via macro. backend:"cdp" runs its own headless Chrome, persistent keeps logins, cdpUrl attaches. No UIA: shot som+settle, mark. Repeat shots: diff:"auto". zoom: a part 1:1. End with finish:true or stop. Never replay uncertain input.`,
+// Some clients show steps as a list of unknown, so the text alone must be enough to start.
+const tool={name:'desktop',description:`SlopDive ${VERSION}. Open window: first read rows, macro{pid,scope:"page",includeText:true,steps:[]} (apps: scope:"window"), then act by label: fillForm{fields}, click{target}, assert. No rows: shot som+settle, mark. Moving targets: reflex{color,times}, within names the canvas. Repeat shots: diff:"auto". New web work: backend:"cdp" runs own headless Chrome, persistent keeps logins, cdpUrl attaches. End with finish:true or stop. Never replay uncertain input.`,
   inputSchema:{type:'object',additionalProperties:false,required:['command'],properties:{
     command:{type:'string',enum:['macro','run','stop','status']},macro:frontierMacroSchema,
     actions:{type:'array',maxItems:64,items:{type:'object',required:['op'],properties:{op:actionSchema.properties.op}}},

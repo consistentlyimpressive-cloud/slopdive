@@ -511,9 +511,29 @@ namespace Slop
         readonly ManualResetEvent opened = new ManualResetEvent(false);
         readonly AutoResetEvent pressed = new AutoResetEvent(false);
         readonly List<PointF> clicks = new List<PointF>(8);
+        bool suppress, paused;
         long lastClick;
         Thread thread;
         internal bool Hidden { get; private set; } // from capture
+
+        // The trail thread owns the window. Wake it even when idle and wait
+        // for SW_HIDE before Reflex fences the next desktop composition.
+        internal void SuppressTrail(bool value)
+        {
+            lock (clicks)
+            {
+                suppress = value;
+                pressed.Set();
+                if (!value) return;
+                long until = Session.UiTime + 1000;
+                while (!paused && thread != null && thread.IsAlive)
+                {
+                    Session.Check();
+                    if (Session.UiTime >= until) throw new TimeoutException("Pointer trail did not pause.");
+                    Monitor.Wait(clicks, 25);
+                }
+            }
+        }
 
         // Called right after Slop's own button press reaches Windows.
         internal static void NoteClick()
@@ -521,7 +541,11 @@ namespace Slop
             AuroraTrail trail = Volatile.Read(ref live);
             CursorInfo info;
             if (trail == null || !Pointer(out info)) return;
-            lock (trail.clicks) if (trail.clicks.Count < 8) trail.clicks.Add(new PointF(info.x, info.y));
+            lock (trail.clicks)
+            {
+                if (trail.suppress) return;
+                if (trail.clicks.Count < 8) trail.clicks.Add(new PointF(info.x, info.y));
+            }
             Interlocked.Exchange(ref trail.lastClick, Environment.TickCount);
             // Answer the press now, even from the slow idle poll.
             trail.pressed.Set();
@@ -559,7 +583,7 @@ namespace Slop
                 var row = new int[MaxW];
                 Dictionary<int, AuroraCursors.Art> arts = AuroraCursors.Create(unit);
                 guard = new AuroraCursors.Guard();
-                bool dressed = false, held = false, presented = false;
+                bool dressed = false, held = false, presented = false, reshow = false;
                 var clock = Stopwatch.StartNew();
                 double before = 0, raised = -9, still = 0, due = 0, cost = 0;
                 var presses = new List<PointF>(8);
@@ -585,6 +609,24 @@ namespace Slop
                     presses.Clear();
                     lock (clicks)
                     {
+                        if (suppress)
+                        {
+                            if (!paused)
+                            {
+                                ShowWindow(glass.Handle, 0);
+                                Forget();
+                                sparks.Clear();
+                                bursts.Clear();
+                                clicks.Clear();
+                                travelled = presence = 0;
+                                presented = false;
+                                reshow = paused = true;
+                                Monitor.PulseAll(clicks);
+                            }
+                            wait = 33;
+                            continue;
+                        }
+                        paused = false;
                         presses.AddRange(clicks);
                         clicks.Clear();
                     }
@@ -620,6 +662,8 @@ namespace Slop
                     Size size = Box.Size;
                     uint blend = 0x01FF0000;
                     presented = UpdateLayeredWindow(glass.Handle, IntPtr.Zero, ref dest, ref size, dc, ref origin, 0, ref blend, 2);
+                    // Never flash the pre-Reflex path or replay its click bursts.
+                    if (reshow && presented) { ShowWindow(glass.Handle, 8); reshow = false; }
                     // 60 fps while moving, 30 for visibility fades and idle polling.
                     // On a machine that cannot keep up, never use over a third of a core.
                     double period = Lively || t - still < .2 ? .0166 : .0333, spent = clock.Elapsed.TotalSeconds - t;

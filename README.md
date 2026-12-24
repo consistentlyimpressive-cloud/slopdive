@@ -19,33 +19,33 @@ SlopDive gives Claude Code, Codex, Antigravity, T3 Code, Cursor, and other MCP a
 
 ## Benchmarks
 
-Same Windows PC, same 20-action Dispatch app (form, dropdowns, toggles, ticket approval, and 4 moving canvas targets), and the **exact same AI model** (`gpt-6.3-astra` Low). Both scored **20/20** with **0 misses**.
+Same Windows PC, same 20-action Dispatch app (form, dropdowns, toggles, ticket approval, and 4 moving canvas targets), and the **exact same AI model** (`gpt-6.3-astra` Low) with a **zero-hint pure-goal prompt** (no `reflex` coaching, no hex codes). Both scored **20/20** with **0 misses**.
 
-| Metric | SlopDive v5.2.0 | Codex Computer Use |
+| Metric | SlopDive v6.3.0 | Codex Computer Use |
 | --- | --- | --- |
-| **On-screen time (20 actions)** | **9.55 s** (**9.3× faster**) | 88.77 s |
-| **Total wall time** | **22.01 s** (**5.2× faster**) | 114.23 s |
-| **Tool calls** | **4** | 34 |
-| **Screenshots sent** | **0** | 20 |
-| **4 moving canvas targets** | **0.28 s** (0 misses) | Multi-turn vision |
+| **On-screen time (20 actions)** | **8.12 s** (**10.9× faster**) | 88.77 s |
+| **Total wall time** | **25.67 s** (**4.5× faster**) | 114.23 s |
+| **Tool calls** | **5** to deploy (`9` w/ post-verify) | 34 |
+| **Screenshots sent** | **0** to complete (`1` post-verify) | 20 |
+| **4 moving canvas targets** | **0.08 s** (0 misses) | Multi-turn vision |
 
-![Dispatch benchmark comparison chart: SlopDive v5.2.0 finishes 20 actions in 9.55 seconds vs 88.77 seconds for Codex Computer Use](assets/command-center-times.png)
+![Dispatch benchmark comparison chart: SlopDive v6.3.0 finishes 20 actions in 8.12 seconds vs 88.77 seconds for Codex Computer Use](assets/command-center-times.png)
 
-| SlopDive v5.2.0 (`09.54s` · 20/20) | Codex Computer Use (`88.77s` · 20/20) |
+| SlopDive v6.3.0 (`08.12s` · 20/20) | Codex Computer Use (`88.77s` · 20/20) |
 | :---: | :---: |
-| ![SlopDive v5.2.0 completed Dispatch in 9.54 seconds](assets/command-center-slopdive.png) | ![Codex Computer Use completed Dispatch in 88.77 seconds](assets/command-center-codex.png) |
+| ![SlopDive v6.3.0 completed Dispatch in 8.12 seconds](assets/command-center-slopdive.png) | ![Codex Computer Use completed Dispatch in 88.77 seconds](assets/command-center-codex.png) |
 
 ### Aim Trainer · 30 Moving Targets (Same Seed `309288832`)
 
-Both hit **30/30** with **100% accuracy**:
+All runs hit **30/30** with **100% accuracy** and **0 misses**:
 
-| Metric | SlopDive v5.2.0 (`reflex`) | Codex Computer Use |
-| --- | --- | --- |
-| **Active time (Hit 1 → Hit 30)** | **1.45 s** (**61.4× faster**) | 88.97 s |
-| **Average reaction per target** | **50.0 ms** (`20.0 /s`) | 3,068.1 ms (`0.33 /s`) |
-| **Tool calls / Screenshots** | **1 call / 0 screenshots** | 62 calls / 31 screenshots |
+| Metric | SlopDive v6.3.0 (zero-hint, default `stableFrames: 2`) | SlopDive v5.2.0 (`stableFrames: 1`) | Codex Computer Use |
+| --- | --- | --- | --- |
+| **Active time (Hit 1 → Hit 30)** | **2.25 s** (**39.5× faster**) | **1.45 s** (**61.4× faster**) | 88.97 s |
+| **Average reaction per target** | **77.7 ms** (`12.9 /s`) | **50.0 ms** (`20.0 /s`) | 3,068.1 ms (`0.33 /s`) |
+| **Tool calls / Screenshots** | **1 `reflex` call** (`color: "blue"`) | **1 `reflex` call / 0 shots** | 62 calls / 31 screenshots |
 
-![Aim Trainer side-by-side: SlopDive v5.2.0 finishes 30/30 in 1.449s vs 88.974s for Codex Computer Use](assets/aim-trainer-head2head.png)
+![Aim Trainer side-by-side: SlopDive finishes 30/30 in 1.449s vs 88.974s for Codex Computer Use](assets/aim-trainer-head2head.png)
 
 In standalone runs on this same PC, SlopDive also cleared a 24-check multi-section Checkout (`24/24` in **25–36 s**).
 
@@ -70,7 +70,8 @@ Measured live back-to-back on the exact same maximized `3440×1440` studio windo
 - **Delta UIA & CDP Snapshots (`delta: true`), Multi-Tab CDP & Loopback Attach (`cdpUrl`):** `delta: true` emits only new, changed, and focused controls (`+ unchanged=N`) computed over the complete candidate list before presentation limits — cutting context bloat and TTFT on large SPAs and desktop trees while preserving internal full-page target lookup and password redaction. Added `op: "tab"` (`list`, `new`, `switch`, `close`) and loopback-only `cdpUrl` attach (disconnect-only on `close()`, never killing your browser).
 - **Zero-Bridge `ink` v3 (True Stationary `tap` & Post-Ink Pen-Up Dwell):** `D x,y` dabs and 1-pixel strokes now compile to native single-point `op: "tap"` actions (eliminating 2-pixel drags), and clicks immediately following an `ink` batch wait at least 18 ms after pen-up to prevent diagonal brush bridging.
 - **Region & Panel-Scoped UIA Pruning (`region` & `scope: "panel"`):** Walks only the focused panel or client-relative bounding box instead of the entire window tree (reducing simulated UIA walks from **359 → 22 nodes** while keeping results safely marked `partial: true` and preserving password guards).
-- **Pro-App Structured Accelerators (`references/pro-apps.md`) & Independent Review:** Added optional zero-MCP-bloat structured workflow shortcuts (Fusion `.setting`, Blender Python, Excel shortcuts) and completed a full 11-finding independent review + hardening pass (including `docGen` TOCTOU guards across CDP `click`/`fill`/`select`, reinserted-DOM ID restoration, and full MCP schema parity inside **5,990 characters**).
+- **Reflex & Zero-Hint Agent Ergonomics:** Hue-aware named color matching (`"blue"`, `"red"`, `"green"`, `"orange"`, `"yellow"`, `"purple"`, `"cyan"`, `"white"` — no hex codes or screenshots required), `target`/`within` UIA canvas scoping, partial hit receipts + `REFLEX_SHORT` guard, transient `unique: true` retry, and automatic recorded Boreal Veil trail suppression during `reflex` — cutting zero-hint Dispatch active time to **8.12 s** (`0.08 s` across 4 moving canvas targets).
+- **Pro-App Structured Accelerators (`references/pro-apps.md`) & Independent Review:** Added optional zero-MCP-bloat structured workflow shortcuts (Fusion `.setting`, Blender Python, Excel shortcuts) and completed a full 11-finding independent review + hardening pass (including `docGen` TOCTOU guards across CDP `click`/`fill`/`select`, reinserted-DOM ID restoration, and full MCP schema parity inside **5,993 characters**).
 
 ### What's New in `v6.2.0` ("Vision Velocity")
 
