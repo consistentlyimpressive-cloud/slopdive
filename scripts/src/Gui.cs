@@ -598,6 +598,19 @@ namespace Slop
             catch(Exception) { throw new Exception("ValuePattern unavailable"); }
         }
 
+        // Rich web editors (chat boxes, document pages) hold child nodes, plain inputs hold none.
+        // SetValue repaints their text while the page keeps its old content, so only typing works.
+        static bool RichWebEditor(AutomationElement el)
+        {
+            try
+            {
+                string framework=el.Current.FrameworkId;
+                return (framework=="Chrome" || framework=="Gecko") && el.Current.ControlType!=ControlType.ComboBox &&
+                    TreeWalker.RawViewWalker.GetFirstChild(el)!=null;
+            }
+            catch(ElementNotAvailableException) { throw new Exception("Field changed. Refresh ui."); }
+        }
+
         static string ReadField(Observed item,AutomationElement el,ValuePattern pattern,int limit)
         {
             if(!TaskValueAllowed(el) || (el!=item.Element && !TaskValueAllowed(item.Element)))
@@ -665,6 +678,7 @@ namespace Slop
                     throw new ArgumentException("Expected a string: text");
                 if(pattern==null) throw new Exception("ValuePattern unavailable");
                 if(pattern.Current.IsReadOnly) throw new Exception("The selected field is read-only.");
+                if(RichWebEditor(el)) throw new Exception("ValuePattern unavailable");
                 MutationGuard(a);
                 CheckField(a,item,el,true);
                 if(RequiresNotepadProof(item) && !IsNotepadEditor(item))
@@ -1285,20 +1299,6 @@ namespace Slop
             if(current!=IntPtr.Zero && GetWindowThreadProcessId(current,out foregroundPid)!=0 && !SameProcessOrChild(foregroundPid,pid))
                 throw new Exception("Another app took focus. Inspect before continuing.");
             return true;
-        }
-
-        // Some apps draw menus or alerts in a separate untitled window.
-        // Keep normal click guards strict. An explicit popup click also pins the
-        // window at the point through cursor movement and the button press.
-        public static IntPtr OwnedPopup(Map a,IntPtr host)
-        {
-            var pt=new Point(Opt.Num(a,"x"),Opt.Num(a,"y"));
-            var hit=GetAncestor(WindowFromPoint(pt),2);
-            var fg=Foreground();
-            if(hit==host || hit==IntPtr.Zero || (fg!=host && fg!=hit) ||
-               !Visible(hit) || !OwnedBy(hit,host))
-                throw new Exception("Expected a visible popup owned by the requested app window. Inspect before acting.");
-            return hit;
         }
 
         // A dialog from another instance, including one with the same title, cannot satisfy this wait.

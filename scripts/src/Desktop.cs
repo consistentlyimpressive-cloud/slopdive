@@ -117,7 +117,8 @@ namespace Slop
             Rect r;
             if (IsIconic(h) || !GetClientRect(h,out r) || !ClientToScreen(h,ref origin))
                 throw new Exception("The window client area is unavailable.");
-            return VisibleClient(new Rectangle(origin.X,origin.Y,r.right,r.bottom));
+            var client=new Rectangle(origin.X,origin.Y,r.right,r.bottom);
+            return VisibleClient(IsZoomed(h) ? TrimMaximized(client,System.Windows.Forms.Screen.FromHandle(h).WorkingArea) : client);
         }
         public static Rectangle ControlBounds(IntPtr h, Map a)
         {
@@ -278,6 +279,8 @@ namespace Slop
                     entry["title"]=title;
                     entry["bounds"]=IsIconic(h) ? null : Box(Bounds(h));
                     if(!string.IsNullOrEmpty(appName)) entry["app"]=appName;
+                    // No caption, border, menu or minimize button: a loading screen, not the app itself.
+                    if((WindowStyle(h,-16)&0x00ce0000)==0) entry["bare"]=true;
                     var popup=ActivePopup(h);
                     if(popup!=IntPtr.Zero) entry["popup"]=DialogInfo(popup);
                     list.Add(entry);
@@ -295,14 +298,73 @@ namespace Slop
                 captioned==1 ? candidate : captioned==0 && list.Count==1 ? untitled : 0;
             return list;
         }
-        public static void CheckPoint(Map a, IntPtr target)
+        // A non-activating surface can share its foreground owner's input.
+        // Ownerless transient windows must belong to that exact GUI thread.
+        internal static bool Transient(IntPtr host,IntPtr popup)
+        {
+            if(host==IntPtr.Zero || popup==IntPtr.Zero || host==popup || Foreground()!=host ||
+               !IsWindowEnabled(host) || IsIconic(host) || IsIconic(popup)) return false;
+            int pid=VisiblePid(host);
+            if(pid==0 || VisiblePid(popup)!=pid) return false;
+            const uint WS_POPUP=0x80000000, WS_CAPTION=0x00c00000, WS_EX_NOACTIVATE=0x08000000;
+            uint style=WindowStyle(popup,-16);
+            if((style&WS_POPUP)==0 || ((style&WS_CAPTION)==WS_CAPTION &&
+               (WindowStyle(popup,-20)&WS_EX_NOACTIVATE)==0)) return false;
+            var parent=GetWindow(popup,4);
+            if(parent==IntPtr.Zero)
+            {
+                int id;
+                uint thread=GetWindowThreadProcessId(host,out id);
+                if(thread==0 || thread!=GetWindowThreadProcessId(popup,out id)) return false;
+                // A frameless document can also use WS_POPUP on this thread.
+                const uint WS_EX_TOOLWINDOW=0x80;
+                if((WindowStyle(popup,-20)&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE))!=0) return true;
+                var info=new ThreadInfo{size=ThreadInfoSize};
+                return GetGUIThreadInfo(thread,ref info) && info.active==host &&
+                    (info.menuOwner==host || info.capture==popup || info.capture==host);
+            }
+            for(int i=0;i<16 && parent!=IntPtr.Zero;i++,parent=GetWindow(parent,4))
+            {
+                if(parent==host) return true;
+                if(VisiblePid(parent)!=pid || !IsWindowEnabled(parent)) break;
+            }
+            return false;
+        }
+
+        internal struct PopupLayer
+        {
+            internal IntPtr Handle;
+            internal Rectangle Bounds;
+        }
+
+        public static IntPtr CheckPoint(Map a, IntPtr target,bool click=false)
         {
             var pt = new Point(Opt.Num(a,"x"),Opt.Num(a,"y"));
-            var hit = GetAncestor(WindowFromPoint(pt),2);
-            if (hit == target && target!=IntPtr.Zero && IsWindowEnabled(target)) return;
+            var leaf=WindowFromPoint(pt);
+            var hit=GetAncestor(leaf,2);
+            int leafPid;
+            if(click && leaf!=hit && (GetWindowThreadProcessId(leaf,out leafPid)==0 || leafPid!=VisiblePid(target)) &&
+               !(hit==target && HostedContent(target,leaf)))
+                throw new Exception("Point is covered by another process. Inspect before acting.");
+            if(click && !IsWindowEnabled(target))
+            {
+                var modal=ActivePopup(target);
+                if(modal!=IntPtr.Zero) throw new Exception("Inspect owned popup window "+modal+" before acting.");
+            }
+            bool separate=click && Opt.Flag(a,"popup");
+            bool framed=click && (a.ContainsKey("frame") || a.ContainsKey("sourceFrame"));
+            var shown=framed ? Capture.PopupAt(a,target,pt) : default(PopupLayer);
+            if(hit==target && target!=IntPtr.Zero && IsWindowEnabled(target) && !separate)
+            {
+                if(shown.Handle!=IntPtr.Zero)
+                    throw new Exception("Popup window "+shown.Handle+" disappeared or moved. Inspect before acting.");
+                return hit;
+            }
+            bool transient=click && Transient(target,hit);
+            if(transient && IsWindowEnabled(hit) && (framed ? shown.Handle==hit && shown.Bounds==Bounds(hit) : separate)) return hit;
             // Keep the refusal recognizable to guarded popup handling. Only
             // identify a popup after proving its ownership, never by title.
-            string hint = Visible(hit) && OwnedBy(hit,target)
+            string hint = transient || (hit!=target && Visible(hit) && OwnedBy(hit,target))
                 ? "Inspect owned popup window " + hit.ToInt64() + " before acting."
                 : "Inspect before acting.";
             throw new Exception("Point is outside the requested window or covered. " + hint);
@@ -310,12 +372,18 @@ namespace Slop
         // A press that lasts belongs to one window until its release. A popup or
         // menu can take the input and still leave the canvas enabled and in view,
         // where CheckPoint finds nothing wrong.
-        internal static void RequireActive(WindowIdentity target)
+        internal static void RequireActive(WindowIdentity target,IntPtr click=default(IntPtr))
         {
             var h=target.Handle;
             if(ProcessOf(h)!=target.Pid) throw new Exception("Window changed. Inspect before acting.");
             var popup=ActivePopup(h);
             if(popup!=IntPtr.Zero) throw new Exception("Inspect owned popup window "+popup.ToInt64()+" before acting.");
+            if(click!=IntPtr.Zero)
+            {
+                var front=Foreground();
+                if((click==h || front==h) && IsWindowEnabled(click) && Transient(front,click) && Foreground()==front) return;
+                if(click!=h) throw new Exception("Popup window "+click+" changed. Inspect before acting.");
+            }
             // Read the focus again after the menu state, which belongs to whatever
             // thread was in front at that moment.
             if(Foreground()!=h || !IsWindowEnabled(h) || IsIconic(h) || MenuMode() || Foreground()!=h)
@@ -672,6 +740,62 @@ namespace Slop
             catch (ElementNotAvailableException) { return ""; }
         }
 
+        static bool Within(AutomationElement el,AutomationElement ancestor)
+        {
+            var walker=TreeWalker.ControlViewWalker;
+            for(int depth=0;depth<48 && el!=null;depth++,el=walker.GetParent(el))
+                if(Automation.Compare(el,ancestor)) return true;
+            return false;
+        }
+
+        // Newer Windows apps draw everything in one surface, and Windows then names only that surface for a point.
+        // Their own list of elements still tells whether something lies over the target.
+        static AutomationElement ElementAt(AutomationElement el,System.Windows.Point point)
+        {
+            var hit=AutomationElement.FromPoint(point);
+            if(hit==null || Automation.Compare(el,hit)) return hit;
+            var surface=new IntPtr(hit.Current.NativeWindowHandle);
+            if(surface==IntPtr.Zero || !WClass(surface).EndsWith("SiteBridge",StringComparison.Ordinal)) return hit;
+            var id=el.GetRuntimeId();
+            var content=id!=null && id.Length>2 ? new IntPtr(id[1]) : IntPtr.Zero;
+            if(content==IntPtr.Zero || WClass(content)!="InputSiteWindowClass" ||
+               GetAncestor(content,2)!=GetAncestor(surface,2)) return hit;
+            var wanted=new CacheRequest();
+            wanted.Add(AutomationElement.BoundingRectangleProperty);
+            wanted.Add(AutomationElement.ControlTypeProperty);
+            wanted.Add(WindowPattern.Pattern);
+            wanted.Add(WindowPattern.IsModalProperty);
+            AutomationElementCollection others;
+            using(wanted.Activate())
+                others=AutomationElement.FromHandle(content).FindAll(TreeScope.Descendants,new AndCondition(
+                    new PropertyCondition(AutomationElement.IsOffscreenProperty,false),
+                    new OrCondition(new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Window),
+                                    new PropertyCondition(AutomationElement.IsKeyboardFocusableProperty,true),
+                                    new PropertyCondition(AutomationElement.RuntimeIdProperty,id))));
+            // Popups come first in the list, the lowest one first, and lie over all content after them.
+            AutomationElement popup=null;
+            foreach(AutomationElement other in others)
+                if(other.Cached.ControlType==ControlType.Window && !Automation.Compare(other,el) && Within(el,other)) popup=other;
+            bool past=false;
+            foreach(AutomationElement other in others)
+            {
+                if(Automation.Compare(other,el)) { past=true; continue; }
+                var type=other.Cached.ControlType;
+                bool over=other.Cached.BoundingRectangle.Contains(point);
+                if(type==ControlType.Window)
+                {
+                    object pattern;
+                    bool modal=other.TryGetCachedPattern(WindowPattern.Pattern,out pattern) && ((WindowPattern)pattern).Cached.IsModal;
+                    if((over || modal) && (popup==null || past) && !Within(el,other)) return other;
+                }
+                // What comes later is drawn on top. Its own parts belong to the target.
+                else if(past && over && type!=ControlType.Pane && type!=ControlType.Group && type!=ControlType.Custom &&
+                        !Within(other,el) && (popup==null || Within(other,popup)))
+                    return other;
+            }
+            return past ? el : hit;
+        }
+
         // A tooltip or hover card left by the previous action can cover the
         // next target for a moment. A guarded click always moves the pointer
         // to the target and rechecks before pressing, so the first check
@@ -686,14 +810,14 @@ namespace Slop
             if (!hovering)
             {
                 // A pre-move probe chooses a safe quadrant. Only retry once hovering.
-                if (!beforePress) return AutomationElement.FromPoint(point);
+                if (!beforePress) return ElementAt(el,point);
                 throw new InvalidOperationException("Pointer moved before click. Inspect ui.");
             }
-            var hit = AutomationElement.FromPoint(point);
+            var hit = ElementAt(el,point);
             for (int waited = 0; waited < 400 && !HitsTarget(el,type,hit); waited += 50)
             {
                 Session.Pause(50);
-                hit = AutomationElement.FromPoint(point);
+                hit = ElementAt(el,point);
             }
             return hit;
         }
@@ -897,7 +1021,7 @@ namespace Slop
                         x=(int)Math.Floor(b.X+b.Width*((q&1)==0 ? .25 : .75));
                         y=(int)Math.Floor(b.Y+b.Height*((q&2)==0 ? .25 : .75));
                         if(b.Contains(x,y) && !Session.IsStopPoint(x,y) && GetAncestor(WindowFromPoint(new Point(x,y)),2)==h &&
-                            HitsTarget(el,clickType,AutomationElement.FromPoint(new System.Windows.Point(x,y))))
+                            HitsTarget(el,clickType,ElementAt(el,new System.Windows.Point(x,y))))
                         { found=true; break; }
                     }
                     if(!found) throw new Exception("Control covered. Inspect ui.");
@@ -943,6 +1067,23 @@ namespace Slop
                 info.focus==edit && info.menuOwner==IntPtr.Zero && Foreground()==host;
         }
 
+        // Some toolkits draw their own edits and answer the focus query with a container, or
+        // with a second object for the same edit. Trust the edit itself only then, never
+        // while another input holds the focus.
+        static bool SelfFocused(Observed item,AutomationElement focus)
+        {
+            if(item.Type!=ControlType.Edit) return false;
+            var own=item.Element.Current;
+            if(!own.HasKeyboardFocus || own.NativeWindowHandle!=0) return false;
+            if(focus==null) return true;
+            var now=focus.Current;
+            if(now.ProcessId!=own.ProcessId) return false;
+            if(now.ControlType==ControlType.Edit) return now.BoundingRectangle==own.BoundingRectangle;
+            return (now.ControlType==ControlType.Window || now.ControlType==ControlType.Pane ||
+                now.ControlType==ControlType.Group || now.ControlType==ControlType.Custom) &&
+                now.BoundingRectangle.Contains(own.BoundingRectangle);
+        }
+
         // A click can transfer focus asynchronously. Permit a brief initial delay
         // only. A focus change partway through text must cancel the rest at once.
         // A native handle can be retained only for this one guarded text action,
@@ -973,6 +1114,7 @@ namespace Slop
                 {
                     same=Automation.Compare(focus,WritableEditor(item));
                 }
+                if(!same && SelfFocused(item,focus)) { focus=item.Element; same=true; }
                 if (same && focus.Current.IsEnabled && !focus.Current.IsOffscreen &&
                     !focus.Current.IsPassword && focus.Current.HasKeyboardFocus && Foreground()==item.Window)
                 {
@@ -1348,6 +1490,13 @@ namespace Slop
         static bool StructuralRole(AutomationElement el)
         {
             var framework=CachedProperty(el,AutomationElement.FrameworkIdProperty) as string;
+            var type=CachedProperty(el,AutomationElement.ControlTypeProperty) as ControlType;
+            // Modern Windows apps (Explorer, Paint, Notepad) keep their whole content in one such pane.
+            if(framework=="XAML")
+            {
+                var handle=CachedProperty(el,AutomationElement.NativeWindowHandleProperty) as int?;
+                return type==ControlType.Pane && handle.HasValue && handle.Value!=0 && NoFieldPatterns(el);
+            }
             return (framework=="Win32" || framework=="Chrome" || framework=="Chromium" || framework=="Qt") &&
                    StructuralRoles.Contains(CachedProperty(el,AutomationElement.ControlTypeProperty) as ControlType) &&
                    NoFieldPatterns(el);
@@ -1392,7 +1541,8 @@ namespace Slop
             if(id==null || id.Length<2 || id[0]!=42) return false;
             hwnd=(IntPtr)id[1];
             if(hwnd==IntPtr.Zero || GetAncestor(hwnd,2)!=host) return false;
-            if(framework=="Win32") return type==ControlType.Window && hwnd==host && id.Length==2 && handle==id[1];
+            if(framework=="Win32" || framework=="XAML") return type==ControlType.Window && id.Length==2 && handle==id[1] &&
+                (hwnd==host ? framework=="Win32" : HostedContent(host,hwnd));
             if(framework!="WinForm") return false;
             string cls=WClass(hwnd);
             if(cls.StartsWith("WindowsForms10.LISTBOX.",StringComparison.Ordinal))
@@ -1629,7 +1779,7 @@ namespace Slop
                 }
                 try
                 {
-                    IntPtr hwnd;
+                    IntPtr hwnd=IntPtr.Zero;
                     int child;
                     bool native=false,structural=false;
                     if(flag==AutomationElement.NotSupported)
@@ -1652,7 +1802,7 @@ namespace Slop
                         if(property==AutomationElement.IsPasswordProperty) continue;
                         if(el.GetCachedPropertyValue(property,true)!=AutomationElement.NotSupported) continue;
                         if(property==AutomationElement.IsOffscreenProperty &&
-                           ((native && el.Cached.NativeWindowHandle==host.ToInt32()) || (structural && Nameless(el.Cached)))) continue;
+                           ((native && (hwnd==host || HostedContent(host,hwnd)) && el.Cached.NativeWindowHandle==hwnd.ToInt32()) || (structural && Nameless(el.Cached)))) continue;
                         if(property==AutomationElement.BoundingRectangleProperty) bounds=true;
                         else missing=true;
                     }
@@ -1664,7 +1814,11 @@ namespace Slop
                     if(structural && flag==AutomationElement.NotSupported && StructuralRole(live)) return live.Cached;
                     password=!Equals(flag,false);
                     if(!(flag is bool)) Incomplete=true;
-                    if(!password && !(CachedProperty(live,AutomationElement.ControlTypeProperty) is ControlType))
+                    // A newer role, such as the app bars of Explorer, has no name here. The element is still there
+                    // when it answers for itself: it gets no row, but its children do.
+                    if(!password && !(CachedProperty(live,AutomationElement.ControlTypeProperty) is ControlType) &&
+                       (!(flag is bool) || !(CachedProperty(live,AutomationElement.RuntimeIdProperty) is int[]) ||
+                        CachedProperty(live,AutomationElement.FrameworkIdProperty)==AutomationElement.NotSupported))
                         throw new ElementNotAvailableException();
                     return live.Cached;
                 }
@@ -1741,6 +1895,21 @@ namespace Slop
             }
 
             internal void Protect() { password=Incomplete=passwordMet=true; }
+
+            // While a modern Windows app shows a popup, Windows reports the content of the window twice, once below
+            // the popup. The same ID with the same role, name and place is the same element.
+            readonly HashSet<string> met=new HashSet<string>();
+            internal bool Repeated(AutomationElement el)
+            {
+                if((CachedProperty(el,AutomationElement.FrameworkIdProperty) as string)!="XAML") return false;
+                var runtime=CachedProperty(el,AutomationElement.RuntimeIdProperty) as int[];
+                var name=CachedProperty(el,AutomationElement.NameProperty) as string;
+                object bounds=CachedProperty(el,AutomationElement.BoundingRectangleProperty);
+                var type=CachedProperty(el,AutomationElement.ControlTypeProperty) as ControlType;
+                if(runtime==null || runtime.Length<2 || runtime.Length>64 || type==null || string.IsNullOrEmpty(name) ||
+                   !(bounds is System.Windows.Rect) || !ValidBounds((System.Windows.Rect)bounds)) return false;
+                return !met.Add(String.Join(".",runtime)+"|"+type.Id+"|"+bounds+"|"+name);
+            }
 
             // Call only after a walk that met every node.
             internal void Learn(int nodes)
@@ -1888,6 +2057,7 @@ namespace Slop
                     var siblings=branch.Peek();
                     if(!siblings.MoveNext()) { branch.Pop(); continue; }
                     var node=siblings.Current;
+                    if(reader.Repeated(node.Element)) continue;
                     yield return node.Element;
                     if(reader.Done()) yield break;
                     if(reader.Descend(node.Element)) branch.Push(reader.Children(node).GetEnumerator());
@@ -1911,6 +2081,7 @@ namespace Slop
                 {
                     if(!first) path=null;
                     first=false;
+                    if(reader.Repeated(child.Element)) continue;
                     yield return child.Element;
                     if(reader.Done()) yield break;
                     if(reader.Descend(child.Element)) (Hollow(child.Element) ? hollow : parents).Enqueue(child);
@@ -1969,6 +2140,7 @@ namespace Slop
                         var kind=cur.ControlType;
                         bare=page ? kind!=ControlType.Document : (kind==ControlType.Window || kind==ControlType.Pane);
                     }
+                    if(cur.ControlType==null) continue;
                     var name = cur.Name ?? "";
                     // Only private objective scans request these read-only
                     // labels. They never enter the actionable controls map.

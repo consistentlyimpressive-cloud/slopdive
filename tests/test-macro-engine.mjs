@@ -120,9 +120,43 @@ test('blank macro filters are omitted and non-strings remain invalid',()=>{
   for(const filter of ['',' \t\n']) assert.equal(compileMacro({filter}).filterRe,undefined)
   for(const filter of [0,{},null]) assert.throws(()=>compileMacro({filter}),{code:'INVALID_FIELD',path:'macro.filter'})
 })
-test('windows in the macro envelope or steps points to the run command',()=>{
-  for(const spec of [{op:'windows'},{steps:[{op:'windows'}]}])
-    assert.throws(()=>compileMacro(spec),{hint:/command:"run".*actions:\[\{op:"windows"\}\]/})
+test('windows lists without selecting, focusing or scanning a window',async()=>{
+  assert.throws(()=>compileMacro({op:'windows'}),{hint:/command:"run"/})
+  const f=fixture()
+  const r=await executeMacro(f.controller,'session',{steps:[{op:'windows'}]},{format:'dense'})
+  success(r)
+  assert.equal(r.foreground,10)
+  assert.deepEqual(r.windows.map(w=>w.window),[10,20])
+  assert.match(r.dense,/windows .*My Editor/)
+  assert.deepEqual(f.calls,[[{op:'windows'}]])
+})
+test('a missing title suggests the literal installed app, without launching it',async()=>{
+  const f=fixture()
+  const r=await executeMacro(f.controller,'session',{steps:[],titlePattern:'Spotify'})
+  assert.match(r.error,/No matching window.*"op":"open","app":"Spotify"/)
+  assert.equal(f.actions('open').length,0)
+  for(const app of ['Spotify','Roblox Studio','DaVinci Resolve','Resolve']) compileMacro({steps:[{op:'open',app}]})
+})
+test('macro normalizes common field aliases and rejects conflicts',()=>{
+  const {steps}=compileMacro({steps:[{op:'key',key:'ctrl+o'},{op:'waitStable',ms:900},{op:'shot',width:800}],shot:{maxWidth:900}})
+  assert.deepEqual([steps[0].keys,steps[1].maxMs,steps[2].max,steps[3].max],['ctrl+o',900,800,900])
+  for(const step of [{op:'key',keys:'tab',key:'enter'},{op:'shot',width:800,max:900},{op:'waitStable',ms:400,maxMs:600}])
+    assert.throws(()=>compileMacro({steps:[step]}),/Conflicting/)
+})
+test('empty steps inspect an omitted untitled foreground without stealing focus or ignoring filters',async()=>{
+  const f=fixture()
+  f.windows=[]
+  f.title=''
+  const inspect=spec=>executeMacro(f.controller,'session',{steps:[],...spec})
+  const r=await inspect()
+  success(r)
+  assert.equal(r.window,10)
+  assert.equal(r.controls[0].name,'Save')
+  for(const filter of [{pid:8},{titlePattern:'Editor'}])
+    assert.match((await inspect(filter)).error,/No matching window/)
+  f.before=([a])=>{ if(a.op==='state') f.fg=20 }
+  assert.match((await inspect()).error,/No matching window/)
+  assert.equal(f.actions('focus').length,0)
 })
 test('empty steps inspect cleanly with regex filter and report owned popups',async()=>{
   const f=fixture([{...button,name:'Publish Campaign'},{...button,control:4,name:'Adblock Extension'},{...edit,name:'Lifetime budget'}])
@@ -1163,6 +1197,15 @@ test('select scans an owned popup without page scope and resumes on its owner',a
   assert.deepEqual(f.actions('click').map(a=>a.window),[10,20,10])
   assert.equal(f.actions('ui').find(a=>a.window===20).scope,undefined)
 })
+test('a popup option with a commit label cannot satisfy a partial selection',async()=>{
+  const f=fixture([{...button,type:'ComboBox',name:'Country'}])
+  f.native=true
+  f.dialog=[{...button,type:'MenuItem',name:'Jordan delivery ? Place order'}]
+  f.onClick=()=>{ f.fg=20 }
+  const r=await f.exec([{...select,option:'Jordan delivery'}])
+  assert.match(r.error,/commit|exact label/i)
+  assert.deepEqual(f.actions('click').map(a=>a.window),[10])
+})
 test('exact and optional select never click disabled or ambiguous options',async()=>{
   const f=fixture([{...button,type:'ComboBox',name:'Country'}])
   f.onClick=()=>f.rows.push({...button,name:'Jordan',enabled:false},{...button,name:'Jordan (JO)'})
@@ -1537,7 +1580,7 @@ test('preflight tags invalid steps with paths and never starts input',async()=>{
     {op:'key',key:'enter',keys:'tab'},{op:'key',role:'Button',key:'enter'},{op:'key',key:'ctrl + v'},
     {...click,target:'Conflict'},{...click,type:'Edit',role:'Button'},{...click,double:true,count:1},
     {op:'toggle',target:'X',checked:true,desired:false},{...select,value:'Other'},{...select,option:'x'.repeat(321)},
-    {...picker,files:[path+'2']},{op:'launch',app:'C:\\foo.exe'},{op:'window',window:10,titlePattern:'['},
+    {...picker,files:[path+'2']},{op:'launch',app:'foo.exe --x'},{op:'window',window:10,titlePattern:'['},
     {op:'scroll'},{op:'wrong'},{...fill,text:'\\'.repeat(120000)}]) {
     const r=await f.exec([click,bad])
     assert.equal(r.ok,false,bad.op)
@@ -2099,7 +2142,7 @@ test('v5 extract, exact fallback, guard, repeat and resume metadata',async()=>{
 })
 test('v5 pixel and native steps skip all UIA scans and settles',async()=>{
   const f=fixture()
-  f.before=([a])=>a.op==='shot'?null:{completed:1,foreground:10,results:[{ok:true}]}
+  f.before=([a])=>a.op==='shot'?null:{completed:1,foreground:10,results:[a.op==='ocr'?{lines:[]}:{ok:true}]}
   const steps=[{op:'click',frame:1,x:2,y:3},{op:'watch',frame:1,ms:100},{op:'ocr'},
     {op:'reflex',color:'#000000'},{op:'activate',control:1,background:true},{op:'pageText'},{op:'moveRel',dx:1,dy:2}]
   success(await f.exec(steps,{shot:{marks:true}}))
@@ -2115,7 +2158,7 @@ test('v5 literal dollar, regex rejection, aggregate errors and dense injection e
   const r=await f.exec([],{}, {format:'dense'})
   assert.ok(r.dense.includes('t "Order Total" ="$1,802.96"'))
   const text=formatDenseMacroResult({window:1,title:'a\nb',controls:[{...edit,control:40,name:'a\nb',offscreen:true}]})
-  assert.equal(text.split('\n').length,2)
+  assert.equal(text.split('\n').length,3)
   assert.ok(text.includes('40 e^'))
 })
 test('v5 JIT promotes stable selectors without persisting values or healing commits',()=>{
@@ -2280,6 +2323,7 @@ test('v5 literal filters stay capped and geometry outranks unrelated adjacent ro
 
 test('v5 physical hold paths avoid UIA, named clicks preserve their hold',async()=>{
   const f=fixture()
+  f.before=([a])=>a.op==='ocr'?{completed:1,foreground:10,results:[{lines:[]}]}:undefined
   success(await f.exec([{op:'key',key:'a',hold:200},{op:'click',frame:1,x:2,y:3,hold:80}]))
   assert.deepEqual(f.calls.flat().map(a=>[a.op,a.hold]),[['key',200],['click',80]])
   f.native=true
@@ -3346,4 +3390,87 @@ test('v5.2 JIT saves only what it reports, and one process never undoes another'
     assert.equal(d.saveJitStore(path,meta('open')),true)
     assert.ok(JSON.parse(readFileSync(path,'utf8')).entries.length>=1)
   } finally { rmSync(dir,{recursive:true,force:true}) }
+})
+test('a pause or picture after the step that closed the window is no failure',async()=>{
+  for(const last of [{op:'wait',ms:1},{op:'shot'}]) {
+    const f=fixture()
+    let gone=false
+    f.windows=[]
+    f.before=actions=>{
+      if(gone && actions.some(a=>a.op!=='windows')) return {completed:0,error:'Window unavailable. Refresh windows.',results:[]}
+      if(actions.some(a=>a.op==='key')) { gone=true; return {completed:1,results:[{}],foreground:99} }
+    }
+    const r=await f.exec([{op:'key',keys:'alt+f4'},last])
+    success(r)
+    assert.equal(r.windowClosed,true)
+    assert.equal(r.stepsExecuted,2)
+  }
+  // Only a step that was meant to close it excuses a missing window.
+  const f=fixture()
+  let gone=false
+  f.windows=[]
+  f.before=actions=>{
+    if(gone && actions.some(a=>a.op!=='windows')) return {completed:0,error:'Window unavailable. Refresh windows.',results:[]}
+    if(actions.some(a=>a.op==='key')) { gone=true; return {completed:1,results:[{}],foreground:99} }
+  }
+  assert.equal((await f.exec([{op:'key',keys:'ctrl+p'},{op:'wait',ms:1}])).ok,false)
+})
+test('a shortcut works in a window whose rows never hold still, Enter and named targets do not',async()=>{
+  const restless=()=>{
+    const f=fixture()
+    f.before=actions=>actions.some(a=>a.op==='ui') ? {foreground:10,completed:actions.length,results:actions.map(a=>a.op==='ui'
+      ? {window:10,controls:[],changed:true} : {window:10,active:true,pid:7})} : undefined
+    return f
+  }
+  const f=restless()
+  await f.exec([{op:'key',keys:'ctrl+p'}])
+  assert.equal(f.actions('key').length,1)
+  for(const step of [{op:'key',keys:'enter'},{op:'key',keys:'delete'},click]) {
+    const g=restless(), r=await g.exec([step])
+    assert.equal(r.ok,false)
+    assert.equal(g.actions('key').length+g.actions('click').length,0)
+  }
+})
+test('open finds a framed Store app by its title and never takes the desktop for a folder window',async()=>{
+  const f=fixture()
+  f.windows=[{window:10,pid:7,title:'Settings',className:'ApplicationFrameWindow',app:'ApplicationFrameHost',contentApp:'SystemSettings',contentPid:8}]
+  success(await executeMacro(f.controller,'session',{steps:[{op:'open',app:'Settings'}]},{reader:f.reader,playbook:false}))
+  assert.equal(f.actions('launch').length,0)
+  const g=fixture()
+  g.windows=[{window:10,pid:7,title:'Pictures - File Explorer',className:'CabinetWClass',app:'explorer'},
+    {window:30,pid:7,title:'Program Manager',className:'Progman',app:'explorer'}]
+  const r=await executeMacro(g.controller,'session',{steps:[{op:'open',app:'explorer'}]},{reader:g.reader,playbook:false})
+  success(r)
+  assert.equal(r.window,10)
+})
+test('open takes the folder window that Windows itself opens',async()=>{
+  const f=fixture(), desktop={window:30,pid:7,title:'Program Manager',className:'Progman',app:'explorer'}
+  f.windows=[desktop]
+  f.before=actions=>{
+    if(!actions.some(a=>a.op==='launch')) return
+    f.windows=[desktop,{window:10,pid:7,title:'Home - File Explorer',className:'CabinetWClass',app:'explorer'}]
+    return {completed:1,foreground:30,results:[{pid:99}]}
+  }
+  const r=await executeMacro(f.controller,'session',{steps:[{op:'open',app:'explorer'}]},{reader:f.reader,playbook:false})
+  success(r)
+  assert.equal(r.window,10)
+})
+test('a dialog of another process that blocks the window is named and never entered',async()=>{
+  const f=fixture()
+  f.before=actions=>({foreground:10,completed:actions.length,results:actions.map(a=>a.op==='ui' ? {window:10,controls:[]} :
+    {window:10,active:true,enabled:false,pid:7,blocker:{window:44,pid:9,title:'Sign in'}})})
+  const r=await f.exec([click])
+  assert.equal(r.ok,false)
+  assert.equal(r.candidates[0].window,44)
+  assert.match(r.hint,/Window 44 of another process/)
+  assert.equal(f.actions('click').length,0)
+})
+test('reading a window whose rows never hold still answers with a picture',async()=>{
+  const f=fixture()
+  f.before=actions=>actions.some(a=>a.op==='ui') ? {foreground:10,completed:actions.length,results:actions.map(a=>a.op==='ui'
+    ? {window:10,controls:[],changed:true} : {window:10,active:true,pid:7})} : undefined
+  const r=await f.exec([])
+  success(r)
+  assert.ok(r.shot)
+  assert.match(r.hint,/keep changing/)
 })

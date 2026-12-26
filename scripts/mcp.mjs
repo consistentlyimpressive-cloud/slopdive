@@ -25,7 +25,7 @@ Chrome Turbo opens Chrome, enters the URL in a new tab, waits for load and retur
 Set includeText:true inside macro to read all visible and offscreen product names, prices and stock badges in document order within one UIA scan (0 screenshots, 0 scrolling). Add filter to narrow results. Scan limits apply. Partial results cannot prove absence.
 Use scope:"window" for apps and toolbars, steps:[] to inspect. Reuse the returned session across apps via open or launch. Always release with finish:true on the final macro or command:"stop" with session if stopping early. Omit keepSession for a single call.
 Target visible and offscreen:true controls by name. Slop scrolls supported targets into view. Click by target with optional button:"right" or double:true. Hover then waitFor submenu items. Use {op:"wait",ms:200} for delays, {op:"key",keys:"ctrl+c"} for shortcuts, type at the caret, paste for Ctrl+V, fill with multiline:true for Win11 Notepad. Batch toggle, select, native filePick and verify.
-Only take screenshots when needed. Keep max at 768–1024 (default 1024), never 2048. After shot with grid:true, use the returned frame in a macro click. Never pair this click with look. On Display reset with control retained, reinspect the same session with steps:[]. Never replay uncertain input. Halt on Esc or Stop. Pause for CAPTCHA or unexpected login/2FA. Use workflow only for explicitly requested local Fara tasks. Stay in Slop when requested.`,
+Only take screenshots when needed. Leave max out: apps drawn as pictures then come sharper than the usual 1024. After shot with grid:true, use the returned frame in a macro click. Never pair this click with look. On Display reset with control retained, reinspect the same session with steps:[]. Never replay uncertain input. Halt on Esc or Stop. Pause for CAPTCHA or unexpected login/2FA. Use workflow only for explicitly requested local Fara tasks. Stay in Slop when requested.`,
   inputSchema:{
     type:'object', additionalProperties:false, required:['command'],
     properties:{
@@ -62,7 +62,7 @@ Only take screenshots when needed. Keep max at 768–1024 (default 1024), never 
       session:{type:'string',description:'Active session from start, open or a retained macro or workflow. Optional for macro, workflow and lookup. Required on objective, live, flow, draw, collect, run and stop.'},
       finish:{type:'boolean',description:'Release control after this foreground request or collection. New macros and workflows release by default. Use false to start and retain a session on the first batch, then true with that session on the last batch.'},
       keepSession:{type:'boolean',description:'Macro only. Set true to retain the session like finish:false. An explicit finish takes precedence.'},
-      actions:{type:'array',maxItems:64,items:diffActions,description:'Up to 64 expanded actions. Start observes only. Use click + look only from a matching look or snapshot open. After shot, click without look. Put shot or image watch last. Once is for center by exact title. Keyboard requires foreground window.'}
+      actions:{type:'array',maxItems:64,items:diffActions,description:'Up to 64 expanded actions. Start observes only. Use click + look only from a matching look or snapshot open. After shot, click without look. Put image watch last. Once is for center by exact title. Keyboard requires foreground window.'}
     }
   }
 }
@@ -74,11 +74,11 @@ const fieldsOf=op=>variants.find(v=>v.properties.op.enum[0]===op)?.properties??{
 const int={type:'integer'}, bool={type:'boolean'}, str={type:'string'}
 const region={type:'array',items:int}, options={type:'array',items:{}}, nested=options
 const stepSchema={type:'object',required:['op'],properties:{
-  op:{type:'string',enum:opNames},target:{anyOf:[str,int,{type:'array',items:str}]}, // An integer is the number of a tab.
+  op:{type:'string',enum:opNames},target:{anyOf:[str,int,{type:'array',items:str}]}, // A tab number or a control ID.
   exact:{type:'boolean'},control:{type:'integer'},
   fields:{type:'object',description:'Label: text, {value,format} or bool.'},
   type:str,
-  value:{type:'string'},name:{type:'string'},ms:{type:'integer'},keys:{type:'string'},
+  value:{type:'string'},name:{type:'string'},ms:{type:'integer'},keys:{type:'string'},key:str,
   app:{type:'string'},url:{type:'string'},text:{type:'string'},
   format:str,
   desired:{type:'boolean'},enter:{type:'boolean'},
@@ -122,7 +122,7 @@ const recovery={format:{type:'string',enum:['dense','json']},resume:{type:'strin
 Object.assign(legacyTool.inputSchema.properties,recovery)
 const envelopeFields=['session','finish','keepSession','finishOnSuccess','autoStart',...Object.keys(recovery)]
 // Some clients show steps as a list of unknown, so the text alone must be enough to start.
-const tool={name:'desktop',description:`SlopDive ${VERSION}. Read macro{pid,scope:"page",includeText:true,steps:[]} (apps: "window"). Use fillForm{fields}, click{target}, assert. No rows: shot som+settle, mark. Hover or scroll with frame,x,y. Moving: reflex{color,times} within canvas. Repeat shots: diff:"auto". Web: backend:"cdp" runs headless Chrome, persistent keeps logins, cdpUrl attaches. End with finish:true or stop. Never replay uncertain input.`,
+const tool={name:'desktop',description:`SlopDive ${VERSION}. Start macro{scope:"window",steps:[{op:"open",app:"Notepad"}]} or read {pid,includeText:true,steps:[]}. Use fillForm{fields}, click{target}, assert. No rows: shot som+settle, mark. Hover or scroll with frame,x,y. Moving: reflex{color,times} within canvas. Repeat shots: diff:"auto". Web: backend:"cdp", persistent keeps logins, or cdpUrl. End with finish:true or stop. Never replay uncertain input.`,
   inputSchema:{type:'object',additionalProperties:false,required:['command'],properties:{
     command:{type:'string',enum:['macro','run','stop','status']},macro:frontierMacroSchema,
     actions:{type:'array',maxItems:64,items:{type:'object',required:['op'],properties:{op:actionSchema.properties.op}}},
@@ -297,7 +297,7 @@ function validateMacroEnvelope(args) {
   if(extra.length){
     const fields=extra.map(k=>JSON.stringify(k)).join('/')
     if(extra.includes('app'))
-      throw Error('Put '+fields+' inside "macro". Use an open step for "app": {"command":"macro","keepSession":true,"macro":{"scope":"window","steps":[{"op":"open","app":"Spotify"}]}}')
+      throw Error('Put '+fields+' inside "macro". Use an open step for "app": {"command":"macro","keepSession":true,"macro":{"scope":"window","steps":[{"op":"open","app":"Notepad"}]}}')
     if(extra.every(k=>Object.hasOwn(macroSchema.properties,k)))
       throw Error('Put '+fields+' inside "macro": '+macroExample)
     throw Error('Unexpected top-level macro option '+fields+'. Example: '+macroExample)
@@ -352,8 +352,8 @@ async function call(id, args) {
     if(args.macro!==undefined || args.resume!==undefined || args.replace!==undefined || args.jit!==undefined || args.vjit!==undefined || formatted)throw Error('Use macro options only with command macro.')
     if(args.keepSession!==undefined)throw Error('Use boolean keepSession only with command macro.')
     if(args.command!=='workflow' && args.workflow!==undefined)throw Error('Use workflow options only with command workflow.')
-    if(args.autoStart!==undefined && (args.command!=='workflow' || typeof args.autoStart!=='boolean'))
-      throw Error('Use boolean autoStart only with command macro or workflow.')
+    if(args.autoStart!==undefined && (!['run','workflow'].includes(args.command) || typeof args.autoStart!=='boolean'))
+      throw Error('Use boolean autoStart only with command macro, run or workflow.')
     if(args.command!=='lookup' && args.lookup!==undefined)throw Error('Use lookup options only with command lookup.')
     const objective=args.command==='objective'
     if(!objective && args.objective!==undefined) throw Error('Use objective with a session, objective and optional finish only.')
@@ -443,8 +443,14 @@ async function call(id, args) {
     if (args.command === 'once') return content(await control.once(args.actions))
     if (!opening && !live && !flow && !objective && !task && !draw && !collect && args.command !== 'start' && args.command !== 'run') throw Error('Unknown command.')
     if (args.finish !== undefined && typeof args.finish !== 'boolean') throw Error('finish must be boolean.')
-    if (args.command === 'run' && !args.session && control.activeSession) args={...args,session:control.activeSession}
-    if (args.command === 'run' && !args.session) throw Error('Missing session.')
+    const implicitRun=args.command==='run' && args.session===undefined
+    const startingRun=implicitRun && !control.activeSession
+    if(startingRun) {
+      if(args.autoStart===false) throw Error('Missing session.')
+      const started=await control.start()
+      if(!started.session) return content(started)
+      args={...args,session:started.session}
+    } else if(implicitRun) args={...args,session:control.activeSession}
     let r
     try {
       r = objective ? await control.objective(args.session,args.objective)
@@ -466,7 +472,8 @@ async function call(id, args) {
         if (r) Object.assign(r,closed)
       }
     }
-    measure(args,r,started)
+    if(implicitRun && !background && args.session===control.activeSession && !r.stopped) r.session=args.session
+    measure(startingRun ? {...args,command:'start'} : args,r,started)
     if (r.job && r.collect) background={id,session:args.session,job:r.job}
     else if (r.stopped || r.session || (collect && background?.job===args.job && background.session===args.session)) background=undefined
     if (r.stopped) delete r.session

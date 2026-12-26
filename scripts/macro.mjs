@@ -7,10 +7,11 @@ import {profiles} from './fast-settle.mjs'
 import {chord,changesDocument,destructiveKey} from './plan.mjs'
 import {compileWorkflow} from './workflow.mjs'
 import {privateField,protectedValue as sensitiveField,redactCodes} from './web-surface.mjs'
-import {actionSchema,Controller,maxActions,shotStyle,validate as validateActions} from './controller.mjs'
+import {actionAliases,actionSchema,Controller,maxActions,shotStyle,validate as validateActions} from './controller.mjs'
 import {validateInkStep,compileInk} from './ink.mjs'
 import {appAllowedForCloud,checkVisualPrivacy,chooseCandidate,cloudDecideEnabled,evaluateVisualCheck} from './visual-decide.mjs'
 import {createDecider} from './decide.mjs'
+import {appName,canonical,captionRow,cut,fresh,incomplete,nativeApp,nativeView,norm,processName,protectedValue,secret,surfaceMode,tidy,titleOf,webClass,webDocument,writableDocument} from './surface-mode.mjs'
 
 import {healBinding,isCommitText,commitsGuarded,jitHit,maxSteps,safeJitName,structuralBinding,usesVisual} from './workflow-jit.mjs'
 
@@ -104,7 +105,7 @@ const nested={type:'array',items:{type:'object'},minItems:1,maxItems:maxSteps}
 const condition=object(check,['type','value'])
 const pastePayload={...str,minLength:1,maxLength:65536,description:'Replace the clipboard with literal text and paste once. Supports multiple lines and tabs.'}
 const operations={
-  open:appFields,launch:appFields,window:{window:id,pid:id,titlePattern:label,scope},
+  windows:{pid:id},open:appFields,launch:appFields,window:{window:id,pid:id,titlePattern:label,scope},
   navigate:{url:{...str,minLength:8,maxLength:2048},newTab:bool,ms:{...id,minimum:500,maximum:30000}},
   shot:{quality:{...id,minimum:40,maximum:95},marks:bool,som:bool,crop:{...str,enum:['client','full']},x:coord,y:coord,w:size,h:size,
     max:{...id,minimum:128,maximum:4096},png:bool,copyToClipboard:bool,grid:bool,settle:bool,settleMs:calm,maxSettleMs:calmMax,minChangeMs:reaction,
@@ -154,7 +155,7 @@ const groups={ink:[['shapes','draw']],click:[[...targets,'frame','mark','intent'
 const repeatLimit={...id,maximum:25}
 const repeat=object({times:repeatLimit,max:repeatLimit,until:condition})
 const variants=Object.entries(operations).map(([op,fields])=>{
-  const guards=['until','branch','dismiss'].includes(op) ? {} : {when:{anyOf:[condition,object({check:condition},['check'])]},repeat}
+  const guards=['until','branch','dismiss','windows'].includes(op) ? {} : {when:{anyOf:[condition,object({check:condition},['check'])]},repeat}
   const variant=object({op:{...str,enum:[op]},...guards,...fields},['op',...(required[op]??[])])
   if(groups[op]) variant.allOf=groups[op].map(names=>({anyOf:names.map(name=>({required:[name]}))}))
   return variant
@@ -232,7 +233,7 @@ function validate(v,schema,path) {
   if(schema.oneOf) {
     schema=schema.oneOf.find(x=>x.properties.op.enum.includes(v?.op))
     if(!schema) invalid(path+'.op','Invalid '+path+'.op','UNKNOWN_OP',
-      v?.op==='windows'?windowsHint:'Use one of '+Object.keys(operations).join(', '))
+      'Use one of '+Object.keys(operations).join(', '))
   }
   const valid=()=>{
     switch(schema?.type){
@@ -364,6 +365,9 @@ const opaquePress=s=>s.enter || ['activate','reflex','local','filePick','navigat
 // Every label that a step names itself. A commit among them is refused where nobody can check it.
 const labelsOf=s=>[s.target,s.name,s.intent,s.visual,s.option,s.trigger,s.op==='select' && s.value,...Object.keys(s.fields??{})].flat()
 // Keys that only move the focus or the view.
+// One letter, digit, space or arrow after another. None of them can press or close anything by itself.
+const plainKey=/^(?:shift\+)?(?:[a-z0-9]|space|(?:arrow)?(?:up|down|left|right)|home|end)$/i
+const plain=s=>s?.op==='key' && !s.target && !s.control && !s.when && !s.repeat && !s.hold && plainKey.test(s.keys??'')
 const movesOnly=/^(?:shift\+)?(?:tab|(?:arrow)?(?:up|down|left|right)|page(?:up|down)|pg(?:up|dn)|home|end)$/i
 // What a loop may run again: steps that a second pass can only repeat or undo.
 const loopOps=new Set(['click','hover','fill','toggle','select','fillForm','scroll','scrollIntoView','wait','waitFor','waitStable','assert','shot',
@@ -423,7 +427,34 @@ function checkWeb(steps,path) {
     for(const key of ['body','then','else']) if(s[key]) checkWeb(s[key],at+'.'+key)
   })
 }
-const fromShort=raw=>raw?.extract && !raw.op ? {op:'extract',...raw.extract} : raw
+function fromShort(raw) {
+  if(raw?.extract && !raw.op) return {op:'extract',...raw.extract}
+  if(raw?.op==='click' && Number.isSafeInteger(raw.target) && raw.target>0) return {...raw,target:String(raw.target)}
+  // A check names its field in name. Callers reach for target or field first.
+  if(raw?.op==='assert' && ['fieldEquals','textNear'].includes(raw.type) && raw.name===undefined && raw.control===undefined) {
+    const key=['target','field'].find(k=>typeof raw[k]==='string')
+    if(key) { const {[key]:name,...rest}=raw; return {...rest,name} }
+  }
+  const known={keys:'key',press:'key',screenshot:'shot'}[raw?.op]
+  if(known) raw={...raw,op:known}
+  if(['open','launch'].includes(raw?.op)) {
+    // Callers also reach for name, or for the path of the program. Only its file name counts, as a registered app.
+    const key=raw.app===undefined ? ['name','path'].find(k=>typeof raw[k]==='string') : 'app'
+    if(typeof raw[key]==='string') {
+      const {[key]:app,...rest}=raw
+      return {...rest,app:/^[a-z]:[\\/]/i.test(app) ? app.split(/[\\/]/).pop() : app}
+    }
+  }
+  if(raw?.op==='drag' && ['x','y','toX','toY'].every(k=>Number.isInteger(raw[k])) && raw.dx===undefined && raw.dy===undefined) {
+    const {toX,toY,...rest}=raw
+    return {...rest,dx:toX-raw.x,dy:toY-raw.y}
+  }
+  if(raw?.op==='key') {
+    const key=['keys','key','value'].find(k=>/^(win|windows|meta|super|cmd)$/i.test(raw[k]))
+    return key ? {...raw,[key]:'ctrl+esc'} : raw // The same Start menu, without a held Windows key.
+  }
+  return actionAliases(raw)
+}
 function compileStep(s,i,path='macro.steps['+i+']',inside) {
   const check=(ok,key,message)=>{ if(!ok) invalid(path+'.'+key,message,'INVALID_STEP') }
   for(const [k,v] of Object.entries(s)) {
@@ -692,9 +723,17 @@ function compileReactive(s,path,check,inside={}) {
   return {...s,...list('body'),...list('then'),...list('else')}
 }
 
+const reacts=new Set(['click','key','select','toggle','drag','scroll'])
+const windowClasses=new Map()
+const knownApps=new Map() // An everyday name such as 'davinci resolve' and the process that opened for it.
+const canvasClass=/^(?:Qt\d|GHOST_|Unity|Unreal|SDL_|GLFW|AE_|Photoshop|illustrator|Premiere|Afx:|Cinema)/i
 // Pure preflight, also used before the controller starts an owned session.
 export function compileMacro(spec,options={}) {
   try {
+    if(spec?.shot && typeof spec.shot==='object' && !Array.isArray(spec.shot)) {
+      const {op,...shot}=actionAliases({...spec.shot,op:'shot'})
+      if(!('op' in spec.shot)) spec={...spec,shot}
+    }
     const errors=[],steps=[],web=spec?.backend==='cdp'
     if(Array.isArray(spec?.steps) && spec.steps.length<=maxSteps) {
       spec.steps.forEach((raw,i)=>{
@@ -715,6 +754,11 @@ export function compileMacro(spec,options={}) {
     } else validate(spec,macroSchema,'macro')
     if(spec.shot && steps.length===maxSteps) invalid('macro.shot','Trailing shot exceeds '+maxSteps+' steps')
     if(spec.shot) steps.push(compileStep({op:'shot',...spec.shot},steps.length))
+    // An app needs a moment to draw what an input did. Without it the picture shows the old screen.
+    if(!web && !spec.vjit) steps.forEach((s,i)=>{
+      if(s.op==='shot' && s.settle===undefined && !s.png && !s.copyToClipboard && s.x===undefined && !s.when && reacts.has(steps[i-1]?.op) && !steps[i-1].when && !steps[i-1].repeat)
+        steps[i]={...s,settle:true,settleMs:100,maxSettleMs:700,minChangeMs:250}
+    })
     const every=walk(steps)
     if(every.length>maxSteps) invalid('macro.steps','Expected up to '+maxSteps+' steps with the nested ones')
     if(every.some(s=>s.op==='filePick' && isCommitText(s.trigger))) invalid('macro.steps','Commit forbidden in file picker trigger')
@@ -765,14 +809,7 @@ export function compileMacro(spec,options={}) {
   }
 }
 
-const tidy=s=>String(s??'').normalize('NFKC').trim().replace(/\s+/g,' ')
-const norm=s=>tidy(s).toLowerCase()
 const role=s=>({textbox:'edit',input:'edit',link:'hyperlink'})[norm(s)]??norm(s)
-const secret=c=>c.password || c.isPassword || c.hasPassword || /password/i.test(c.inputType)
-// An inferred label names an input that UIA left unnamed. It never replaces c.name.
-const titleOf=c=>c.name?.trim() ? c.name : c.label??c.name
-const protectedValue=c=>secret(c) || c.sensitive || c.isSensitive || c.protected || c.redacted || c.isRedacted ||
-  c.value==='[redacted]' || c.type==='Edit' && /\bpassword\b/i.test(titleOf(c))
 // Redact presentation only. Verification still sees the original field values,
 // and opaque identifiers must survive a round trip even when all digits.
 export function redactCard(key,value) {
@@ -787,14 +824,11 @@ const interactiveTypes=new Set(['Edit','RadioButton','CheckBox','Button','Hyperl
 const passiveTypes=new Set(['Text','Image','Group'])
 const compactTypes=new Set(['Button','Edit','ComboBox','CheckBox','RadioButton','Hyperlink','TabItem','MenuItem',
   'ListItem','Slider','Spinner','SplitButton','Switch','TreeItem','DataItem','Document','Window','Dialog'])
-const fresh=c=>!c.changed && !c.stale
 const live=c=>fresh(c) && !c.offscreen
 const offscreen=c=>fresh(c) && c.offscreen===true
 const enabled=(c,eligible=live)=>eligible(c) && !secret(c) && !c.coordinateOnly && c.enabled!==false && !c.disabled && Number.isSafeInteger(c.control) && c.control>0
 const state=c=>({on:true,off:false})[norm(c.toggle)]??[c.toggle,c.selected,c.checked].find(v=>typeof v==='boolean')
 const matchesRole=(c,s)=>!s.role || role(c.type)===role(s.role)
-const writableDocument=(c,win)=>c.type==='Document' && !c.readOnly &&
-  (c.writable===true || (/^notepad(?:\.exe)?$/i.test(win.app) && c.writable!==false))
 const field=(c,win)=>['edit','combobox'].includes(role(c.type)) || writableDocument(c,win)
 const editable=(c,win)=>field(c,win) && !c.readOnly && c.writable!==false
 const addressBar=c=>c.type==='Edit' && /^(?:address and search bar|address bar|search or enter (?:an |web )?address|search with .{1,40} or enter address)$/i.test(norm(c.name))
@@ -810,9 +844,21 @@ function pageContent(view) {
     !/^loading(?:\.{3}|…)?$/i.test(norm(c.name)))
 }
 // The window can disappear after one of these.
+const restless='The rows of this window keep changing. Use a shot, frame clicks and keys.'
+const desktopClass=/^(?:Progman|WorkerW)$/
 const closeLabel=/^(?:close(?: .+)?|yes|ok|no|cancel|don['’]t save|exit|quit)$/
 const insertion=s=>s.op==='type' || s.op==='paste'
-const captionRow=c=>['Window','Dialog'].includes(c.type) && !c.invoke && !c.invokable && !c.writable && !protectedValue(c)
+function rowNumber(s) {
+  if(s.op==='click' && !s.control && typeof s.target==='string' && /^@?[1-9]\d{0,9}$/.test(s.target))
+    return Number(s.target.replace(/^@/,''))
+}
+// Keep names authoritative, including disabled controls. Never fuzzy-match a row number.
+function rowSelector(s,rows) {
+  const id=rowNumber(s)
+  if(!id) return s
+  const name=rows.some(c=>c.name===s.target) ? s.target : String(id)
+  return rows.some(c=>c.name===name) ? {...s,target:name,exact:true} : {...s,target:undefined,control:id}
+}
 function score(c,s,eligible,win) {
   if(!enabled(c,eligible) || !matchesRole(c,s)) return 0
   if(s.visualFallback && (captionRow(c) || protectedValue(c))) return 0
@@ -938,29 +984,13 @@ const unsupported=/^(?:unsupported|not supported|unknown (?:action|op)(?: at ind
 const windowUnavailable=/^Window unavailable\b/i
 const enterKey=/(?:^|\+)(?:enter|return|space)$/i
 const focusTransition=/^(?:Window identity or focus changed|(?:Window )?focus (?:or popup changed|changed|failed)|Windows did not switch focus|Popup (?:focus )?changed|Unstable UI|Owned popup opened)\b/i
-const appName=name=>norm(name).replace(/\.exe$/,'')
-const appAliases=new Map([['calculator','calc'],['calculatorapp','calc'],['edge','msedge'],
-  ['microsoft edge','msedge'],['google chrome','chrome'],['file explorer','explorer']])
 const launchNames=new Map([['calc','calc.exe'],['msedge','msedge.exe'],['chrome','chrome.exe'],
   ['explorer','explorer.exe'],['notepad','notepad.exe']])
-const canonical=name=>appAliases.get(appName(name))??appName(name)
-const processName=w=>canonical(appName(w.app)==='applicationframehost'?w.contentApp:w.app??w.contentApp)
 // A window without a title, such as the Project Manager of Resolve, goes by its app name.
 // A title of spaces alone is no title, here and in the native window list.
 const caption=t=>t?.trim()==='' ? '' : t
 const titled=w=>!!caption(w.title)
 const titleMatches=(pattern,w)=>(titled(w) ? [w.title] : ['',w.app,w.contentApp]).some(t=>t!=null && pattern.test(t))
-// Web content keeps the strict input rules. So does an app that was never identified.
-const browserApp=/^(?:chrome|msedge|msedgewebview2|firefox|brave|opera|vivaldi|chromium|arc|iexplore|librewolf|waterfox|zen|thorium|tor|palemoon|seamonkey|duckduckgo|comet|dia|atlas|electron)$/
-const webClass=/^(?:chrome_|cef|mozilla|ieframe|internet explorer|webview)/i
-const nativeApp=w=>!!processName(w) && !browserApp.test(processName(w)) && !webClass.test(w.className??'')
-// Only a scan that saw the whole window can show that something is not there. One pane or region cannot.
-const cut=view=>!!(view.changed || view.pruned || view.timedOut || view.visibleCut || view.partial && view.visibleCut===undefined)
-// Weaker than cut: rows that are only offscreen, or in a frame that cannot be read, are missing
-// too. What is seen counts, but what is not seen proves nothing.
-const incomplete=view=>!!(cut(view) || view.partial || view.offscreenCut)
-const webDocument=(win,view)=>view.controls.some(c=>c.type==='Document' && !writableDocument(c,win))
-const nativeView=(win,view)=>!!view && nativeApp(win) && !cut(view) && !webDocument(win,view)
 // A spin box shows 40 as 40.0. That is the same number, but only a whole view of a native
 // window may say so, and never for a code, a card or a value with a leading zero. Any
 // number of 13 or more digits is an identifier, also one too long to be redacted as a card.
@@ -969,6 +999,9 @@ function sameNumber(win,view,c,expected,actual) {
   return nativeView(win,view) && [expected,actual].every(t=>plain.test(t) && few(t) && redactCard('value',t)===t) && short(expected)===short(actual) &&
     !protectedValue(c) && !sensitiveField(c) && !/\b(?:code|card|expiry|zip|postal|phone|account|serial)\b/i.test(titleOf(c))
 }
+// A title, a button or a field that belongs to a checkout. Text in a chat or an article is no such sign.
+const spends=/^(?:pay\b|buy now|place (?:your )?order|complete (?:order|purchase)|purchase|donate)|\b(?:check ?out|payment|card (?:number|name)|name on card|cvv|cvc)\b/i
+const checkout=view=>spends.test(view.title??'') || view.controls.some(c=>['Button','SplitButton','Hyperlink','Edit','ComboBox'].includes(c.type) && spends.test((titleOf(c)??'').trim()))
 const namesCommit=view=>view.controls.some(c=>isCommitText(c.name))
 const inputOps=new Set(['click','hover','key','text','pasteText','setValue','selectItem','drag','stroke','tap','scroll','activate','reflex','moveRel'])
 // A failure returns at most this many rows. An inspection returns up to 250.
@@ -1224,7 +1257,14 @@ export async function executeMacro(controller, session, spec, options = {}) {
     .map(l=>({id:crypto.randomUUID(),...l}))
   // Input in the page of the Ghost Lane says nothing about a window, and the other way round.
   const elsewhere=given.filter(l=>l.cdp)
-  let locks=given.filter(l=>!l.cdp)
+  // The caller has had a picture of the window since it typed into a box that UIA does not list.
+  // Nothing here can check that text any better.
+  const pictured=l=>l.embedded && l.frame!==undefined && options.lastFrame?.window===l.window && options.lastFrame.frame>l.frame
+  let locks=given.filter(l=>!l.cdp && !pictured(l))
+  // How the inputs of this macro found their place.
+  // lastMode outlives the rows, which a pixel step drops.
+  const used={uia:0,vision:0,keys:0}
+  let lastMode
   // proved holds the IDs of the locks whose own field a passing check has just read.
   let typed,proved=new Set(),lastInput,lastFrame=options.lastFrame
   // A diff sends only a crop, but the whole image before it can stay good for a click, a drag or a
@@ -1291,7 +1331,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
   let owner,ui,client,host,signal,deadline,index,bindingIndex,dirty=false,resetPending=false,writeBarrier=0,inputs=0,inputsAt=0
   // The windows of this process right before the first input of a step. Only listed if a
   // later step could continue in a popup that this input opens.
-  let baseline,listed=false,follows=false,justListed
+  let baseline,listed=false,follows=false,more=false,justListed
   // Only the latest image is known to show a window. Other input at a frame never follows a popup.
   const framedIn=(s,window)=>lastFrame?.window===window && (s.frame??lastFrame.frame)===lastFrame.frame
   // The same, but also with the older whole image. Marks and regions count only in the latest one.
@@ -1347,6 +1387,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     if(mutating && noDispatch(r)) dispatched=previous
     else if(input) {
       inputs++
+      for(const a of actions) if(inputOps.has(a.op)) used[a.control ? 'uia' : a.frame ? 'vision' : 'keys']++
       owner.acted=true
       owner.opening={baseline}
     }
@@ -1392,7 +1433,14 @@ export async function executeMacro(controller, session, spec, options = {}) {
       throw Object.assign(Error(r.error || r.skipped || (r.uncertain?'Uncertain input':'Incomplete native batch')),{response:r})
     return r
   }
-  const run=async (...actions)=>checked(await send(actions),actions.length)
+  const run=async (...actions)=>{
+    const r=checked(await send(actions),actions.length)
+    if(actions[0]?.op==='windows' && Array.isArray(r.results?.[0])) {
+      if(windowClasses.size>500) windowClasses.clear()
+      for(const w of r.results[0]) if(w?.className) windowClasses.set(w.window,w.className)
+    }
+    return r
+  }
   const unavailable=new Set()
   const missingPattern={value:'ValuePattern unavailable',setValue:'ValuePattern unavailable',
     selectItem:'SelectionItemPattern unavailable',scrollIntoView:'ScrollItemPattern unavailable'}
@@ -1520,7 +1568,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     if(st.bounds) win.bounds=st.bounds
     if(incomplete(result)) disqualify('A view of the window was incomplete')
     if(view.hasPassword || result.controls.some(privateRow)) disqualify('The window shows a private field')
-    if(win===owner) { ui=result; dirty=bypassMirror=false }
+    if(win===owner) { ui=result; dirty=bypassMirror=false; lastMode=mode() }
     return result
   }
   const privateRow=c=>protectedValue(c) || privateField(titleOf(c)) || ['Edit','ComboBox'].includes(c.type) && sensitiveField(c)
@@ -1636,6 +1684,11 @@ export async function executeMacro(controller, session, spec, options = {}) {
   }
   // Rows that were repeated or cut short can offer a target, never rule one out.
   const weak=()=>!!(ui?.mirrorHit || ui?.brief)
+  const mode=()=>surfaceMode(owner,ui,{weak:weak()})
+  // Missing labels in a complete native view or a partial page can be painted directly.
+  const looks=s=>s.op==='click' && s.visualFallback===undefined && typeof s.target==='string' && !s.control && !s.role && !s.visual &&
+    !s.repeat && !trail.length && !blind() && !depended() && !isCommitText(s.target) && !isCommitText(s.intent) &&
+    !replay && !weak() && (mode()==='web' ? !!ui.partial : !incomplete(ui) && ui.controls.every(fresh))
   // The first settled view after typing can prove it. A private, cut or
   // reformatted value proves nothing, and web fields never clear this way.
   async function readBack() {
@@ -1665,11 +1718,55 @@ export async function executeMacro(controller, session, spec, options = {}) {
   const near=l=>l.pid==null || owner.pid==null || l.pid===owner.pid
   const commitBlocked=()=>locks.some(l=>l.web || near(l)) || locks.length>0 && !nativeView(owner,ui)
   const commitMessage=()=>'Commit blocked by unverified input. '+lockAdvice(locks,'Verify with assert fieldEquals before committing.')
+  const imprint=text=>createHash('sha256').update(tidy(text)).digest('hex')
+  // The same text as OCR would read it: no spaces or signs, and one shape for 1, l and I and for 0 and O.
+  const lookprint=text=>{ const t=glyphs(text).join('').toLowerCase().replace(/[1i]/g,'l').replace(/0/g,'o'); return t.length>1 ? imprint(t) : undefined }
+  // A row can have an icon or a label before the box.
+  const looksTyped=(line,lock,here)=>{
+    // The blinking caret after the text reads as a thin letter, or it hides the last one. That
+    // counts only where the typing has just changed the screen.
+    const words=String(line).trim().replace(/(?<=\S)[|\]]$/,'').split(/\s+/).slice(0,12)
+    return imprint(line)===lock.imprint || !!lock.look && words.some((_,i)=>words.slice(i).some((_,j)=>{ const p=lookprint(words.slice(i,i+j+1).join(' ')); return p===lock.look || here && p===lock.short }))
+  }
+  // A live echo can allow this click only. Never release the lock or retain the typed text.
+  async function echoed(lock) {
+    if(!lock.imprint || lock.pid!==owner.pid) return false
+    // Reading a whole large window can miss one short word. Where the typing changed it is a better place.
+    // A thin strip can also read as nothing at all, so take in more of the lines around it.
+    for(const pad of [16,40,90]) for(const {x,y,w,h} of lock.spots??[]) {
+      const {lines}=(await run({op:'ocr',x:Math.max(0,x-60),y:Math.max(0,y-pad),w:w+120,h:h+2*pad})).results?.[0]??{}
+      if(Array.isArray(lines) && lines.some(l=>typeof l?.text==='string' && !l.truncated && looksTyped(l.text,lock,true))) return true
+    }
+    const {lines,partial}=(await run({op:'ocr',window:owner.window,fresh:true})).results?.[0]??{}
+    return !partial && Array.isArray(lines) && lines.some(l=>typeof l?.text==='string' && l.text.trim() && !l.truncated && (lock.look ? looksTyped(l.text,lock) : imprint(l.text)===lock.imprint))
+  }
+  // Enter after typing in a page: read that field here, exactly as an assert fieldEquals would.
+  async function sameText() {
+    const [l]=locks
+    if(locks.length!==1 || !l.web || !l.imprint || !l.field || l.window!==owner.window || !near(l)) return
+    if(!ui || dirty || weak()) await scan()
+    // Enter can place an order there. That still takes an explicit check of the field.
+    if(spends.test(owner.title??'') || checkout(ui)) return
+    const rows=ui.controls.filter(c=>c.focused && fresh(c) && !c.truncated && field(c,owner) && covers(c,l))
+    if(rows.length!==1 || protectedValue(rows[0]) || privateField(titleOf(rows[0]))) return
+    const value=await read(ui,rows[0])
+    if(typeof value==='string' && value.trim() && value!=='[redacted]' && imprint(value)===l.imprint) locks=[]
+  }
   // Web pages keep the strict rule: no Enter or pixel input while a lock is open.
   // A native lock covers its own window. Its process stays closed for commits, so
-  // Enter needs a view without one. True means that a pixel also needs a clear line.
+  // Enter needs a view without one. An echo permits a blank point only for this click.
   async function gate(pixels=false) {
     if(!locks.length) return false
+    await sameText()
+    if(!locks.length) return false
+    // The box of a native app that UIA does not list: the text on screen is the proof. Without it
+    // Enter stays shut, while a click still passes the checks of its own line.
+    const latest=locks.at(-1)
+    if(locks.every(l=>l.embedded && near(l))) {
+      if(await echoed(latest)) { locks=locks.filter(l=>l!==latest); return locks.length ? 'echo' : false }
+      requireThat(pixels,'The typed text is not visible, so Enter was not pressed. Take a shot and check the field.')
+      return true
+    }
     const web=locks.filter(l=>l.web)
     requireThat(!web.length,unproven(web))
     if(!ui || dirty || weak()) await scan()
@@ -1679,9 +1776,10 @@ export async function executeMacro(controller, session, spec, options = {}) {
     const open=locks.filter(near), here=open.filter(l=>l.window===owner.window)
     if(!open.length) return false
     const unread=here.filter(l=>l.state!=='unreadable')
-    requireThat(!unread.length,unproven(unread))
+    const echo=pixels!==true && open.length===1 && unread[0]?.state==='noEditor' && await echoed(unread[0])
+    requireThat(!unread.length || echo,unproven(unread))
     if(here.length || !pixels) requireThat(!ui.controls.some(c=>c.type==='Document') && !namesCommit(ui),'Unverified prior fill in a window with a commit'+lockNames(open))
-    return true
+    return echo ? 'echo' : true
   }
   // Nobody has seen this popup when the macro was written. Its default button can
   // be anything, so Enter needs an earlier action in it and no commit in sight.
@@ -1791,25 +1889,36 @@ export async function executeMacro(controller, session, spec, options = {}) {
       return visible()
     },400,'Scroll target stayed offscreen',true)
   }
-  async function choose(s,allowScroll=true) {
+  const bySight=Symbol('bySight')
+  async function choose(s,{allowScroll=true,auto=false}={}) {
     if(s.visual && !s.target && !s.control) return
     if(s.visual && s.control && !bindings.has(s.control)) return
     if(Array.isArray(s.target)) {
       if(weak() && candidates(poolFor(s),{...s,target:s.target[0],exact:true},fresh).length!==1) await scan()
       for(const target of s.target) {
         const exact={...s,target,exact:true}
-        if(candidates(poolFor(s),exact,fresh).length===1) return choose(exact,allowScroll)
+        if(candidates(poolFor(s),exact,fresh).length===1) return choose(exact,{allowScroll})
       }
       if(s.optional) return
       throw Error('Missing unique exact UIA target')
     }
+    if(rowNumber(s)) {
+      if(weak()) await scan()
+      s=rowSelector(s,ui.controls)
+      if(s.control && !bindings.has(s.control)) {
+        const c=ui.controls.find(c=>c.control===s.control)
+        requireThat(c && !secret(c),'Unknown control '+s.control)
+        bindings.set(s.control,c)
+      }
+    }
     if(s.op==='extract') s={...s,exact:true}
     if(s.op==='click' && isCommitText(s.target)) s={...s,exact:true}
+    if(auto && looks(s)) s={...s,visualFallback:true}
     const pool=poolFor(s)
     // Repeated or cut rows never prove that a target is missing or ambiguous.
     if(weak() && candidates(pool,s).length!==1) {
       await scan()
-      return choose(s,allowScroll)
+      return choose(s,{allowScroll,auto})
     }
     if(s.op==='fill' && s.target && pool.some(c=>offscreen(c) && field(c,owner) && norm(c.name)===norm(s.target)))
       s={...s,exact:true}
@@ -1862,7 +1971,8 @@ export async function executeMacro(controller, session, spec, options = {}) {
       hit=heal(s)
       if(hit) return hit
     }
-    if(!s.optional && !(s.visualFallback && unlisted(s))) {
+    if(!ties.length && s.visualFallback && unlisted(s)) return s.op==='click' ? bySight : undefined
+    if(!s.optional) {
       if(!ties.length && (s.op==='fill' || insertion(s)) && pool.some(c=>live(c) && !secret(c) &&
         (!s.target || norm(c.name)===norm(s.target)) && !editable(c,owner)))
         throw Object.assign(Error('EDITOR_UNSUPPORTED: target is not a verified writable editor'),{code:'EDITOR_UNSUPPORTED'})
@@ -1898,12 +2008,20 @@ export async function executeMacro(controller, session, spec, options = {}) {
   // "Place Order". Read its whole line from the same image before any click.
   // Without a target, every line at that height must be free of commits.
   // speaks says which lines name the very place of the press. Then a line elsewhere proves nothing.
-  async function confirmLine(target,{frame,y,h=0,width,height,text,fresh,blank,speaks,spoken,onRead}) {
+  async function confirmLine(target,{frame,x,y,w=0,h=0,width,height,text,fresh,blank,speaks,spoken,onRead}) {
     const refuse='Commit requires an exact UIA label. '+(target===undefined ? 'That point' : 'The visual match for '+target)+' is on a line with a commit'
     requireThat(!isCommitText(text),refuse)
     const margin=Math.max(16,2*h), top=Math.max(0,y-margin)
     const strip=width>0 && height>top?{x:0,y:top,w:width,h:Math.min(height,y+margin)-top}:{}
-    const {lines,partial}=(await run({op:'ocr',...(wholeStrip(frame,y,margin) ?? {frame,...strip}),...(fresh && {fresh})})).results?.[0]??{}
+    let {lines,partial}=(await run({op:'ocr',...(wholeStrip(frame,y,margin) ?? {frame,...strip}),...(fresh && {fresh})})).results?.[0]??{}
+    // A long thin strip can make the reader skip short words. Read the neighborhood of the match as
+    // well, wide enough for the rest of its label. The commit checks below cover both reads.
+    if(target!==undefined && x!=null && width>800 && Array.isArray(lines) && partial!==true && !lines.some(line=>readsAs(line?.text,target))) {
+      const reach=w/2+400, left=Math.max(0,Math.floor(x-reach)), up=Math.max(0,Math.floor(y-55))
+      const near=(await run({op:'ocr',frame,x:left,y:up,w:Math.min(width,Math.ceil(x+reach))-left,h:Math.min(height,Math.ceil(y+55))-up,...(fresh && {fresh})})).results?.[0]??{}
+      lines=[...lines,...near.lines??[]]
+      partial=near.partial
+    }
     onRead?.(lines)
     // The reader always returns every line. Anything else cannot clear a click.
     const readable=Array.isArray(lines) && partial!==true && lines.every(line=>typeof line?.text==='string')
@@ -2046,16 +2164,17 @@ export async function executeMacro(controller, session, spec, options = {}) {
     if(owner.parent || owner.popupConfirmed || ['#32770','#32768'].includes(owner.className) ||
        ui?.controls[0]?.type==='Dialog' || ui?.controls[0]?.isDialog) return true
     if(!menu && !/^(select folder|continue|apply|done|finish|accept|proceed|save|open|enter|return|esc|escape)$/.test(norm(label))) return false
-    if(follows || !nativeApp(owner)) return false
+    if(more || !nativeApp(owner)) return false
     await inPopup(false)
     return owner.popupConfirmed
   }
-  // Opt-in. One unique on-screen match allows one click, bound to the image
+  // One unique on-screen match allows one click, bound to the image
   // that was searched. A miss or an ambiguous match sends no input.
   async function visualFallback(s) {
     const {window}=owner
     requireThat(!isCommitText(s.target),'Commit requires an exact UIA label')
-    await gate(true)
+    disqualify('Its target was found on the screen')
+    await gate('click')
     const r=await privately(()=>run({op:'findVisual',window,text:s.target,unique:true}))
     const hit=r.results?.[0]??r.findVisual, seen=Array.isArray(hit?.candidates)?hit.candidates:[]
     // The search also matches part of a longer word, such as "Save" in "Saved".
@@ -2080,8 +2199,8 @@ export async function executeMacro(controller, session, spec, options = {}) {
     return frame
   }
   // The button goes down at the first point and up at the last, so those two lines decide what it can press.
-  async function guardFrame(frame) {
-    const guarded=await gate(true) || await inPopup(), image=imageOf(frame)
+  async function guardFrame(frame,click=false) {
+    const guarded=await gate(click ? 'click' : true) || await inPopup(), image=imageOf(frame)
     requireThat(!image?.window || image.window===owner.window,'The frame belongs to another window. Take a new shot of this one')
     requireThat(!image?.internal || blind(),'You have not seen the image of that frame. Take a new shot')
     return guarded
@@ -2449,7 +2568,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     }
     if(multiline || (!needsFocus && !append && !repair && (/^(chrome|msedge|firefox|brave|opera|vivaldi|chromium)(\.exe)?$/i.test(win.app) || text.length>12 && (legacy || displays(text).size===1)))) {
       if(await trySetValue(win,c,multiline?lf(text):text,format)) return c
-      requireThat(!multiline,'Multiline setValue unavailable')
+      requireThat(!multiline,'Multiline setValue unavailable. Click the field and use paste.')
     }
     return clickBatch(win,c,target=>{
       const key=keys=>({op:'key',...target,keys})
@@ -2986,13 +3105,13 @@ export async function executeMacro(controller, session, spec, options = {}) {
   async function bindControls(steps,from) {
     // A broad UI scan clears the native ID table. Bind only this owner's IDs.
     bindings.clear()
-    const bind=async (s,control)=>{
+    const bind=async (s,control,optional=false)=>{
       if(!control || bindings.has(control)) return
       const r=await send([{op:'ui',window:owner.window,control,allowOffscreen:true}])
-      if(s.visual && noDispatch(r) && r.error) return
+      if((optional || s.visual) && noDispatch(r) && r.error) return
       const c=checked(r,1).results[0].controls.find(c=>c.control===control)
       const usable=c && (live(c) || (s.op!=='waitFor' && enabled(c,offscreen)))
-      if(s.visual && !usable) return
+      if((optional || s.visual) && !usable) return
       requireThat(usable,'Unknown control '+control)
       bindings.set(control,c)
     }
@@ -3001,6 +3120,9 @@ export async function executeMacro(controller, session, spec, options = {}) {
       const s=steps[i], switches=switchesOwner(s)
       bindingIndex=i
       for(const n of walk([s])) {
+        const row=rowNumber(n)
+        // An ID can expire on scan. A literal numeric name can still win.
+        if(row && options.seenControl?.(owner.window,row)) await bind(n,row,true)
         if(n.op==='reflex' && Number.isInteger(n.target)) await bind(n,n.target)
         else if(!pixel(n) && !switches) await bind(n,n.control)
         for(const v of checksOf(n)) await bind(v,v.control)
@@ -3028,7 +3150,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     const before=await snapshot()
     // Adapters can update the same windows array in place while polling.
     const windows=before.results[0].map(w=>({...w}))
-    let found
+    let found, relisted
     if(s.op==='window') {
       found=windows.find(w=>w.window===s.window)
       requireThat(found && (!s.pid || found.pid===s.pid) && (!s.pattern || titleMatches(s.pattern,found)),
@@ -3037,18 +3159,34 @@ export async function executeMacro(controller, session, spec, options = {}) {
     } else {
       const app=canonical(s.app)
       let launchedApp
-      const named=w=>processName(w)===app || !!launchedApp && processName(w)===launchedApp
+      // Windows shows a Store app in a frame titled with the app's own name. Its process is called something else.
+      const hosted=w=>w.className==='ApplicationFrameWindow' && !!w.contentApp && norm(w.title)===norm(s.app)
+      const named=w=>processName(w)===app || !!launchedApp && processName(w)===launchedApp || hosted(w)
       function matches(list) {
         const legacyTitles=!list.some(w=>w.app || w.contentApp)
         const popups=new Set(list.map(w=>w.popup?.window).filter(Boolean))
-        return list.filter(w=>!w.popup && !popups.has(w.window) &&
+        // The desktop belongs to the same process as the folder windows, but nobody means it by File Explorer.
+        return list.filter(w=>!w.popup && !popups.has(w.window) && !desktopClass.test(w.className??'') &&
           (legacyTitles ? (s.pattern || norm(w.title).includes(appName(s.app))) : named(w)) &&
           (!s.pattern || titleMatches(s.pattern,w)))
       }
       if(s.op==='open') {
-        found=uniqueWindow(matches(windows))
-        if(!found && windows.some(w=>processName(w)===app)) {
-          const existing=windows.filter(w=>processName(w)===app)
+        // The process of an app often has another name than the app. Without this a second copy would start.
+        if(!windows.some(named)) {
+          const full=appName(s.app), tight=full.replace(/[^a-z0-9]/g,'')
+          const akin=w=>{
+            const p=processName(w).replace(/[^a-z0-9]/g,'')
+            return p.length>=5 && (full.split(' ').at(-1)===p || full.split(' ').includes(p) && norm(w.title).includes(full) || p.startsWith(tight) && /^(?:beta|32|64|x64|desktop|app)$/.test(p.slice(tight.length)))
+          }
+          const processes=new Set(windows.filter(akin).map(processName)), known=knownApps.get(app)
+          launchedApp=processes.size===1 ? [...processes][0] : known && windows.some(w=>processName(w)===known) ? known : undefined
+        }
+        const mine=matches(windows), main=mine.filter(w=>!w.bare)
+        // A dialog without a frame stands in front of the one main window. Work goes on there.
+        const front=main.length===1 && mine.length>1 && mine.every(w=>w.pid===main[0].pid) && mine.find(w=>w.window===before.foreground)
+        found=front || uniqueWindow(mine)
+        const existing=windows.filter(w=>processName(w)===app && !desktopClass.test(w.className??''))
+        if(!found && existing.length) {
           out.popup=existing.find(w=>w.popup)?.popup
           out.candidates=existing.slice(0,10).map(({window,pid,app,title})=>({window,pid,app,title}))
           throw Error('No matching window for '+s.app+' with the requested title and no popup')
@@ -3059,36 +3197,68 @@ export async function executeMacro(controller, session, spec, options = {}) {
         out.launchAttempted=true
         const launched=await run({op:'launch',app:launchName})
         const pid=launched.results?.[0]?.pid
-        if(launched.results?.[0]?.app) launchedApp=canonical(launched.results[0].app)
+        if(launched.results?.[0]?.app) knownApps.set(app,launchedApp=canonical(launched.results[0].app))
         // A process name is no identity. The launched process is, and so is the one that the app already
         // ran in, if that comes to the front instead. Only a launch without a PID goes by name alone.
         const pidOf=w=>w.contentPid??w.pid, running=new Set(windows.filter(named).map(pidOf))
-        const launchedBy=w=>!pid || w.pid===pid || w.contentPid===pid
+        // Windows itself owns the desktop and every folder window, whoever asks for one.
+        const shellPid=windows.find(w=>desktopClass.test(w.className??''))?.pid
+        const launchedBy=w=>!pid || w.pid===pid || w.contentPid===pid || hosted(w) || shellPid!==undefined && w.pid===shellPid && w.className==='CabinetWClass'
+        const loading=now()+(s.ms===undefined ? 25000 : s.ms)
+        // A loading screen offers nothing to press. A frameless start window does.
+        const usable=async w=>{
+          try { return (await run({op:'ui',window:w.window,scope:'window',limit:40})).results[0].controls.some(c=>['Button','Edit','Hyperlink','ListItem','TabItem','CheckBox'].includes(c.type) && c.enabled!==false && norm(titleOf(c))) }
+          catch { guard(); return false }
+        }
         let untitled // Since when only windows without a title are there. One can be a splash screen.
-        let strangers=[]
+        let strangers=[], waiting=now()+(s.ms??8000) // A loading screen of the app extends this.
         try {
-          found=await poll(async end=>{
+          found=await poll(async()=>{
+            const end=waiting
             const {results:[list],foreground}=await snapshot()
             const switched=w=>w.window===foreground && foreground!==before.foreground && (launchedBy(w) || running.has(pidOf(w)))
             const hits=matches(list)
             const added=hits.filter(w=>!windows.some(old=>old.window===w.window && old.pid===w.pid))
-            const own=added.filter(launchedBy), fresh=own.length ? own : added.filter(switched)
+            const own=added.filter(launchedBy), shown=own.length ? own : added.filter(switched)
+            const fresh=shown.some(w=>!w.bare) ? shown.filter(w=>!w.bare) : shown
             strangers=added.filter(w=>!fresh.includes(w))
+            if(fresh.length && fresh.every(w=>w.bare) && now()<loading && !await usable(fresh[0])) { waiting=Math.min(loading,Math.max(waiting,now()+8000)); return }
             if(fresh.length && !fresh.some(titled) && now()<Math.min(end-100,(untitled??=now())+2000)) return
             if(fresh.length) return uniqueWindow(fresh)
             if(hits.length===1 && switched(hits[0])) return hits[0]
             if(!list.some(w=>w.app || w.contentApp) && pid) return uniqueWindow(hits.filter(w=>w.pid===pid))
-          },s.ms??8000,'No matching window for '+s.app)
+            requireThat(now()<end,'No matching window for '+s.app)
+          },Math.max(s.ms??0,30000),'No matching window for '+s.app)
         } catch(e) {
           guard()
+          // An app that allows one instance keeps its old window. Nothing may act on that unasked.
+          const old=/^No matching window/.test(e.message) ? matches(windows) : []
+          const offer=strangers.length ? strangers : old
+          if(!offer.length || !/^No matching window/.test(e.message)) throw e
+          out.candidates=offer.slice(0,10).map(({window,pid,app,title})=>({window,pid,app,title}))
+          if(!strangers.length) throw Error(s.app+' was already running and opened no new window. Use {op:"open"} to work in the one it has.')
           // A launcher can hand over to a new process, but nothing here proves it. Let the caller choose.
-          if(!strangers.length || !/^No matching window/.test(e.message)) throw e
-          out.candidates=strangers.slice(0,10).map(({window,pid,app,title})=>({window,pid,app,title}))
           throw Error(e.message+' from the launched process '+pid+'. Another process opened one. Select it with a window step if it is the right one.')
+        }
+        // An updater or splash can close just as it gets the focus. The window that takes its place is the app.
+        relisted=async()=>{
+          const added=matches((await snapshot()).results[0]).filter(w=>titled(w) && !windows.some(old=>old.window===w.window && old.pid===w.pid))
+          return added.length===1 ? added[0] : undefined
         }
       }
     }
-    const focus=await run({op:'focus',window:found.window})
+    let focus
+    try { focus=await run({op:'focus',window:found.window}) }
+    catch(e) {
+      guard()
+      if(!relisted || !/did not switch focus|closed|gone|invalid window|no longer/i.test(e.message)) throw e
+      focus=await poll(async()=>{
+        const next=await relisted()
+        if(!next) return
+        found=next
+        try { return await run({op:'focus',window:found.window}) } catch(e) { guard(); if(!/did not switch focus|closed|gone|invalid window|no longer/i.test(e.message)) throw e }
+      },s.ms??12000,e.message)
+    }
     requireThat(focus.foreground===found.window,'Window focus failed')
     owner={...found,title:caption(found.title),scope:s.scope,pattern:s.pattern,opened:s.op!=='window'}
     out.window=owner.window
@@ -3308,6 +3478,33 @@ export async function executeMacro(controller, session, spec, options = {}) {
       }
     } finally { index=outer; out.stepsExecuted=count }
   }
+  // A caller can mean full pixels of the window rather than those of the smaller picture. Only a box
+  // that does not fit in the picture says so.
+  function clientZoom(zoom) {
+    const {width,height,area}=lastFull??(lastFrame?.internal ? undefined : lastFrame)??{}
+    if(!zoom || !(width>0 && area?.fw>width) || zoom[0]+zoom[2]<=width && zoom[1]+zoom[3]<=height || zoom[0]+zoom[2]>area.fw || zoom[1]+zoom[3]>area.fh) return zoom
+    const k=width/area.fw, x=Math.floor(zoom[0]*k), y=Math.floor(zoom[1]*k)
+    return [x,y,Math.min(width-x,Math.max(16,Math.ceil(zoom[2]*k))),Math.min(height-y,Math.max(16,Math.ceil(zoom[3]*k)))]
+  }
+  // Creative apps draw most of their window themselves. UIA then lists dozens of nameless buttons and
+  // none of the content, so their answer is a picture, unless the caller asked for rows. A dialog of
+  // the same app is small and has good rows.
+  async function answerWithPicture() {
+    if(!owner?.pid && !owner?.window || out.shot || out.windowClosed || out.stopped || resetPending || spec.returnUi===false || spec.delta!==undefined || filterRe || includeText || spec.verify?.length ||
+      vjit || blind() || locks.length || compiled.steps.some(s=>['assert','extract','ocr','findVisual','pageText','waitFor','windows','watch','shot'].includes(s.op))) return
+    // A list of windows named it before. An unknown window is no reason to list them all again.
+    if(!canvasClass.test(owner.className??windowClasses.get(owner.window)??'')) return
+    try {
+      const {results:[list],foreground}=await run({op:'windows',...(owner.pid && {pid:owner.pid})})
+      const w=Array.isArray(list) && list.find(w=>w.window===owner.window)
+      if(!w || w.popup || w.bare || foreground!==w.window || !canvasClass.test(w.className??'') || !(w.bounds?.w*w.bounds?.h>=700000)) return
+      await runBlock([{op:'shot',settle:true,settleMs:100,maxSettleMs:700,minChangeMs:compiled.steps.length ? 250 : 0}])
+      out.stepsExecuted--
+      return true
+    } catch(e) { popupError(e) } // Then the rows answer, as for any other window.
+    // The last input opened a dialog, and that is what the caller needs to see.
+    if(inputs) await enterPopup({op:'wait',ms:0})
+  }
   // One look at a window without a UI walk. Undefined means that it is gone.
   async function look(window) {
     const r=await send([{op:'state',window}])
@@ -3347,7 +3544,13 @@ export async function executeMacro(controller, session, spec, options = {}) {
       bindings.clear()
       ui=undefined
       dirty=false
-      await settle('dialog')
+      try { await settle('dialog') }
+      catch(e) {
+        // It is the dialog, even when its rows never hold still. A picture and keys still work there.
+        if(e.message!=='Unstable UI' || resetPending) throw e
+        ui=undefined
+        dirty=true
+      }
       delete parent.owner.opening
       unlist()
       delete out.popup
@@ -3363,6 +3566,58 @@ export async function executeMacro(controller, session, spec, options = {}) {
       popupError(e)
       return false
     }
+  }
+  // A menu that the app draws in a window of its own, without taking the focus from its main window.
+  const menuClass=/popup|menu|dropdown/i
+  const menuOf=(list,host)=>host && !webClass.test(host.className??'') ? list.find(w=>w.window!==host.window && w.pid===host.pid && w.bare && menuClass.test(w.className??'')) : undefined
+  // A named item that the window does not have can be in its open menu.
+  async function enterMenu(s,e) {
+    if(s.op!=='click' || !s.target || s.control || s.repeat || dispatched || blind() || resetPending || out.stopped || owner?.parent || !nativeApp(owner) ||
+      !/^Missing .*UIA target|unobstructed foreground client|^Client covered by window|^Point is outside/i.test(e.message)) return false
+    try {
+      const {results:[list],foreground}=await run({op:'windows',pid:owner.pid})
+      const menu=foreground===owner.window && menuOf(list,list.find(w=>w.window===owner.window))
+      if(!menu) return false
+      const parent={owner,bindings:new Map(bindings),ui,dirty,popup:out.popup}
+      const inside={window:menu.window,pid:menu.pid,title:caption(menu.title),className:menu.className,app:owner.app,contentApp:owner.contentApp,scope:'window',parent,acted:true}
+      const {foreground:front}=await run({op:'focus',window:menu.window})
+      if(front!==menu.window) return false
+      const view=await scan(inside,false)
+      if(!view.controls.some(c=>norm(titleOf(c)).startsWith(norm([s.target].flat()[0])))) {
+        out.hint='The open menu has: '+view.controls.map(c=>redactCodes(titleOf(c))).filter(t=>t && t!==inside.title).slice(0,25).join(' | ')
+        return false
+      }
+      owner=inside
+      bindings.clear()
+      ui=undefined
+      dirty=true
+      unlist()
+      out.window=owner.window
+      return true
+    } catch(err) { popupError(err); return false }
+  }
+  // The last input closed this window. A picture or a pause goes on in the window that the same app shows now.
+  async function nextWindow(s,e) {
+    // A choice in a menu often opens a dialog. A step that names its target may go on there.
+    const named=(s.target || s.name) && !framed(s) && followable(s) && menuClass.test(owner?.className??'')
+    if(!['shot','wait','waitStable'].includes(s.op) && !named || !lastInput || !owner?.pid || blind() || resetPending || out.stopped || !windowUnavailable.test(e.message)) return false
+    try {
+      const gone=owner.window, main=owner.parent?.owner.window
+      const next=await poll(async()=>{
+        const {results:[list],foreground}=await run({op:'windows',pid:owner.pid})
+        const front=list.find(w=>w.window===foreground && w.window!==gone && !w.popup)
+        // The dialog can take a moment. Until then the main window is still in front.
+        return (!named || front?.window!==main) && front
+      },named ? 700 : 1500,'',true) || (await run({op:'windows',pid:owner.pid})).results[0].find(w=>w.window===main && !w.popup)
+      if(!next) return false
+      owner={...next,title:caption(next.title),scope:'window'}
+      bindings.clear()
+      ui=undefined
+      dirty=false
+      out.window=owner.window
+      unlist()
+      return true
+    } catch(err) { popupError(err); return false }
   }
   // The popup closed after a key, click or choice in it. Return only when its window
   // is gone and the parent is enabled, in front and has no other popup.
@@ -3397,7 +3652,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
   }
   // Enter can close a popup before the helper has finished its own checks.
   async function press(action) {
-    const closes=norm(action.keys)==='alt+f4' || /^(enter|return|esc|escape)$/i.test(action.keys) && await mayClosePopup(action.keys)
+    const closes=/^(?:alt\+f4|ctrl\+(?:q|w|f4))$/.test(norm(action.keys)) || /^(enter|return|esc|escape)$/i.test(action.keys) && await mayClosePopup(action.keys)
     try {
       await run(action)
       closeRequested=closes
@@ -3406,15 +3661,20 @@ export async function executeMacro(controller, session, spec, options = {}) {
       if(!owner.parent || !e.response || noDispatch(e.response) || !enterKey.test(action.keys) || !windowUnavailable.test(e.message)) throw e
     }
   }
-  // Only a complete scan of a native window can establish that the provider
-  // exposes no editor. A focused row, even a system button, rules this out.
-  function chromeOnly() {
-    return nativeView(owner,ui) && !incomplete(ui) && !weak() && !privateRow(ui) &&
+  // Only a complete scan of a native window can establish that the focused editor
+  // is one that UI Automation never lists, such as a rename box in a tree. A focused
+  // button or input says that the keyboard is somewhere else.
+  // A desktop app with a web page in one of its panels, such as the store in Roblox Studio.
+  const embedded=()=>!!owner?.pid && !!ui && nativeApp(owner) && mode()==='web' && ui.controls.filter(c=>c.type!=='Document').length>=20
+  // Resolve says that its menu bar has the focus while its node graph takes the keys.
+  function unlistedEditor(canvas) {
+    if(embedded()) return !weak() && !incomplete(ui) && !/\b(?:sign[ -]?in|log[ -]?in|payment|checkout)\b/i.test(ui.title) &&
+      ui.controls.every(c=>!protectedValue(c) && !privateField(titleOf(c)) &&
+        (!c.focused || ['Window','Pane','Custom','Group','Tree','TreeItem','List','ListItem','Table','DataItem','TabItem','Document','ComboBox'].includes(c.type)))
+    return ['uia','vision'].includes(mode()) && !weak() && !incomplete(ui) && !privateRow(ui) &&
       !sensitiveField({name:ui.title}) && !/\b(?:sign[ -]?in|log[ -]?in|payment|checkout)\b/i.test(ui.title) &&
-      ui.controls.every(c=>
-        fresh(c) && !c.focused && !c.readOnly && !c.writable && !c.truncated && !privateRow(c) && !sensitiveField(c) &&
-        (captionRow(c) || c.type==='Button' && norm(c.name)==='close' ||
-          ['MenuBar','MenuItem','Button'].includes(c.type) && norm(c.name)==='system'))
+      ui.controls.every(c=>!privateRow(c) && !sensitiveField(c) &&
+        (!c.focused || ['Window','Pane','Custom','Group','Tree','TreeItem','List','ListItem','Table','DataItem',...canvas ? ['MenuBar','ToolBar'] : []].includes(c.type)))
   }
   // After a failure the rows near the failed step matter, not all of a dense window. Take the
   // focused control and the labels that the step or a check asked for, then rows that share a
@@ -3556,23 +3816,38 @@ export async function executeMacro(controller, session, spec, options = {}) {
     if(s.op==='ink') out.inkCompleted=0
     if(depended()) requireThat(!opaquePress(s),'A visual check cannot authorize an opaque press')
     if(s.op==='shot') {
-      const {x,y,w,h,png,zoom,max=png || zoom?undefined:1024,copyToClipboard}=s
+      const zoom=clientZoom(s.zoom), {x,y,w,h,png,max=png || zoom?undefined:canvasClass.test(owner.className??windowClasses.get(window)??'')?1920:1024,copyToClipboard}=s
       // The caller has a whole image of this view, so send only what changed since. A later step of
       // this macro could mean a place in the image that is still to come, so that one stays whole.
       const base=options.knownShot, auto=s.diff===undefined && !!base && !vjit && !zoom && !png && !copyToClipboard && x===undefined &&
         (s.crop??'client')==='client' && base.window===window && (base.pid==null || !owner.pid || base.pid===owner.pid) && base.style===shotStyle({...s,max}) &&
         !!steps && !trail.length && !steps.slice(index+1).some(t=>reactive(t) || pixel(t) && t.op!=='shot')
       const diff=auto ? 'auto' : s.diff
-      const calm=s.settle ? stillFor(s,'settleMs','maxSettleMs') : {}
+      const calm=s.settle ? stillFor(s.maxSettleMs===undefined && (s.settleMs??140)<1200 ? {...s,maxSettleMs:Math.max(1200,s.minChangeMs??0)} : s,'settleMs','maxSettleMs') : {}
       const owed=settleOwed
       settleOwed=ui=undefined
       dirty=false
-      const take=(whole=false)=>run({op:'shot',...(s.settle && {settle:true,...calm}),...(x===undefined ? {window,crop:s.crop??'client'} : {x,y,w,h}),...(zoom && {zoom}),
+      let bare=false
+      const take=(whole=bare)=>run({op:'shot',...(s.settle && !bare && {settle:true,...calm}),...(x===undefined ? {window,crop:s.crop??'client'} : {x,y,w,h}),...(zoom && !bare && {zoom}),
         ...(max && {max}),...(png && {png}),...(copyToClipboard && {copyToClipboard}),...(s.grid && {grid:true}),...(s.marks && {marks:true}),...(s.som && {som:true}),...(s.quality && {quality:s.quality}),
         ...(diff!==undefined && diff!==false && !whole && {diff,...(s.diffPad!==undefined && {diffPad:s.diffPad})})})
       let r
       try { r=await take() }
-      catch(e) { guard(); if(!owed || resetPending || e.code==='DISPLAY_RESET') throw e }
+      catch(e) {
+        guard()
+        if(resetPending || e.code==='DISPLAY_RESET') throw e
+        // A menu, tooltip or notice over the window spoils a comparison, but not a picture. Send the picture.
+        if(!png && !copyToClipboard && !blind() && /changed during settle/i.test(e.message)) {
+          // A dialog came up. If it was only passing by, the window is back in a moment.
+          await delay(400,undefined,{signal})
+          bare=true
+          r=await take()
+        } else if(!png && !copyToClipboard && !blind() && /covered during settle|needs an unobstructed foreground|^Zoom needs a delivered|^Zoom is outside/i.test(e.message)) {
+          bare=true
+          r=await take()
+          if(zoom) out.hint='Zoom was not possible yet, so this is the whole window. Its frame can be zoomed.'
+        } else if(!owed) throw e
+      }
       // The picture stands in for the check after the last input only if this very window was in
       // front, uncovered and at rest. Otherwise that check is still due, and it finds a popup.
       if(owed) {
@@ -3670,11 +3945,11 @@ export async function executeMacro(controller, session, spec, options = {}) {
       if(s.op==='reflex') return reflex(s,action)
       if(s.op==='click') {
         requireThat(inFrame({points:[[s.x,s.y]]},imageOf(s.frame)),'Click leaves the frame')
-        const guarded=await guardFrame(s.frame)
+        const guarded=await guardFrame(s.frame,!blind())
         if(blind()) {
           await clearPlaces(s.frame,[[s.x,s.y]],{anchor:anchors[index]})
           action.requireActive=true
-        } else if(guarded) await confirmPoint(s.frame,s.y)
+        } else if(guarded) await confirmPoint(s.frame,s.y,{blank:!locks.length || guarded==='echo'})
       }
       const result=await send([action])
       if(s.op==='activate' && (result.needsForeground || result.results?.[0]?.activated===false)) {
@@ -3747,7 +4022,24 @@ export async function executeMacro(controller, session, spec, options = {}) {
     if(s.op==='filePick' && !s.trigger && owner.pid) return filePick(s)
     const localProof=depended() && s.op==='assert' && !usesVisual(s)
     if(localProof) await scan()
-    else if(!ui || dirty || weak() && !suggests(s)) await scan(owner,true,false,deadline,!dirty && suggests(s))
+    else if(ui && plain(s) && grouped===false && plain(steps?.[index-1]) && lastInput===steps[index-1] && !locks.length && !blind() && !trail.length) {
+      // Spelled out key by key: the window was just checked, and the helper checks its focus for every key.
+      dirty=true
+      await run({op:'key',window,keys:s.keys})
+      return
+    }
+    else if(!ui || dirty || weak() && !suggests(s)) {
+      try { await scan(owner,true,false,deadline,!dirty && suggests(s)) }
+      catch(e) {
+        // Some windows never hold their rows still. A shortcut needs only the window itself, which the helper checks.
+        if(e.message!=='Unstable UI' || s.op!=='key' || s.target || s.control || s.hold || enterKey.test(s.keys) || destructiveKey(s.keys) || locks.length || blind() || depended() || resetPending) throw e
+        guard()
+        dirty=true
+        await press({op:'key',window,keys:s.keys})
+        if(changesDocument(s.keys)) owner.title=undefined
+        return
+      }
+    }
     if(s.op==='fillForm') return fillForm(s)
     if(s.op==='navigate') return navigate(s)
 
@@ -3788,14 +4080,30 @@ export async function executeMacro(controller, session, spec, options = {}) {
     if(insertion(s)) {
       const targeted=s.target || s.control
       const focused=ui.controls.filter(c=>c.focused && enabled(c) && editable(c,owner))
-      const c=targeted ? await choose({...s,exact:true},false) : focused.length===1 && focused[0]
-      if(!c && !targeted && s.op==='type' && !blind() && !depended() && !commitBlocked() && chromeOnly() &&
-         redactCard('text',s.text)===s.text && !privateValues.has(s.text)) {
+      const c=targeted ? await choose({...s,exact:true},{allowScroll:false}) : focused.length===1 && focused[0]
+      // A key can open a small window a moment later, and the text is meant for that one.
+      if(!targeted && !focused.length && !blind() && s.op==='type' && lastInput?.op==='key' && !/^(?:f2|ctrl\+a|tab|enter|return)$/i.test(lastInput.keys??'') && !resetPending && await enterPopup(s)) return step(s,steps,grouped,after)
+      const pasted=s.op==='paste' && canvasClass.test(owner.className??windowClasses.get(window)??'') ? s.text??s.value : undefined
+      if(!c && !targeted && (s.op==='type' || pasted) && !blind() && !depended() && (!commitBlocked() || locks.every(l=>l.embedded)) && unlistedEditor(pasted!==undefined) &&
+         redactCard('text',pasted??s.text)===(pasted??s.text) && !privateValues.has(pasted??s.text)) {
         disqualify('The focused input has no UIA editor')
         const lock=hold('noEditor')
+        lock.imprint=imprint(pasted??s.text)
+        // A canvas takes a paste without any box, such as nodes in an editor of effects.
+        if(pasted) Object.assign(lock,{embedded:true,web:false})
+        else if(embedded()) Object.assign(lock,{embedded:true,web:false,look:lookprint(s.text),...(s.text.trim().length>=6 && {short:lookprint(s.text.trim().slice(0,-1))})})
+        lock.frame=lastFrame?.frame??0
         wrote.push({lock})
         dirty=true
-        try { await run({op:'text',window,text:s.text}) }
+        try {
+          if(pasted) await run({op:'pasteText',window,text:pasted})
+          else if(lock.embedded) await run({op:'mark',window})
+          if(!pasted) await run({op:'text',window,text:s.text})
+          if(lock.embedded && !pasted) {
+            const seen=(await run({op:'watch',output:'regions',ms:800,settle:120})).results?.[0], from=seen?.bounds, box=seen?.box
+            if(from && box) lock.spots=(seen.regions??[]).filter(r=>r.w>=8 && r.h>=8 && r.h<=80 && r.w<=800).slice(0,6).map(r=>({x:r.x-box.x+from.x,y:r.y-box.y+from.y,w:r.w,h:r.h}))
+          }
+        }
         catch(e) {
           if(e.response && noDispatch(e.response)) locks=locks.filter(l=>l!==lock)
           throw e
@@ -3818,6 +4126,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       else if(s.value!==undefined) await run({op:'pasteText',...target,text:s.value})
       else await run({op:'key',...target,keys:s.keys})
       // Only literal text can be compared with the field afterwards.
+      if(lock.web && text!==undefined && !privateValues.has(text) && !protectedValue(c) && !privateField(titleOf(c)) && redactCard('text',text)===text) lock.imprint=imprint(text)
       if(text!==undefined && !lock.web) typed={lock,c,text,before:c.valueCut || c.truncated ? undefined : c.value}
       return
     }
@@ -3833,8 +4142,9 @@ export async function executeMacro(controller, session, spec, options = {}) {
       return
     }
     if(s.visual && (isCommitText(s.target) || isCommitText(s.visual) || commitBlocked())) throw Error('Commit requires an exact UIA label')
-    let c=await choose(s)
-    if(!c) return s.visual ? visualClick(s) : s.visualFallback && unlisted(s) ? visualFallback(s) : false
+    let c=await choose(s,{auto:true})
+    if(c===bySight) return visualFallback(s)
+    if(!c) return s.visual ? visualClick(s) : false
     const pressControl=['click','toggle','key'].includes(s.op)
     if(pressControl && depended())
       requireThat(!c.truncated && hasLabel(c.name),'A visual check cannot authorize an opaque press')
@@ -3891,7 +4201,21 @@ export async function executeMacro(controller, session, spec, options = {}) {
     for(index=0;index<steps.length;index++) {
       const s=steps[index], next=steps[index+1]??after, first=index, seen=lastFrame, whole=lastFull
       const began=inputs
+      // Enter can press the button of a last dialog, such as the one that asks about saving.
+      const closing=closeRequested || index>0 && lastInput?.op==='key' && enterKey.test(lastInput.keys)
       if(!trail.length) inputsAt=began
+      if(out.windowClosed) {
+        if(['wait','waitStable','shot'].includes(s.op)) { out.stepsExecuted++; continue }
+        if(switchesOwner(s)) delete out.windowClosed
+      }
+      if(s.op==='windows') {
+        const pid=s.pid??spec.pid
+        const r=await run({op:'windows',...(pid && {pid})})
+        out.windows=r.results[0]
+        out.foreground=r.foreground
+        out.stepsExecuted++
+        continue
+      }
       lastLeaf=s
       dispatched=false
       if(s.op!=='assert' || s.when || s.repeat) sight.clear()
@@ -3899,7 +4223,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       unlist()
       // Pixels of a frame of this window never continue in a popup. So a burst of strokes needs
       // no list. The last one takes a fresh list if a step comes next that could.
-      follows=!blind() && mayFollow(next)
+      more=!blind() && mayFollow(next); follows=more || !blind() && !next && ['click','key','select'].includes(s.op)
       closeRequested=false
       if(s.when || s.repeat) {
         requireThat(owner,'A guarded step needs an existing window')
@@ -3928,18 +4252,41 @@ export async function executeMacro(controller, session, spec, options = {}) {
           try { done=await step(current,s.repeat?undefined:steps,false,next) }
           catch(e) {
             if(blind() || e.drawPacket || s.mark || picks(s) || s.op==='ink' || e.visualCheck || e.inside || e.halted || reactive(s) && inputs>began) throw e
+            // The step before could close this window, and it did.
+            if(closing && ['wait','waitStable','shot'].includes(s.op) && !dispatched && !resetPending && windowUnavailable.test(e.message) && !await nextWindow(s,e)) {
+              invalidate()
+              out.windowClosed=true
+              dirty=false
+              out.stepsExecuted++
+              break
+            }
             // Nothing was sent. The step may belong to a popup, or to its parent again.
-            const moved=!dispatched && !s.repeat && (await leavePopup(e) || await enterPopup(s))
-            if(!moved) {
+            // A picture or a pause sends nothing, so it may follow the app into a dialog that it did not open.
+            if(['shot','wait','waitStable'].includes(s.op) && owner && out.popup) owner.opening??={}
+            const moved=!dispatched && !s.repeat && (await leavePopup(e) || await enterPopup(s) || await enterMenu(s,e) || await nextWindow(s,e))
+            if(!moved && s.op==='wait' && !dispatched && !resetPending && focusTransition.test(e.message)) {
+              // A dialog that comes and goes while an app loads is what the pause is for.
+              await delay(Math.min(s.ms,Math.max(1,deadline-now())),undefined,{signal})
+              delete out.popup
+              dirty=true
+              out.stepsExecuted++
+              break
+            }
+            if(!moved && s.op==='waitStable' && !dispatched && !resetPending && !done && /changed during settle/i.test(e.message)) {
+              await delay(Math.min(800,Math.max(1,deadline-now())),undefined,{signal})
+              delete out.popup
+              dirty=true
+              done=await step(current,undefined,false,next)
+            } else if(!moved) {
               if(dismissals>=2 || !spec.dismiss || !['click','fill','toggle','hover'].includes(s.op) ||
                 !(/^Missing .*UIA target/.test(e.message) || /covered/i.test(e.message) && e.response && noDispatch(e.response))) throw e
-              const dismiss=await choose({op:'click',target:spec.dismiss,optional:true,exact:true},false)
+              const dismiss=await choose({op:'click',target:spec.dismiss,optional:true,exact:true},{allowScroll:false})
               if(!dismiss || isCommitText(dismiss.name)) throw e
               dismissals++
               await clickBatch(owner,dismiss)
               await settle('click')
             }
-            if(!moved || s.op!=='wait') done=await step(current,moved?steps:undefined,false,next)
+            if(!moved ? s.op!=='waitStable' : s.op!=='wait') done=await step(current,moved?steps:undefined,false,next)
           }
           if(reactive(s)) break // The steps inside have counted and settled on their own.
           if(dispatched) lastInput=steps[index]
@@ -3967,12 +4314,20 @@ export async function executeMacro(controller, session, spec, options = {}) {
       // A shot that settles waits for the same change in pixels, much sooner than a UIA walk.
       const settles=following?.op==='shot' && following.settle && following.x===undefined && !following.when && !following.repeat && !typed
       settleOwed=dirty && settles
-      if(dirty && !settles && !switchesOwner(following) && !['waitFor','wait','waitStable'].includes(following?.op) && !(following?.op==='filePick' && !following.trigger)) {
+      const spelling=plain(s) && plain(following) && !locks.length && !blind() && !trail.length
+      if(dirty && !settles && !spelling && !switchesOwner(following) && !['waitFor','wait','waitStable'].includes(following?.op) && !(following?.op==='filePick' && !following.trigger)) {
         try { await settle(s.op==='fill' && !s.enter?'type':'click') }
         catch(e) {
           guard()
-          if(!blind() && (await leavePopup(e) || await enterPopup(following))) continue
-          if(following || !closeRequested || resetPending || !windowUnavailable.test(e.message)) throw e
+          // The last step may open a dialog too. Then the caller gets the rows of that dialog.
+          if(!blind() && (await leavePopup(e) || await enterPopup(following??(focusTransition.test(e.message) && {op:'wait',ms:0})) || following && await nextWindow(following,e))) continue
+          // A menu closes on every choice in it.
+          if(following || !closeRequested && !(inputs>began && s.op==='click' && (!s.button || s.button==='left') && menuClass.test(owner.className??'')) || resetPending || !windowUnavailable.test(e.message)) {
+            // The next step looks for itself when it needs rows. Something written needs them now.
+            if(e.message!=='Unstable UI' || resetPending || locks.length || blind()) throw e
+            ui=undefined
+            continue
+          }
           invalidate()
           out.windowClosed=true
           dirty=false
@@ -4127,20 +4482,35 @@ export async function executeMacro(controller, session, spec, options = {}) {
     const timeout=spec.ms??60000
     deadline=start+timeout
     signal=AbortSignal.any([AbortSignal.timeout(timeout),options.signal].filter(Boolean))
+    const listingOnly=steps.length && steps.every(s=>s.op==='windows') && !spec.verify?.length && !replays
     const initialWindow=spec.window??(pixel(steps[0]) ? steps[0].window : undefined)
-    if((!switchesOwner(steps[0]) || steps[0]?.when) && initialWindow) owner={window:initialWindow,pid:spec.pid,pattern:spec.titlePattern && pattern}
+    if(listingOnly) owner=undefined
+    else if((!switchesOwner(steps[0]) || steps[0]?.when) && initialWindow) owner={window:initialWindow,pid:spec.pid,pattern:spec.titlePattern && pattern}
     else if(!switchesOwner(steps[0]) || steps[0]?.when) {
       const r=await run({op:'windows',...(spec.pid?{pid:spec.pid}:{})})
       const windows=r.results[0]
       // Native lists can also identify a blocking popup on its owner's row.
       const popups=new Set(windows.map(w=>w.popup?.window).filter(Boolean))
-      const rows=windows.filter(w=>(!spec.pid || w.pid===spec.pid && !w.popup && !popups.has(w.window)) && titleMatches(pattern,w))
+      let rows=windows.filter(w=>(!spec.pid || w.pid===spec.pid && !w.popup && !popups.has(w.window)) && titleMatches(pattern,w))
+      const app=spec.titlePattern?.replace(/^\^|\$$/g,'')
+      // Spotify titles its window with the song. An app's exact name finds it when no title has it.
+      const byApp=!rows.length && !spec.pid && !!app
+      if(byApp) rows=windows.filter(w=>!popups.has(w.window) && processName(w)===canonical(app))
       const prior=sessionOwners.get(controller)
       const preferred=spec.pid && prior && prior.session===session && prior.pid===spec.pid && rows.find(w=>w.window===prior.window)
-      const found=spec.pid || spec.titlePattern ? preferred || uniqueWindow(rows) : rows.find(w=>w.window===r.foreground)
-      requireThat(found,'No matching window')
-      owner={...found,title:caption(found.title),pattern:spec.titlePattern && pattern}
-      if(!steps[0]?.background) {
+      let found=spec.pid || spec.titlePattern ? preferred || uniqueWindow(rows) : rows.find(w=>w.window===r.foreground)
+      // An open menu is what a look is about, and its rows have their own IDs.
+      const menu=!spec.pid && !spec.titlePattern && menuOf(windows,found), id=steps[0]?.control
+      if(menu && (!steps.length || id && options.seenControl?.(menu.window,id) && !options.seenControl(found.window,id))) found=menu
+      // Enumeration omits some untitled shell surfaces. Inspect only the
+      // still-active HWND, without bringing a stale foreground window back.
+      if(!found && !steps.length && !spec.pid && !spec.titlePattern && r.foreground) {
+        const {foreground,results:[st]}=await run({op:'state',window:r.foreground})
+        if(foreground===r.foreground && st.window===foreground && st.active) found={...st,title:st.title??''}
+      }
+      requireThat(found,'No matching window. Try '+JSON.stringify({op:'open',app:/^[a-z0-9_][a-z0-9_. +()-]{0,119}$/i.test(app??'')?app:'Installed app name'}))
+      owner={...found,title:caption(found.title),pattern:spec.titlePattern && !byApp && pattern}
+      if((steps.length || spec.pid || spec.titlePattern) && !steps[0]?.background && found!==menu) {
         const focus=await run({op:'focus',window:owner.window})
         requireThat(focus.foreground===owner.window,'Window focus failed')
       }
@@ -4152,7 +4522,18 @@ export async function executeMacro(controller, session, spec, options = {}) {
       const bound=walk(steps.slice(0,boundary<0?steps.length:boundary)).some(s=>s.control && !pixel(s) || s.op==='reflex' && Number.isInteger(s.target) || checksOf(s).some(v=>v.control)) ||
         boundary<0 && spec.verify?.some(v=>v.control)
       if(replays || initialWindow && (owner.pattern || bound || (owner.pid && pixel(steps[0])) || (steps[0]?.op==='shot' && steps[0].x===undefined) || (dialog && !owner.pid)))
-        await checkInitialOwner(owner,dialog || steps[0]?.background===true)
+        try { await checkInitialOwner(owner,dialog || steps[0]?.background===true) }
+        catch(e) {
+          guard()
+          // Only a look was asked for. Then the dialog in front of that window is what there is to see.
+          const p=out.popup
+          if(!p || p.pid!==undefined && owner.pid!==undefined && p.pid!==owner.pid || replays || !steps.every(s=>s.op==='shot' && !s.zoom && s.x===undefined) || spec.verify?.length) throw e
+          owner={window:p.window,pid:p.pid??owner.pid,title:caption(p.title),className:p.className,scope:'window'}
+          out.window=owner.window
+          delete out.popup
+          await checkInitialOwner(owner)
+          out.hint='A dialog of that window is open. This is the dialog.'
+        }
       if(replays) steps=compiled.steps=[...await recall(),...steps]
       await bindControls(steps,0)
     }
@@ -4161,20 +4542,33 @@ export async function executeMacro(controller, session, spec, options = {}) {
     guardedBlocks+=Number(!!recalled)
     await runBlock(steps)
     index=undefined
+    const pictured=await answerWithPicture()
+    index=undefined
     sight.clear()
     // Like an assert, checks without a picture end the doubt that a visual one left behind.
     const proof=!!spec.verify?.length && !spec.verify.some(v=>v.type==='visual') && depended()
     if(out.windowClosed) requireThat(!spec.verify?.length,'Cannot verify UI on a closed window')
     else if(spec.verify?.length) { if(proof || !ui || dirty || weak()) await scan() }
-    else if((!ui || dirty) && !(steps.length && pixel(reactive(steps.at(-1)) ? lastLeaf : steps.at(-1)))) {
+    else if(!pictured && !listingOnly && (!ui || dirty) && !(steps.length && pixel(reactive(steps.at(-1)) ? lastLeaf : steps.at(-1)))) {
       try { await scan(owner,true,false,deadline,!steps.length && !filterRe) }
-      catch(e) { popupError(e); if(steps.length || e.message!=='Unstable UI') throw e }
+      catch(e) {
+        popupError(e)
+        if(e.message!=='Unstable UI') throw e
+        out.hint=restless
+      }
     }
     await verify(spec.verify??[])
     if(proof && !weak()) clearDoubt()
     // A filter asks for rows, also after a pixel step that needed none itself.
-    if(owner && !out.windowClosed && spec.returnUi!==false && (!steps.length || filterRe || ui?.brief)) await inspect()
-    requireThat(ui || steps.length || !owner,'Unstable UI')
+    if(owner && !pictured && !out.windowClosed && spec.returnUi!==false && (!steps.length || filterRe || ui?.brief)) await inspect()
+    if(!ui && out.hint===restless && !steps.length && !filterRe && !resetPending) {
+      try { await runBlock([{op:'shot'}]) }
+      catch(e) { guard(); throw Error('Unstable UI') }
+      finally { index=undefined }
+      out.stepsExecuted--
+    }
+    else if(ui && !steps.length && out.hint===restless) delete out.hint
+    requireThat(ui || pictured || out.shot || steps.length || !owner,'Unstable UI')
     guard()
     if(!locks.length && spec.verify?.length) for(const args of aliases) await cacheCall('recordAlias',...args)
     if(evidence.length) Object.defineProperty(out,'evidence',{value:evidence})
@@ -4241,12 +4635,22 @@ export async function executeMacro(controller, session, spec, options = {}) {
           out.error=out.error.replace(/\.?$/,'. ')+spec.window+' is a process ID. Send "pid":'+spec.window+' instead of "window".'
       } catch { /* Preserve the original failure. */ }
     }
+    if(/^Window (?:disabled|identity or focus changed|focus failed)/.test(e.message) && owner?.window && !out.stopped && !resetPending && !signal?.aborted) {
+      try {
+        const {results:[st]}=checked(await send([{op:'state',window:owner.window}],true),1), by=st.blocker
+        if(st.window===owner.window && by?.window) {
+          out.candidates=[{window:by.window,pid:by.pid,title:caption(by.title)}]
+          out.hint='Window '+by.window+' of another process lies over this one and blocks it. Take a shot of it with "window":'+by.window+', then close it or decide there.'
+        }
+      } catch { /* Preserve the original failure. */ }
+    }
     if(!out.stopped && !resetPending && (dirty || !ui || ui.brief) && owner && index!=null && !pixel(fault?.step??compiled.steps[index])) {
       try { await scan(owner,false) } catch { /* Preserve the original failure. */ }
     }
   } finally {
     // What a visual check decided in one window can also have led into this one.
     if(visualDepended && owner && !doubtOf(owner)) addDoubt(owner)
+    if(owner?.pid) Object.defineProperty(out,'ownerPid',{value:owner.pid})
     if(out.windowClosed || out.stopped || out.displayReset) sessionOwners.delete(controller)
     else if(owner?.pid && (out.ok || ui)) sessionOwners.set(controller,{session,window:owner.window,pid:owner.pid})
     reader?.close?.()
@@ -4266,6 +4670,8 @@ export async function executeMacro(controller, session, spec, options = {}) {
       out.title=owner.title??''
     }
     out.elapsedMs=Math.round(now()-start)
+    // Rows speak for themselves. Say how input went in, and that a window has nothing to read.
+    if(lastMode==='vision' || used.vision || lastMode && Object.values(used).some(Boolean)) out.via={window:lastMode??'unread',...Object.fromEntries(Object.entries(used).filter(([,n])=>n))}
     if(ui) {
       out.title=ui.title
       out.scope=ui.pruned && ui.scope || scopeOf()
@@ -4566,6 +4972,7 @@ async function executeWebMacro(session,spec,options={}) {
   // ---- targets
   const writable=c=>field(c,{}) && !c.readOnly && c.writable!==false
   function pick(s,rows=view.controls) {
+    s=rowSelector(s,rows)
     if(s.control) return rows.filter(c=>c.control===s.control).map(c=>({c,score:score(c,{...s,role:undefined},fresh,{})})).filter(r=>r.score>=0.6)
     if(s.role) rows=rows.filter(c=>matchesRole(c,s) || norm(c.role)===norm(s.role))
     const named=s.op==='fill' && rows.filter(c=>norm(titleOf(c))===norm(s.target) && field(c,{}))
@@ -5098,7 +5505,7 @@ async function executeWebMacro(session,spec,options={}) {
       const {docGen,delta}=view
       // Chrome has left out what did not change. Otherwise compare with what the caller has.
       const due=sinceLast(entry.rows,out,{key:'cdp '+docGen,how:how(),present:delta || view.cut ? undefined : new Set(view.controls.map(c=>c.control)),
-        all:[...rowOf.values()],top:new Set(rows.filter(top).map(c=>rowOf.get(c))),delta},news && !delta && spec.fresh!==true)
+        all:[...rowOf.values()],top:new Set(rows.filter(top).map(c=>rowOf.get(c))),delta},!delta && rowDelta(spec))
       if(delta) {
         out.unchanged=delta.unchanged
         if(delta.removed) out.removed=delta.removed
@@ -5240,6 +5647,11 @@ function fitRows(rows,offscreen=Infinity) {
     .filter(({r})=>!r.c.offscreen || ++hidden<=offscreen).slice(0,250).map(({r})=>r))
   return rows.filter(r=>kept.has(r))
 }
+export function rowDelta(spec) {
+  if(spec.fresh || spec.delta===false) return false
+  if(spec.delta===true) return true
+  return spec.steps?.length ? 'auto' : false
+}
 /** Leave out the rows that the caller already has, and remember the ones that it gets now. seen is a
  * Map of the session. Targets and checks have used every row by now, so this only shortens the answer.
  * all has every row that could be listed, also those that did not fit into result.controls, and top
@@ -5256,7 +5668,9 @@ export function sinceLast(seen,result,{key,how,present,all=result.controls,top,o
     const id=c.control??name+n, print=JSON.stringify(row), was=old?.rows.get(id)
     return {c,id,print,was,top:top?.has(c),news:was===undefined ? 'new' : was!==print && 'changed'}
   })
-  const compared=wanted && known && result.ok
+  // For an automatic delta, a majority change in either direction merits a full list.
+  const compared=wanted && known && result.ok && (wanted!=='auto' ||
+    old.complete && rows.filter(r=>!r.news).length*2>=Math.max(rows.length,old.rows.size))
   if(compared) result.controls=fitRows(rows.filter(r=>r.news || r.c.focused),offscreen).map(r=>r.c)
   // A failure lists only some rows, and a cut view misses some. The others are still with the caller.
   const whole=result.ok && !!present, afresh=result.ok && !known && !delta
@@ -5273,7 +5687,7 @@ export function sinceLast(seen,result,{key,how,present,all=result.controls,top,o
   const gone=known && !whole ? (old.gone??0)+(delta?.removed??0) : 0
   seen.delete(key)
   // A failure that lists only some rows is nothing to go on from. The next look is still the first one.
-  seen.set(key,{how:known || result.ok || rows.every(r=>listed.has(r.c)) ? how : undefined,rows:next,gone})
+  seen.set(key,{complete:!!result.ok && !result.partial,how:known || result.ok || rows.every(r=>listed.has(r.c)) ? how : undefined,rows:next,gone})
   if(seen.size>16) seen.delete(seen.keys().next().value)
   if(compared) {
     result.unchanged=rows.filter(r=>!r.news && !listed.has(r.c)).length
@@ -5287,7 +5701,7 @@ export function formatDenseMacroResult(result) {
   const quote=x=>escape(JSON.stringify(String(x??'')))
   const rows=(result.total!=null ? result.controls??[] : pairText(result.controls??[])).filter(c=>!secret(c)).slice(0,250)
   const number=x=>Number.isSafeInteger(x)?x:0
-  const header=[result.backend==='cdp' ? '@web' : '@w'+number(result.window),quote(result.title),['window','panel'].includes(result.scope)?result.scope:'page',
+  const header=[result.backend==='cdp' ? '@web' : result.windows && !result.window ? '@windows' : '@w'+number(result.window),quote(result.title),['window','panel'].includes(result.scope)?result.scope:'page',
     'rows='+rows.length+'/'+number(result.total??result.controls?.length)]
   for(const k of ['unchanged','removed']) if(Number.isSafeInteger(result[k])) header.push(k+'='+result[k])
   if(result.partial) header.push('partial')
@@ -5319,12 +5733,15 @@ export function formatDenseMacroResult(result) {
     const {x,y}=markCenter(mark)
     lines.push('@mark '+number(mark.id)+' '+quote(redactCard('label',mark.label??mark.kind))+' '+number(x)+','+number(y))
   }
-  for(const k of ['url','instruction','hint','code','phase','completed','unknownThrough','attempted','uncertain','browserCleanup','displayReset','windowClosed','popup','png','clipboardCopied',
+  for(const k of ['windows','foreground','url','instruction','hint','code','phase','completed','unknownThrough','attempted','uncertain','browserCleanup','displayReset','windowClosed','popup','png','clipboardCopied',
     'inkCompleted','unverified','jitHit','jit','vjit','blocks','waitStable','scroll','watch','ocr','activate','reflex','findVisual','visual','pageText','text','tabs','tab','dialogs','popups','candidates','errors','failedChecks','remaining','localSteps']) {
     if(result[k]!=null && (!Array.isArray(result[k]) || result[k].length)) lines.push(k+' '+escape(JSON.stringify(result[k])))
   }
+  if(result.via) lines.push('via '+Object.entries(result.via).map(([k,v])=>k+'='+v).join(' '))
   for(const b of result.bound??[]) lines.push('~ '+number(b.step)+' '+quote(b.requested)+' '+quote(b.actual)+(b.source?' source='+quote(b.source):''))
   const codes=new Map(Object.entries({Text:'t',Edit:'e',Button:'b',ComboBox:'o',CheckBox:'c',RadioButton:'r',Hyperlink:'l',Link:'l'}))
+  const example=rows.find(c=>c.control && c.type!=='Text')
+  if(example) lines.push('First number is control ID. For row '+number(example.control)+' use {"op":"click","control":'+number(example.control)+'}')
   for(const c of rows) {
     const code=codes.get(c.type)??'?'
     const flags=(c.offscreen?'^':'')+(c.disabled || c.enabled===false?'-':'')+(c.readOnly?'!':'')+

@@ -85,7 +85,7 @@ This title has three branches (text with a glow, a drifting haze and a plate) th
 
 Types and inputs differ between versions. To get the exact names, select a node of that kind, press Ctrl+C and read the clipboard as text. Copy the names from there. A misspelt input is dropped without a message. Leave out `MediaIn1` and `MediaOut1`, since the page has its own.
 
-Put the text on the clipboard in PowerShell. (`paste` with `text` is only for text editors, and the Nodes pane is none.)
+A short graph goes straight in with `{"op":"paste","text":"{ Tools = ordered() {…} }"}` after a click on an empty spot of the Nodes pane. For a long one, put the text on the clipboard in PowerShell.
 
 ```powershell
 Get-Content -Raw .\graph.setting | Set-Clipboard

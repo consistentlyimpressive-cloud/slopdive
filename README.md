@@ -64,6 +64,14 @@ Measured live back-to-back on the exact same maximized `3440×1440` studio windo
 | **Full-frame WinRT OCR (unchanged repeat)** | `99.2 ms` | `26.0 ms` | **`21.8 ms`** | **4.5× faster** |
 | **Panel OCR (`420×900` inspector)** | `13.4 ms` | `6.4 ms` | **`6.2 ms`** | **2.2× faster** |
 
+### New on `main` since `v6.3.0`
+
+- **More Windows apps work by name.** SlopDive now reads and clicks inside Store apps, Settings, and newer Windows apps such as Paint and File Explorer. `open` finds Store apps by their display name.
+- **Typing goes where it should.** Rich web editors (such as Discord's message box) and text boxes on a canvas now accept real typing.
+- **Follows the app.** Macros continue into menus and dialogs, including in apps whose control list keeps changing. A window that closes after a close shortcut is reported as closed, not as an error.
+- **One mode per window.** Each result can say how the window was read (`via window=uia`, `web` or `vision`). Windows with nothing to read automatically fall back to finding text on screen.
+- **Clearer dead ends.** If another app's dialog, such as a sign-in prompt, blocks a window, SlopDive names it and leaves the decision to the assistant.
+
 ### What's New in `v6.3.0` ("Adaptive Precision & Zero-Waste Context")
 
 - **Native apps with limited UI Automation** support pixel `hover` and `scroll` with `frame,x,y` and unverified `type` in focused inputs. SlopDive recognizes dialogs that close after success, skips caption rows and protected values during `visualFallback`, keeps SoM badges clear of sidebar labels where possible, and reports `ClipCursor` bounds when they block a move.

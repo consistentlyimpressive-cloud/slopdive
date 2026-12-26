@@ -15,7 +15,7 @@ namespace Slop
         // An auto-hidden taskbar leaves a narrow activation edge inside maximized
         // or edge-snapped clients (including windows overhanging slightly onto an
         // adjacent monitor). Exclude those <= 4 px edges from capture and frame
-        // mapping. Never whitelist an expanded taskbar in occlusion or input checks.
+        // mapping. An expanded taskbar never counts as part of a click.
         const int ActivationEdge=4;
         internal static Rectangle TrimEdge(Rectangle client,Rectangle screen,Rectangle bar)
         {
@@ -66,6 +66,17 @@ namespace Slop
                     client=trimmed;
             }
             return client;
+        }
+
+        [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr h);
+        // A maximized app that draws its own frame reaches a few pixels past the screen or under the
+        // taskbar. Nobody sees those, and no picture of them can ever be whole.
+        internal static Rectangle TrimMaximized(Rectangle client,Rectangle work)
+        {
+            const int overhang=16;
+            var seen=Rectangle.Intersect(client,work);
+            return seen.Width>0 && seen.Height>0 && seen.Left-client.Left<=overhang && seen.Top-client.Top<=overhang &&
+                client.Right-seen.Right<=overhang && client.Bottom-seen.Bottom<=overhang ? seen : client;
         }
 
         static Rectangle VisibleClient(Rectangle client)

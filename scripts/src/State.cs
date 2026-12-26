@@ -43,9 +43,26 @@ namespace Slop
                 return new {window=host.ToInt64(),pid=target.Pid,active=active,enabled=enabled,
                     minimized=minimized,title=title,popup=popup==IntPtr.Zero ? null : DialogInfo(popup)};
             }
+            var blocker=enabled || popup!=IntPtr.Zero ? IntPtr.Zero : Blocker(host);
+            if(blocker!=IntPtr.Zero)
+                return new {window=host.ToInt64(),pid=target.Pid,active=active,enabled=enabled,
+                    minimized=minimized,bounds=minimized ? null : Box(Bounds(host)),blocker=DialogInfo(blocker)};
             return new {window=host.ToInt64(),pid=target.Pid,active=active,enabled=enabled,
                 minimized=minimized,bounds=minimized ? null : Box(Bounds(host)),
                 popup=popup==IntPtr.Zero ? null : DialogInfo(popup)};
+        }
+
+        // Another process can put its dialog over an app, such as a sign-in. That is no popup of the app, so
+        // no step ever moves there on its own. It is only named.
+        static IntPtr Blocker(IntPtr host)
+        {
+            var found=IntPtr.Zero;
+            EnumWindows(delegate(IntPtr h,IntPtr data) {
+                if(GetWindow(h,4)!=host || !Visible(h) || !IsWindowEnabled(h)) return true;
+                found=h;
+                return false;
+            },IntPtr.Zero);
+            return found;
         }
 
         // A tab switch, close or file open can leave input in the same window

@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Threading;
@@ -268,6 +269,18 @@ namespace Slop
             return GetLayeredWindowAttributes(h,out key,out alpha,out flags) && (flags&2)!=0 && alpha==0;
         }
 
+        // Windows draws the shadow of a menu in a click-through window of its own.
+        static bool Shadow(IntPtr h)
+        {
+            const uint flags=0x80000 | 0x20; // LAYERED, TRANSPARENT
+            return (ExtendedStyle(h,-20)&flags)==flags && WClass(h)=="SysShadow";
+        }
+        static bool Taskbar(IntPtr h)
+        {
+            string cls=WClass(h);
+            return cls=="Shell_TrayWnd" || cls=="Shell_SecondaryTrayWnd";
+        }
+
         // Some performance overlays keep a click-through tool window covering an
         // entire monitor even with their HUD off. Such windows can still draw
         // pixels, so exclude them only for passive sampling, visible screenshots
@@ -309,15 +322,27 @@ namespace Slop
 
         // Foreground alone does not exclude topmost windows or non-activating menus.
         // Visible() excludes this session's own indicator windows.
-        internal static IntPtr CoveringWindow(IntPtr host, Rectangle area, bool passive=false)
+        internal static IntPtr CoveringWindow(IntPtr host, Rectangle area, bool passive=false,List<PopupLayer> layers=null)
         {
             IntPtr found = IntPtr.Zero;
             EnumWindows(delegate(IntPtr h,IntPtr unused) {
                 Rect r;
                 if (h != host && (!IsWindowVisible(h) || IsIconic(h) || !GetWindowRect(h,out r) ||
                     !area.IntersectsWith(Rectangle.FromLTRB(r.left,r.top,r.right,r.bottom)) || !Visible(h) ||
-                    ZeroAlphaOverlay(h) || (passive && DisplayOverlay(h,r))))
+                    ZeroAlphaOverlay(h) || Shadow(h) || (passive && DisplayOverlay(h,r))))
                     return true;
+                // A maximized app that draws its own frame reaches a few pixels under the taskbar. That
+                // strip is part of the view, and CheckPoint still refuses a click there.
+                if(h!=host && Taskbar(h) && GetWindowRect(h,out r))
+                {
+                    var strip=Rectangle.Intersect(area,Rectangle.FromLTRB(r.left,r.top,r.right,r.bottom));
+                    if((long)strip.Width*strip.Height*20<(long)area.Width*area.Height) return true;
+                }
+                if(h!=host && layers!=null && Transient(host,h))
+                {
+                    layers.Add(new PopupLayer {Handle=h,Bounds=Bounds(h)});
+                    return true;
+                }
                 found = h;
                 return false;
             },IntPtr.Zero);

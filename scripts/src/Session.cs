@@ -844,7 +844,7 @@ namespace Slop
                             bool keyboard = op == "key" || op == "text" || op == "pasteText";
                             IntPtr target = keyboard || op=="moveRel" || a.ContainsKey("window") ? Desktop.Window(a) : IntPtr.Zero;
                             int relativePid=op=="moveRel" ? Desktop.ProcessOf(target) : 0;
-                            IntPtr popup = IntPtr.Zero;
+                            IntPtr clickHit = IntPtr.Zero;
                             if(op=="move" && i>0)
                             {
                                 var prev=actions[i-1];
@@ -882,16 +882,15 @@ namespace Slop
                                 // when the caller supplied only frame, x and y.
                                 if(target==IntPtr.Zero && a.ContainsKey("window")) target=Desktop.Window(a);
                                 if(op=="tap" && target==IntPtr.Zero) throw new ArgumentException("A tap needs a window or a window frame.");
-                                if (op=="click" && a.ContainsKey("popup") && (bool)a["popup"])
-                                    popup=Desktop.OwnedPopup(a,target);
-                                else if (target != IntPtr.Zero) Desktop.CheckPoint(a, target);
+                                if(op=="click" && target==IntPtr.Zero && Opt.Flag(a,"popup"))
+                                    throw new ArgumentException("A popup click needs its parent window.");
+                                if(target!=IntPtr.Zero) clickHit=Desktop.CheckPoint(a,target,op=="click");
                             }
                             Desktop.WindowIdentity? pointerWindow=null;
                             if(mark!=null) pointerWindow=mark.Window;
-                            else if(activePress)
+                            else if(activePress || (clickHit!=IntPtr.Zero && clickHit!=target))
                             {
                                 if(target==IntPtr.Zero) throw new ArgumentException("A guarded "+op+" needs a window or a window frame.");
-                                if(popup!=IntPtr.Zero) throw new ArgumentException("Use a frame of the active popup for a guarded click.");
                                 pointerWindow=new Desktop.WindowIdentity(a);
                             }
                             var destination=op=="drag" && target!=IntPtr.Zero ? new Map{{"x",a["toX"]},{"y",a["toY"]}} : null;
@@ -910,17 +909,16 @@ namespace Slop
                                 if(op=="text" && guarded && !initial && Live.Active && a.ContainsKey("liveBudget")) Live.CheckEditor(a);
                                 else Live.Guard(a,false);
                                 if(a.ContainsKey("frame")) Capture.RequireFrame(a);
-                                if (popup!=IntPtr.Zero && Desktop.OwnedPopup(a,target)!=popup)
-                                    throw new Exception("Popup changed. Inspect before acting.");
                                 if(op=="moveRel" && (Desktop.Foreground()!=target || Desktop.ProcessOf(target)!=relativePid ||
                                    !Desktop.IsWindowEnabled(target) || Desktop.ActivePopup(target)!=IntPtr.Zero))
                                     throw new Exception("Focus changed.");
-                                if(!keyboard && op!="moveRel" && popup==IntPtr.Zero && target!=IntPtr.Zero)
+                                if(!keyboard && op!="moveRel" && target!=IntPtr.Zero)
                                 {
-                                    if(pointerWindow.HasValue) Desktop.RequireActive(pointerWindow.Value);
+                                    if(Desktop.CheckPoint(a,target,op=="click")!=clickHit)
+                                        throw new Exception("Popup changed. Inspect before acting.");
+                                    if(pointerWindow.HasValue) Desktop.RequireActive(pointerWindow.Value,op=="click" ? clickHit : IntPtr.Zero);
                                     if(op=="tap" && !Desktop.Client(target).Contains(Opt.Num(a,"x"),Opt.Num(a,"y")))
                                         throw new ArgumentException("Tap point is outside the window client area.");
-                                    Desktop.CheckPoint(a,target);
                                     if(destination!=null) Desktop.CheckPoint(destination,target);
                                 }
                                 if (keyboard && guarded)

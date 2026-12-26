@@ -191,6 +191,22 @@ namespace Slop
                 throw new Exception("The frame belongs to another window. Inspect the intended window.");
             return retained;
         }
+        // Z order matters for overlapping submenus. An older retained whole
+        // frame must never borrow a popup from the latest crop.
+        static List<Desktop.PopupLayer> fullLayers;
+        // The caller has already validated and translated the frame.
+        internal static Desktop.PopupLayer PopupAt(Map a,IntPtr host,Point point)
+        {
+            if(owner==host && snapshot!=null)
+            {
+                int id=Opt.Num(a,a.ContainsKey("sourceFrame")?"sourceFrame":"frame",1,int.MaxValue);
+                var layers=id==frame ? snapshot.Layers : id==fullFrame ? fullLayers : null;
+                if(layers!=null) foreach(var layer in layers)
+                    if(layer.Bounds.Contains(point)) return layer;
+            }
+            return default(Desktop.PopupLayer);
+        }
+
         public static void Translate(Map a)
         {
             if (!a.ContainsKey("frame")) return;
@@ -263,6 +279,7 @@ namespace Slop
             internal readonly string LookTitle;
             internal readonly bool GuardedCrop,Zoom;
             internal bool PeekUnobstructed,DiffUnobstructed;
+            internal List<Desktop.PopupLayer> Layers;
             bool expired, clientExpired;
             public Region(Map a, bool changed,Desktop.WindowIdentity? verified=null)
             {
@@ -302,6 +319,7 @@ namespace Slop
                 ClientBounds=original.ClientBounds;
                 LookTitle=original.LookTitle;
                 Box=cropped;
+                Layers=original.Layers;
                 PeekUnobstructed=original.PeekUnobstructed && original.Box.Contains(cropped);
                 DiffUnobstructed=original.DiffUnobstructed && original.Box.Contains(cropped);
             }
@@ -341,13 +359,13 @@ namespace Slop
             {
                 return FitsPeek() && Desktop.Foreground()==Target && Desktop.CoveringWindow(Target,Box,true)==IntPtr.Zero;
             }
-            bool ClearForFrame(bool diff,Region settleTarget)
+            bool ClearForFrame(bool diff,Region settleTarget,List<Desktop.PopupLayer> layers)
             {
                 if(settleTarget!=null && (Target!=settleTarget.Target || Pid!=settleTarget.Pid))
                     throw new Exception("The foreground window changed owner during settle. Refresh windows.");
                 var guarded=Zoom ? ClientBounds.Value : Box;
                 if(Target!=IntPtr.Zero && (!Zoom || (seen!=null && MatchesFull(seen.Area))) &&
-                   ClearView(Target,Pid,guarded,settleTarget!=null) && Desktop.OnDisplays(guarded)) return true;
+                   ClearView(Target,Pid,guarded,settleTarget!=null,layers) && Desktop.OnDisplays(guarded)) return true;
                 if(diff || Target!=IntPtr.Zero) InvalidateDiff();
                 if(diff || Zoom) throw new Exception((Zoom ? "Zoom" : "Diff")+" needs an unobstructed foreground window. Check for a covering window or a change of owner.");
                 return false;
@@ -374,18 +392,25 @@ namespace Slop
                 Session.CheckDisplay();
                 Check();
                 if(uncovered) CheckUncovered(this);
-                bool clear=forFrame && !uncovered && ClearForFrame(diff,settleTarget);
+                Layers=null;
+                var before=forFrame ? new List<Desktop.PopupLayer>() : null;
+                bool clear=forFrame && !uncovered && ClearForFrame(diff,settleTarget,before);
                 // A timeout can otherwise return pixels from a rejected read
                 // or a different reader of this monitor's duplication.
                 DxgiCapture.WindowGuard? guard=null;
                 if(clear) guard=new DxgiCapture.WindowGuard {Handle=Target,Pid=Pid,
                     Sequence=seen!=null && seen.Matches(this) ? seen.Sequence : 0};
-                buffer.Acquire(Box,forceGdi || uncovered,after,guard);
+                // A cached duplication can predate the menu. Its foreground
+                // guard also cannot describe a non-activating popup itself.
+                bool popup=clear && (before.Count!=0 || Desktop.Foreground()!=Target);
+                buffer.Acquire(Box,forceGdi || uncovered || popup,after,guard,popup);
                 Session.CheckDisplay();
-                DiffUnobstructed=forFrame && !uncovered && ClearForFrame(diff,settleTarget) && clear;
+                var post=forFrame ? new List<Desktop.PopupLayer>() : null;
+                DiffUnobstructed=forFrame && !uncovered && ClearForFrame(diff,settleTarget,post) && clear;
+                if(DiffUnobstructed && before.SequenceEqual(post)) Layers=before;
                 Check();
                 if(uncovered) CheckUncovered(this);
-                PeekUnobstructed=forFrame && (uncovered || (DiffUnobstructed && FitsPeek()));
+                PeekUnobstructed=forFrame && (uncovered || (Layers!=null && Layers.Count==0 && Desktop.Foreground()==Target && FitsPeek()));
             }
             public Bitmap Buffer() { return new Bitmap(Box.Width,Box.Height,PixelFormat.Format24bppRgb); }
         }
@@ -471,7 +496,7 @@ namespace Slop
             {
                 Acquire(box,false,0);
             }
-            internal void Acquire(Rectangle box,bool forceGdi,long after,DxgiCapture.WindowGuard? guard=null)
+            internal void Acquire(Rectangle box,bool forceGdi,long after,DxgiCapture.WindowGuard? guard=null,bool layered=false)
             {
                 if(disposed) throw new ObjectDisposedException("FrameBuffer");
                 if(lease!=null) { lease.Dispose(); lease=null; }
@@ -483,10 +508,10 @@ namespace Slop
                 if(!sample) DxgiCapture.Fence();
                 IntPtr screen=GetDC(IntPtr.Zero);
                 if(screen==IntPtr.Zero) throw new ExternalException("Cannot acquire the screen.");
-                try { Blit(screen,box); }
+                try { Blit(screen,box,layered); }
                 finally { ReleaseDC(IntPtr.Zero,screen); }
             }
-            internal void Blit(IntPtr from,Rectangle box)
+            internal void Blit(IntPtr from,Rectangle box,bool layered=false)
             {
                 if(lease!=null) { lease.Dispose(); lease=null; }
                 IntPtr dc=CreateCompatibleDC(from),old=IntPtr.Zero;
@@ -498,7 +523,7 @@ namespace Slop
                     if(old==IntPtr.Zero || old==(IntPtr)(-1) ||
                        !(sample ? SetStretchBltMode(dc,3)!=0 && StretchBlt(dc,0,0,size.Width,size.Height,from,
                                     box.X,box.Y,box.Width,box.Height,0x00cc0020)
-                                : box.Size==size && BitBlt(dc,0,0,size.Width,size.Height,from,box.X,box.Y,0x00cc0020)) ||
+                                : box.Size==size && BitBlt(dc,0,0,size.Width,size.Height,from,box.X,box.Y,layered ? 0x40cc0020 : 0x00cc0020)) ||
                        !GdiFlush()) throw new ExternalException("Screen capture failed.");
                 }
                 finally
@@ -577,7 +602,8 @@ namespace Slop
             public readonly Changes Grid;
             // A watch can sample Area again without replacing this frame.
             public readonly bool PeekUnobstructed;
-            public Baseline(Region a,Changes grid) { Area=a; Grid=grid; PeekUnobstructed=a.PeekUnobstructed; }
+            internal readonly List<Desktop.PopupLayer> Layers;
+            public Baseline(Region a,Changes grid) { Area=a; Grid=grid; Layers=a.Layers; PeekUnobstructed=a.PeekUnobstructed; }
         }
         static Baseline mark,snapshot;
 
@@ -1149,15 +1175,17 @@ namespace Slop
 
         // Unlike PNG export, a diff or settled shot can include non-client
         // pixels. Guard exactly the box about to be read.
-        static bool ClearView(IntPtr window,int pid,Rectangle box,bool settling=false)
+        static bool ClearView(IntPtr window,int pid,Rectangle box,bool settling=false,List<Desktop.PopupLayer> layers=null)
         {
-            bool front=Desktop.ProcessOf(window)==pid && Desktop.Foreground()==window && Desktop.IsWindowEnabled(window);
-            if(front && (Desktop.ActivePopup(window)!=IntPtr.Zero || Desktop.CoveringWindow(window,box)!=IntPtr.Zero))
+            var active=Desktop.Foreground();
+            bool front=Desktop.ProcessOf(window)==pid && (active==window || Desktop.Transient(active,window)) && Desktop.IsWindowEnabled(window);
+            if(front && (Desktop.ActivePopup(window)!=IntPtr.Zero ||
+               Desktop.CoveringWindow(window,box,layers:layers ?? new List<Desktop.PopupLayer>())!=IntPtr.Zero))
             {
                 if(settling) throw new Exception("The window was covered during settle. Inspect the obstruction before retrying.");
                 return false;
             }
-            if(front && Desktop.Foreground()==window && Desktop.ProcessOf(window)==pid) return true;
+            if(front && Desktop.Foreground()==active && Desktop.ProcessOf(window)==pid) return true;
             if(settling) throw new Exception("The foreground window or its owner changed during settle. Inspect the window.");
             return false;
         }
@@ -1555,6 +1583,7 @@ namespace Slop
                 fullOwnerBounds=ownerBounds;
                 fullClientBounds=view.ClientBounds.Value;
                 fullSource=source;
+                fullLayers=view.Layers;
                 fullPixels=pixels;
                 fullDisplayRevision=Session.DisplayRevision;
                 if(fullDisplayRevision>=0) fullFrame=frame;

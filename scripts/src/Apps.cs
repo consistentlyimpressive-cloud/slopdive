@@ -34,16 +34,70 @@ namespace Slop
         // Keep the validated executable explicit and Slop's session pipes private.
         static int StartGuiProcess(string path,string arguments)
         {
+            // An opened app belongs to the user, as after a double click. Started as our own child it would
+            // close with the AI session, together with any unsaved work in it.
+            int started=StartFromExplorer(path,arguments);
+            if(started>=0) return started;
             var command=new System.Text.StringBuilder("\""+path+"\"");
             if(arguments.Length!=0) command.Append(' ').Append(arguments);
             var startup=new StartupInfo{size=Marshal.SizeOf(typeof(StartupInfo))};
             ProcessInfo info;
-            if(!CreateProcessW(path,command,IntPtr.Zero,IntPtr.Zero,false,0,IntPtr.Zero,
+            // Without Explorer, at least leave the caller's job when it allows that (0x01000000).
+            if(!CreateProcessW(path,command,IntPtr.Zero,IntPtr.Zero,false,0x01000000,IntPtr.Zero,
+                               Path.GetDirectoryName(path),ref startup,out info) &&
+               !CreateProcessW(path,command,IntPtr.Zero,IntPtr.Zero,false,0,IntPtr.Zero,
                                Path.GetDirectoryName(path),ref startup,out info))
                 throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
             CloseHandle(info.thread);
             CloseHandle(info.process);
             return info.pid;
+        }
+
+        static HashSet<int> Running(string path)
+        {
+            var pids=new HashSet<int>();
+            foreach(var p in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(path)))
+                using(p)
+                {
+                    string family;
+                    if(string.Equals(ProcessImage(p.Id,out family),path,StringComparison.OrdinalIgnoreCase)) pids.Add(p.Id);
+                }
+            return pids;
+        }
+        static object ComMember(object target,string name,System.Reflection.BindingFlags kind,params object[] arguments)
+        {
+            return target.GetType().InvokeMember(name,kind,null,target,arguments);
+        }
+        // Ask the desktop's own Explorer window to open the program. Returns its new process, 0 when it
+        // was handed to one that already runs, or -1 when Explorer cannot be asked and nothing started.
+        static int StartFromExplorer(string path,string arguments)
+        {
+            object windows=null,browser=null,view=null,shell=null;
+            var before=Running(path);
+            try
+            {
+                try
+                {
+                    const System.Reflection.BindingFlags get=System.Reflection.BindingFlags.GetProperty,call=System.Reflection.BindingFlags.InvokeMethod;
+                    windows=Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("9BA05972-F6A8-11CF-A442-00A0C90A8F39"),true));
+                    var find=new object[]{0,null,8,0,1}; // The desktop, with its automation object.
+                    var byRef=new System.Reflection.ParameterModifier(5);
+                    byRef[3]=true;
+                    browser=windows.GetType().InvokeMember("FindWindowSW",call,null,windows,find,new[]{byRef},null,null);
+                    if(browser==null) return -1;
+                    view=ComMember(browser,"Document",get);
+                    shell=ComMember(view,"Application",get);
+                }
+                catch(Exception) { return -1; }
+                ComMember(shell,"ShellExecute",System.Reflection.BindingFlags.InvokeMethod,path,arguments,Path.GetDirectoryName(path),"open",1);
+            }
+            finally
+            {
+                foreach(var o in new[]{shell,view,browser,windows}) if(o!=null && Marshal.IsComObject(o)) Marshal.ReleaseComObject(o);
+            }
+            for(var clock=Stopwatch.StartNew();clock.ElapsedMilliseconds<3000;Session.Pause(30))
+                foreach(int pid in Running(path)) if(!before.Contains(pid)) return pid;
+            return 0;
         }
 
         static string ExeName(string name)
@@ -79,7 +133,45 @@ namespace Slop
             }
         }
 
-        // Only fixed registered application IDs may reach ActivateApplication.
+        static readonly Dictionary<string,string> packagedApps=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+
+        // A Store app has no shortcut file. Windows lists it by its display name next to its registered ID.
+        // Only one exact name counts, and only an ID that belongs to an installed package.
+        static string PackagedApp(string name)
+        {
+            string label=Path.GetFileNameWithoutExtension(name),found;
+            if(packagedApps.TryGetValue(label,out found)) return found;
+            object shell=null,folder=null,items=null;
+            try
+            {
+                const System.Reflection.BindingFlags get=System.Reflection.BindingFlags.GetProperty,call=System.Reflection.BindingFlags.InvokeMethod;
+                shell=Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application",true));
+                folder=ComMember(shell,"NameSpace",call,"shell:AppsFolder");
+                items=folder==null ? null : ComMember(folder,"Items",call);
+                int count=items==null ? 0 : (int)ComMember(items,"Count",get);
+                for(int i=0;i<count;i++)
+                {
+                    var item=ComMember(items,"Item",call,i);
+                    if(item==null) continue;
+                    try
+                    {
+                        if(!label.Equals(ComMember(item,"Name",get) as string,StringComparison.OrdinalIgnoreCase)) continue;
+                        var id=ComMember(item,"Path",get) as string;
+                        if(id==null || !Regex.IsMatch(id,@"\A[A-Za-z0-9.-]+_[a-z0-9]{13}![A-Za-z0-9._-]+\z")) continue;
+                        if(found!=null && found!=id) return null;
+                        found=id;
+                    }
+                    finally { Marshal.ReleaseComObject(item); }
+                }
+            }
+            catch(COMException) { return null; }
+            catch(System.Reflection.TargetInvocationException) { return null; }
+            finally { foreach(var o in new[]{items,folder,shell}) if(o!=null && Marshal.IsComObject(o)) Marshal.ReleaseComObject(o); }
+            if(found!=null) packagedApps[label]=found;
+            return found;
+        }
+
+        // Only registered application IDs may reach ActivateApplication.
         static string ActivationId(string name)
         {
             switch(name)
@@ -89,7 +181,7 @@ namespace Slop
                 case "settings.exe": return SettingsFamily+"!microsoft.windows.immersivecontrolpanel";
                 case "calc.exe": return CalculatorFamily+"!App";
                 case "notepad.exe": return NotepadFamily+"!App";
-                default: return null;
+                default: return PackagedApp(name);
             }
         }
 
@@ -137,7 +229,8 @@ namespace Slop
                 Session.CheckDesktop();
                 Session.CheckDisplay();
                 manager.ActivateApplication(id,null,0,out pid);
-                return new { launched=name,pid=pid };
+                string family,file=ProcessImage((int)pid,out family);
+                return new { launched=name,app=Path.GetFileNameWithoutExtension(file ?? name),pid=pid };
             }
             finally { Marshal.ReleaseComObject(manager); }
         }
@@ -579,6 +672,17 @@ namespace Slop
                 contentApp=Path.GetFileNameWithoutExtension(file);
             }
             return found;
+        }
+
+        // Windows splits a Store app over two processes: a frame, and the content inside it.
+        // True only for the content window of the one verified app that this frame shows.
+        static bool HostedContent(IntPtr frame,IntPtr content)
+        {
+            int owner;
+            string app;
+            return content!=IntPtr.Zero && content!=frame && GetAncestor(content,2)==frame &&
+                WClass(frame)=="ApplicationFrameWindow" && GetWindowThreadProcessId(content,out owner)!=0 &&
+                owner>0 && owner==HostedPid(frame,out app);
         }
 
         static bool SameWindow(Map match,string name,string path,IntPtr h,int pid)
