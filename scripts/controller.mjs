@@ -18,15 +18,17 @@ import { fileURLToPath } from 'node:url'
 import { lstatSync, readFileSync, statSync } from 'node:fs'
 import { win32 } from 'node:path'
 import { compactControls, expandBatch as expandSequences, sequences } from './sequences.mjs'
-import { runPlan, decision, compile, chord, destructiveKey, titleHint } from './plan.mjs'
+import { runPlan, decision, compile, chord, changesDocument, destructiveKey, titleHint } from './plan.mjs'
 import { LiveFeed, liveOptions } from './live.mjs'
 import { compileFlow, executeFlow } from './flow.mjs'
 import { compileObjective, executeObjective, verifyObjectiveCrop } from './objective.mjs'
 import { routineRequest, executeRoutine } from './routines.mjs'
 import { compileDrawing } from './draw.mjs'
+import { appendAdvice, tooManyStepsMessage, unknownFieldAdvice, withOpExample } from './op-examples.mjs'
 
 const binary = fileURLToPath(new URL('./Slop.exe', import.meta.url))
 const macroBatch=Symbol('internal macro verification')
+const macroKeyboard=Symbol('verified macro keyboard owner')
 // Carries the token of the running macro. Only its own native jobs may start while it runs.
 const macroOwner=Symbol('internal macro ownership')
 const activeJob='Wait or collect the active job first. Concurrent input is not queued.'
@@ -212,14 +214,17 @@ export function actionAliases(a) {
 // The sequence helper expands at most 32 independent items per call. Validate
 // the entire expansion before sending a single packet, including both halves.
 function expandBatch(actions,displays) {
-  if(!Array.isArray(actions) || actions.length>maxActions) throw Error('Expected up to 64 actions.')
+  if(!Array.isArray(actions) || actions.length>maxActions)
+    throw Error(Array.isArray(actions) ? tooManyStepsMessage('Expected up to 64 actions.',actions.length,maxActions) : 'Expected up to 64 actions.')
   actions=actions.map(actionAliases)
   if(actions.length<=32) return expandSequences(actions,displays)
   return [...expandSequences(actions.slice(0,32),displays),...expandSequences(actions.slice(32),displays)]
 }
-export function validate(actions, starting=false) {
+export function validate(actions, starting=false, withExample=true) {
   if (!Array.isArray(actions) || actions.length > maxActions || (!starting && !actions.length))
-    throw Error('Pass 1 to 64 actions to run.')
+    throw Error(Array.isArray(actions) && actions.length > maxActions
+      ? tooManyStepsMessage('Pass 1 to 64 actions to run.',actions.length,maxActions)
+      : 'Pass 1 to 64 actions to run.')
   if (JSON.stringify(actions).length > 240000) throw Error('Batch too large.')
   let lookup = false, peeked=false
   for (const [i,a] of actions.entries()) {
@@ -227,6 +232,7 @@ export function validate(actions, starting=false) {
     if (typeof op !== 'string' || !Object.hasOwn(operations,op)) throw Error('Unknown action at index ' + i)
     if (starting && !['windows','shot','look','ui','controls','ocr','mark','state','value','settle','waitStable'].includes(op) && !(op==='observe' && a.mode==='start'))
       throw Error('Start accepts only observation actions.')
+    try {
     if(op==='look' && a.locate!==undefined && (typeof a.locate!=='string' || !a.locate.trim() || a.locate.length>320 || /[\x00-\x1f]/.test(a.locate)))
       throw Error('Use a single target description of 1 to 320 characters.')
     if(op==='look' && (actions.length!==1 || a.limit>64 || (a.title!==undefined &&
@@ -274,7 +280,10 @@ export function validate(actions, starting=false) {
     const fields = operations[op].split(' ')
     for (const [k,v] of Object.entries(a)) {
       if (k === 'op') continue
-      if (!fields.includes(k)) throw Error('Unexpected field for ' + op + ': ' + k)
+      if (!fields.includes(k)) {
+        const base = 'Unexpected field for ' + op + ': ' + k
+        throw Error(withExample ? appendAdvice(base, unknownFieldAdvice('run', op, k, fields).suffix) : base)
+      }
       if (op==='shot' && k==='diff' && v==='auto') continue
       const spec = k==='settle' ? {type:op==='shot'?'boolean':'integer'} : actionSchema.properties[k]
       if (spec.type === 'integer' ? !Number.isSafeInteger(v) : spec.type==='array' ? !Array.isArray(v) :
@@ -442,6 +451,10 @@ export function validate(actions, starting=false) {
     if (op === 'place' && (!a.mode || a.mode === 'bounds')) keys.push('x','y','w','h')
     for (const k of keys) if (a[k] === undefined || (a[k] === '' && !(op==='setValue' && k==='text'))) throw Error('Missing ' + k + ' for ' + op +
       (k==='window' && ['text','key'].includes(op) ? ' at action '+(i+1)+'. Specify the intended foreground window ID or use plan.window.' : ''))
+    } catch (err) {
+      if (withExample) err.message = withOpExample(err.message, 'run', op)
+      throw err
+    }
   }
 }
 
@@ -512,6 +525,20 @@ function locatedFrame(actions,r) {
   const found=r.findVisual ?? (Array.isArray(r.results) ? r.results.findLast(row=>typeof row?.found==='boolean') : undefined)
   const {frame,width,height,window}=found??{}
   if(Number.isSafeInteger(frame) && frame>0) return {frame,width,height,window:a.window || window}
+}
+
+// Only refresh the caller's last delivered window, pinned to its foreground
+// process by the helper. Keep the refusal and its original dispatch evidence.
+export async function staleFeedback(result,batch,frame,target,send) {
+  if(!/^Stale screenshot/i.test(result.error) || result.completed!==0 || result.attempted || result.uncertain ||
+     result.stopped || result.skipped || result.displayReset || result.shot || !target?.pid || !target.window ||
+     target.window!==frame?.window || !batch.some(a=>a.frame===frame.frame) || batch.some(a=>a.window && a.window!==target.window)) return result
+  const {window,pid}=target
+  const read=await send([{op:'shot',window,taskPid:pid,crop:'client',max:Math.max(1024,Math.min(1920,frame.width??0))}])
+  if(read.stopped || read.displayReset) return {...result,stopped:read.stopped,displayReset:read.displayReset}
+  if(read.error || read.skipped || read.completed!==1 || read.foreground!==window || !read.shot?.data ||
+     !read.shot.frame || read.shot.window!==window || read.shot.pid && read.shot.pid!==pid) return result
+  return {...result,shot:read.shot,foreground:window,hint:'Inspect the fresh frame before choosing new coordinates.'}
 }
 
 // The latest native frame, if the caller has seen it.
@@ -734,6 +761,9 @@ export class Controller {
   #memory
   #memoryDir
   #last = 'inactive'
+  // Set when the user stops the agent. It outlives the session, so that the next call cannot
+  // simply begin another one. Only its ID lifts it, and the agent gets that ID with the rule.
+  #halt
   // Local integration only. Tool arguments never supply an upload policy.
   constructor({approveCrop,workflowMemory,memoryDir}={}) {
     if(approveCrop!==undefined && typeof approveCrop!=='function') throw Error('Expected a crop approval function.')
@@ -777,6 +807,27 @@ export class Controller {
     m.images+=(r?.history?.length??0)+['peek','preview','shot'].filter(k=>r?.[k]?.data).length
     this.#armIdle(s)
   }
+  get halted() { return this.#halt?.reason }
+  // The user pressed Escape or Stop. Ends a session that has not noticed it by itself.
+  halt(reason='escape') {
+    this.#pause(reason)
+    const s=this.#child
+    if(!s) this.#last=reason
+    else if(!s.stopping) { s.reason=reason; void this.stop() }
+  }
+  #pause(reason) { this.#halt??={reason,at:Date.now(),id:randomBytes(3).toString('hex')} }
+  resume(id) {
+    if(!this.#halt || id!==this.#halt.id) return false
+    this.#halt=undefined
+    return true
+  }
+  get haltNote() {
+    if(!this.#halt) return undefined
+    const {reason,at,id}=this.#halt, ago=Math.max(0,Math.round((Date.now()-at)/1000))
+    return 'The user '+(reason==='button' ? 'clicked Stop' : 'pressed Escape')+' '+ago+' s ago to stop you. SlopDive is paused. '+
+      'End your turn now. Say that you stopped and what is left, then wait. Do not control the PC with any other tool. '+
+      'Never go on in this turn. Only after the user has replied to that and wants you to go on, add "userSaidContinue":"'+id+'" beside "command".'
+  }
   get status() { return this.#child ? (this.#child.stopping ? 'stopping' : 'active') : this.#last }
   get activeSession() { return this.#child && !this.#child.stopping && !this.#child.finalized ? this.#child.id : undefined }
   get supportsIncludeText() { return true }
@@ -796,6 +847,7 @@ export class Controller {
   }
 
   async #begin(actions,opening,options) {
+    if (this.#halt) return {completed:0,stopped:this.#halt.reason,instruction:this.haltNote}
     if (this.#child) throw Error('Already active. Finish the existing session first.')
     const began=performance.now()
     this.lastTiming=undefined
@@ -840,6 +892,7 @@ export class Controller {
           // its specific reason even if transport cancellation raced with it.
           if (['escape','button','display_changed'].includes(msg.stopped)) s.reason=msg.stopped
           else s.reason ??= msg.error || msg.stopped
+          if (['escape','button'].includes(msg.stopped)) this.#pause(msg.stopped)
           if(s.reason==='indicator_unresponsive' && msg.indicator) {
             const {gapMs,messageGapMs,checkingIndicators,source}=msg.indicator
             if(Number.isSafeInteger(gapMs) && gapMs>750 && Number.isSafeInteger(messageGapMs) && messageGapMs>=-1 &&
@@ -980,10 +1033,11 @@ export class Controller {
           }
         }
         const implicit=a=>['key','text'].includes(a?.op) && a.window===undefined
-        const infer=batch.some(implicit)
+        const missingWinOp=batch.find(implicit)?.op
+        const infer=Boolean(missingWinOp)
         const target=s.target
         if(infer && target) batch=batch.map(a=>implicit(a)?{...a,window:target.window}:a)
-        if(infer && !target) return ()=>this.#checkKeyboardOwner(s)
+        if(infer && !target) return ()=>this.#checkKeyboardOwner(s,undefined,missingWinOp)
         validate(batch,false)
         if(batch[0].op==='look') {
           if(s.feed.latest) throw Error('Look requires a snapshot. Inspect the live view separately.')
@@ -991,11 +1045,13 @@ export class Controller {
         }
         if (adaptive) snapshotFeedback(batch)
         const frameGuard=owner && batch.some(a=>a.frame===lastShot.frame || full && a.frame===full.frame) ? {window:owner,frame:lastShot.frame} : undefined
-        if(infer) return async()=>{
-          const checked=await this.#checkKeyboardOwner(s,target)
-          return checked??this.#send(s,batch,{frameGuard,implicitOwner:target})
+        return async()=>{
+          const checked=infer && await this.#checkKeyboardOwner(s,target,missingWinOp)
+          if(checked) return checked
+          const result=await this.#send(s,batch,{frameGuard,implicitOwner:infer?target:undefined,keyboard:options[macroKeyboard]})
+          if(options[macroBatch] || s.feed.latest || s.stopping || s.reviewFrame) return result
+          return staleFeedback(result,batch,currentDelivered(s),target,actions=>this.#wire(s,actions))
         }
-        return ()=>this.#send(s,batch,{frameGuard})
       }
       const blocks=compile(plan,validate,lastShot)
       if (adaptive) snapshotFeedback(blocks.at(-1).actions,blocks.reduce((n,b)=>
@@ -1177,7 +1233,7 @@ export class Controller {
       if(!released)result.ok=result.verified=false
       if(result.error || !released)result.instruction=released
         ? 'Control released. Do not replay prior input.'
-        : 'Control ended. Halt this task. Do not restart or switch input tools.'
+        : this.haltNote ?? 'Control ended. Halt this task. Do not restart or switch input tools.'
       const timing={...(result.elapsedMs!==undefined && {macroMs:result.elapsedMs})}
       if(s?.meter?.end!==undefined){
         // A physical stop can end the session before its last macro is counted.
@@ -1280,7 +1336,8 @@ export class Controller {
       }
       result=await macroMod.executeMacro(this,session,spec,{...options,signal,runLocalSubgoal,
         seenControl:(window,id)=>[...s.uiSeen].some(([key,view])=>key.startsWith(window+' ') && view.rows.has(id)),
-        runBatch:(actions,remaining)=>this.run(session,actions,undefined,{...own,[macroBatch]:remaining}),
+        caret:s.caret??={},
+        runBatch:(actions,remaining,keyboard)=>this.run(session,actions,undefined,{...own,[macroBatch]:remaining,[macroKeyboard]:keyboard}),
         deferDense:true,knownShot:this.#knownShot(s),lastFrame:currentDelivered(s),lastFullFrame:currentDelivered(s) && currentFull(s),visualDepended:s.visualDepended,unverified:s.macroUnverified || saved?.unverified || options.unverified})
       // The locks say which window, process and field each unverified input belongs to.
       const locks=result.unverified ? result.locks??[{web:true}] : []
@@ -1357,9 +1414,9 @@ export class Controller {
     }
     const host=await ensureLocalModel({autoStart:options.autoStart!==false,verifyModel:true,
       signal:externalSignal,timeoutMs:options.startupTimeoutMs??options.timeoutMs??180000})
-    if(externalSignal?.aborted) {
+    if(externalSignal?.aborted || this.#halt) {
       if(typeof host.stop==='function') await host.stop().catch(()=>{})
-      return {stopped:'cancelled',completed:0}
+      return {stopped:this.#halt?.reason??'cancelled',completed:0}
     }
     if(!host.ok) return {error:host.error||'Local Fara 1.5 9B model is unavailable.',code:host.code,completed:0,rejected:'No workflow actions ran.'}
     if(owned){
@@ -2013,7 +2070,7 @@ export class Controller {
     return result
   }
 
-  async #checkKeyboardOwner(s,target) {
+  async #checkKeyboardOwner(s,target,op='key') {
     const r=await this.#wire(s,[{op:'windows'}])
     if(r.stopped || r.displayReset || r.error || r.skipped || r.completed!==1) return {...r,completed:0}
     const rows=r.results[0], fg=rows.find(w=>w.window===r.foreground)??rows.find(w=>w.popup?.window===r.foreground)?.popup
@@ -2026,16 +2083,18 @@ export class Controller {
       title=state.results?.[0]?.title
     }
     return {completed:0,foreground:r.foreground,rejected:'No input sent.',
-      error:'Missing window. Foreground window '+r.foreground+' '+JSON.stringify(title??'')+'. Specify window explicitly.'}
+      error:withOpExample('Missing window. Foreground window '+r.foreground+' '+JSON.stringify(title??'')+'. Specify window explicitly.','run',op)}
   }
 
-  async #send(s,actions,{expected=s.reviewFrame??s.lastShot?.frame,deadline,objective,frameGuard,taskGuard,implicitOwner}={}) {
+  async #send(s,actions,{expected=s.reviewFrame??s.lastShot?.frame,deadline,objective,frameGuard,taskGuard,implicitOwner,keyboard}={}) {
     let view=false
     try {
       actions=expandBatch(actions,s.displays)
       validate(actions,false)
       const lacks=helperLacks(s.helper,actions)
       if(lacks) throw Error(lacks)
+      if(keyboard) actions=actions.map(a=>a.window===keyboard.window && ['key','text'].includes(a.op)
+        ? {...a,macroPid:keyboard.pid,...(keyboard.caret && a.op==='text' && {macroCaret:true})} : a)
       if(implicitOwner) actions=actions.map(a=>a.window===implicitOwner.window && ['key','text'].includes(a.op)
         ? {...a,taskPid:implicitOwner.pid} : a)
       if(taskGuard) actions=actions.map(a=>({...a,...taskGuard}))
@@ -2185,6 +2244,15 @@ export class Controller {
       return this.stop(s.id)
     }
     const r=(await pending.promise) ?? await s.exit.promise
+    if(!s.macroRunning) {
+      const last=actions.findLast(a=>!['windows','state','ui','shot','wait','waitStable','settle','ocr','value'].includes(a.op))
+      if(last || r.displayReset || r.stopped || r.foreground && r.foreground!==s.caret?.window) s.caret=undefined
+      const pid=last?.taskPid??(s.target?.window===last?.window && s.target?.pid)
+      if(pid && last?.window===r.foreground && r.completed===actions.length && !r.error && !r.skipped &&
+         !r.stopped && !r.uncertain && !r.displayReset && (last.op==='key' && !last.hold && !changesDocument(last.keys) &&
+         !/^(?:esc|escape|enter|return)$/i.test(last.keys) || last.op==='click' && !last.popup && (last.button??'left')==='left'))
+        s.caret={session:s.id,window:last.window,pid}
+    }
     if(r.shot?.frame) this.#keepFull(s,r.shot)
     // The helper also lets go of the older frame for a peek and for a shot that fails. An error can
     // say that the window has moved or is covered.
@@ -2654,6 +2722,7 @@ export function connect(emit) {
     once:(action) => show(control.once([action])),
     stop:() => show(control.stop(session)),
     snapshot,
+    resume:id => control.resume(id),
     status:() => control.status
   }
 }

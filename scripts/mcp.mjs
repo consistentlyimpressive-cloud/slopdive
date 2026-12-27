@@ -1,4 +1,5 @@
 import { Controller, actionSchema, onJsonLines } from './controller.mjs'
+import { StopWatch } from './stop-watch.mjs'
 import { route, routingSchema } from './route.mjs'
 import { planSchema } from './plan.mjs'
 import { drawSchema } from './draw.mjs'
@@ -12,6 +13,12 @@ import { workflowSchema } from './workflow.mjs'
 import { routineFields } from './routines.mjs'
 
 const control = new Controller()
+const stopWatch = new StopWatch(reason=>{
+  if(control.halted) return
+  // Without a session there is nothing to end but the work that prepares one.
+  if(!control.activeSession) inFlightAbort?.abort()
+  control.halt(reason)
+})
 const VERSION='6.3.0'
 const macroExample='{"command":"macro","keepSession":true,"macro":{"window":10,"scope":"window","steps":[]}}'
 // diff takes true, false or "auto" everywhere.
@@ -116,9 +123,9 @@ const frontierMacroSchema={type:'object',additionalProperties:false,properties:{
   filter:str,fresh:bool,vjit:{type:'object'},uiRegion:region,cdpUrl:str,delta:bool,
   steps:{type:'array',maxItems:macroSchema.properties.steps.maxItems,items:stepSchema,description:'Commit by exact label after verified fills, never in repeat/until/visual. Visual: ask in value, region [x,y,w,h].'}
 }}
-const recovery={format:{type:'string',enum:['dense','json']},resume:{type:'string',description:'One-time ID. Omit macro.'},
-  replace:{type:'object',required:['op'],description:'First step on resume.'},
-  jit:{description:'Learn steps. Replay with params, no steps.',anyOf:[{type:'boolean'},{type:'object',properties:{name:{type:'string'},params:{type:'object'}}}]}}
+const recovery={userSaidContinue:{type:'string'},format:{type:'string',enum:['dense','json']},resume:{type:'string',description:'One-time. Omit macro.'},
+  replace:{type:'object',required:['op'],description:'First step.'},
+  jit:{description:'Replay: params, no steps.',anyOf:[{type:'boolean'},{type:'object',properties:{name:{type:'string'},params:{type:'object'}}}]}}
 Object.assign(legacyTool.inputSchema.properties,recovery)
 const envelopeFields=['session','finish','keepSession','finishOnSuccess','autoStart',...Object.keys(recovery)]
 // Some clients show steps as a list of unknown, so the text alone must be enough to start.
@@ -207,7 +214,7 @@ function content(r,full=false) {
     r[key] = meta
     blocks.push({type:'image',mimeType,data})
   }
-  if (r.stopped && r.stopped !== 'finished') r.instruction = 'Control ended. Halt this task. Do not restart or switch input tools.'
+  if (r.stopped && r.stopped !== 'finished') r.instruction = (control.haltNote ?? 'Control ended. Halt this task. Do not restart or switch input tools.')+(r.browserCleanup ? ' '+r.instruction : '')
   let text
   if(!full && typeof r.dense==='string') {
     // Only the header carries opaque tokens. Consume complete quoted spans
@@ -227,7 +234,13 @@ function content(r,full=false) {
 // inside macro needs a different correction.
 function macroErrorHint(r) {
   const field=r?.code==='UNKNOWN_FIELD' && /^macro\.(\w+)$/.exec(r.path)?.[1]
-  if(field && envelopeFields.includes(field)) r.hint='Put "'+field+'" beside "macro", not inside it.'
+  if(field && envelopeFields.includes(field)) {
+    const tip='Put "'+field+'" beside "macro", not inside it. Example: '+macroExample
+    r.hint=tip
+    if(typeof r.error==='string' && !r.error.includes('Example:')) {
+      r.error=r.error.includes('beside "macro"') ? r.error+' Example: '+macroExample : r.error.replace(/\.?$/,'. '+tip)
+    }
+  }
 }
 // Monotonic, per-session counters only. No screenshots, text, or event log.
 // Gaps include transport, scheduling and human or model time.
@@ -323,6 +336,7 @@ async function call(id, args) {
   try {
     // Release comes first. No stray option of another command may keep a session open.
     if(args.command==='stop') {
+      if(!control.activeSession && control.halted && !args.session) return content({stopped:control.halted})
       const stopId=args.session ?? control.activeSession
       if(typeof stopId!=='string' || !stopId) throw Error('Missing session.')
       const r=await control.stop(stopId) // Also after a session that had already ended.
@@ -331,6 +345,14 @@ async function call(id, args) {
       if(r.browserCleanup) Object.assign(r,{ok:false,instruction:'The browser of this session is not fully cleaned up. Repeat command:"stop" with this session.'})
       return content(r)
     }
+    // Nothing but the user lifts a stop by the user. Not a new session, nor a retry.
+    if(args.userSaidContinue!==undefined) {
+      const {userSaidContinue,...rest}=args
+      control.resume(userSaidContinue)
+      args=rest
+    }
+    if(control.halted && args.command!=='status') return content({completed:0,stopped:control.halted})
+    if(args.command!=='status') stopWatch.arm(Infinity)
     if(args.command==='macro'){
       claim()
       const owned=args.session===undefined && control.activeSession && background?.session!==control.activeSession ? control.activeSession : args.session
@@ -349,8 +371,8 @@ async function call(id, args) {
     }
     // Status always returns JSON, whatever the format.
     const formatted=args.format!==undefined && args.command!=='status'
-    if(args.macro!==undefined || args.resume!==undefined || args.replace!==undefined || args.jit!==undefined || args.vjit!==undefined || formatted)throw Error('Use macro options only with command macro.')
-    if(args.keepSession!==undefined)throw Error('Use boolean keepSession only with command macro.')
+    if(args.macro!==undefined || args.resume!==undefined || args.replace!==undefined || args.jit!==undefined || args.vjit!==undefined || formatted)throw Error('Use macro options only with command macro. Example: '+macroExample)
+    if(args.keepSession!==undefined)throw Error('Use boolean keepSession only with command macro. Example: '+macroExample)
     if(args.command!=='workflow' && args.workflow!==undefined)throw Error('Use workflow options only with command workflow.')
     if(args.autoStart!==undefined && (!['run','workflow'].includes(args.command) || typeof args.autoStart!=='boolean'))
       throw Error('Use boolean autoStart only with command macro, run or workflow.')
@@ -364,7 +386,7 @@ async function call(id, args) {
     if(!task && !wf && args.finishOnSuccess!==undefined)
       throw Error('Use finishOnSuccess only with command task, macro or workflow.')
     if(!task && args.task!==undefined) throw Error('Use task with a session, task and optional finish only.')
-    if (args.command === 'status') return content({status:control.status,version:VERSION,...(control.lastTiming && {timing:control.lastTiming})})
+    if (args.command === 'status') return content({status:control.status,...(control.halted && {paused:true,instruction:control.haltNote}),version:VERSION,...(control.lastTiming && {timing:control.lastTiming})})
     if (args.command === 'route') {
       if (args.actions || args.finish) throw Error('Route takes no desktop actions.')
       return content(route(args.routing,control.status==='active' || control.status==='stopping'))
@@ -482,6 +504,10 @@ async function call(id, args) {
     return content({error:err.message})
   } finally {
     if (ownsGate) { inFlight = undefined; inFlightAbort = undefined }
+    // The agent may think for a while before its next call. Keep listening for Escape.
+    if(control.halted) stopWatch.close()
+    else if(inFlight===undefined && args.command!=='status' && (args.command!=='stop' || stopWatch.active))
+      stopWatch.arm(args.finish===true || args.command==='stop' ? 30_000 : undefined)
   }
 }
 function send(obj) { process.stdout.write(JSON.stringify({jsonrpc:'2.0', ...obj}).replace(/\u2028/g,'\\u2028').replace(/\u2029/g,'\\u2029')+'\n') }
@@ -526,6 +552,7 @@ let ending = false
 async function finish() {
   if (ending) return
   ending = true
+  stopWatch.close()
   await control.stop()
   // Let outstanding loopback fetch handles drain on Windows. Synchronous
   // exit during undici cleanup can double-close a libuv async handle.

@@ -108,7 +108,12 @@ namespace Slop
 
         internal static void Stop(string why)
         {
-            if (Interlocked.CompareExchange(ref reason, why, null) != null) return;
+            // The user can press Escape while a session is already ending. That still counts.
+            if (why == "escape" || why == "button")
+            {
+                if (Interlocked.Exchange(ref reason, why) != null) return;
+            }
+            else if (Interlocked.CompareExchange(ref reason, why, null) != null) return;
             Interlocked.Exchange(ref stopAt, Clock.ElapsedMilliseconds);
             Cancel.Set();
             scanStop.Cancel();
@@ -341,6 +346,7 @@ namespace Slop
                 return 0;
             }
             if(args.Length==1 && args[0]=="--accessibility-owner") return ScreenReader.RunOwner();
+            if(args.Length==1 && args[0]=="--watch-stop") return StopWatch.Run();
             if(args.Length>0 && args[0]=="--cursor-guard")
             {
                 SetProcessDpiAwarenessContext(new IntPtr(-4));
@@ -844,6 +850,9 @@ namespace Slop
                             bool keyboard = op == "key" || op == "text" || op == "pasteText";
                             IntPtr target = keyboard || op=="moveRel" || a.ContainsKey("window") ? Desktop.Window(a) : IntPtr.Zero;
                             int relativePid=op=="moveRel" ? Desktop.ProcessOf(target) : 0;
+                            int macroPid=keyboard && a.ContainsKey("macroPid") ? Opt.Num(a,"macroPid",1,int.MaxValue) : 0;
+                            bool caret=macroPid!=0 && op=="text" && Opt.Flag(a,"macroCaret") && !Live.Active && !a.ContainsKey("token");
+                            IntPtr recipient=IntPtr.Zero;
                             IntPtr clickHit = IntPtr.Zero;
                             if(op=="move" && i>0)
                             {
@@ -905,7 +914,7 @@ namespace Slop
                                 Check();
                                 if(a.ContainsKey("taskPid") && (!keyboard || initial || op=="pasteText")) Desktop.RequireTaskOwner(a);
                                 // The focused field can redraw after each character.
-                                // Check ownership and the same UIA focus for every packet.
+                                // Explicit targets stay pinned. Caret typing can follow a verified replacement child.
                                 if(op=="text" && guarded && !initial && Live.Active && a.ContainsKey("liveBudget")) Live.CheckEditor(a);
                                 else Live.Guard(a,false);
                                 if(a.ContainsKey("frame")) Capture.RequireFrame(a);
@@ -921,13 +930,14 @@ namespace Slop
                                         throw new ArgumentException("Tap point is outside the window client area.");
                                     if(destination!=null) Desktop.CheckPoint(destination,target);
                                 }
-                                if (keyboard && guarded)
+                                if (keyboard && guarded && (initial || !caret))
                                 {
                                     var edit=Desktop.CheckFocus(focusAction,initial,editor);
                                     if(editor.HasValue) editor=edit;
                                     initial = false;
                                     Check();
                                 }
+                                if(macroPid!=0) recipient=Desktop.KeyboardRecipient(target,macroPid,recipient,caret);
                                 if (keyboard && (Desktop.Foreground()!=target || !Desktop.IsWindowEnabled(target)))
                                     throw new Exception("Focus changed. Inspect windows before typing.");
                                 if (op=="key" && a.ContainsKey("title")) Desktop.RequireTitle(target,Opt.Str(a,"title"));
@@ -966,7 +976,7 @@ namespace Slop
                                 }
                                 onDispatch();
                                 unstarted=false;
-                            },op=="drag" && activePress ? PathCheck(pointerWindow.Value) : null);
+                            },op=="drag" && activePress ? PathCheck(pointerWindow.Value) : null,caret);
                             if(bounded && op=="key" && a.ContainsKey("ack"))
                                 Send(new {confirmed="enter",window=target.ToInt64()});
                             break;

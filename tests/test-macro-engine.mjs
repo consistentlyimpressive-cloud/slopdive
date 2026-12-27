@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {Controller,validate,snapshot} from '../scripts/controller.mjs'
+import {Controller,validate,snapshot,staleFeedback} from '../scripts/controller.mjs'
 import {macroSchema,executeMacro,compileMacro,redactCard} from '../scripts/macro.mjs'
 import {buildWebSurface} from '../scripts/web-surface.mjs'
 import childProcess from 'node:child_process'
@@ -169,6 +169,136 @@ test('empty steps inspect cleanly with regex filter and report owned popups',asy
   assert.equal(p.ok,false)
   assert.equal(p.popup.window,20)
   assert.match(p.error,/Owned popup opened \(window 20\)/)
+})
+const frameClick={op:'click',frame:9,x:15,y:30}, pause={op:'wait',ms:1}
+function frameDialog(rows=[],patch={},app='Editor') {
+  const f=fixture([])
+  f.windows=[{window:10,pid:7,app,title:'Editor'},{window:20,pid:7,app,title:'Options'}]
+  f.dialog=rows
+  f.before=actions=>{
+    // The helper refuses a point in a window that is no longer in front.
+    if(actions[0].op==='click' && actions[0].window===10) {
+      if(f.fg===20) return {completed:0,foreground:20,error:'Focus changed.'}
+      f.fg=20
+    }
+    if(f.fg===20 && actions.some(a=>a.op==='state' && a.window===10)) {
+      const popup={window:20,pid:7,title:'Options',className:'#32770',...patch}
+      return {completed:actions.length,foreground:f.fg,results:actions.map(a=>a.op==='state'?
+        {window:10,pid:7,active:false,popup}:a.op==='ui'?{window:10,controls:[]}:{})}
+    }
+  }
+  return f
+}
+test('owned dialog after frame input answers with its rows or one settled frame',async()=>{
+  for(const tail of [[],[pause,pause],[{op:'shot'}],[pause,{op:'shot'}]]) {
+    const f=frameDialog(), r=await f.exec([frameClick,...tail],{pid:7})
+    success(r)
+    assert.equal(r.window,20)
+    assert.equal(r.title,'Options')
+    assert.match(r.hint,/window 20/)
+    assert.equal(r.stepsExecuted,1+tail.length)
+    assert.equal(r.shot.window,20)
+    // A picture right behind the click can still catch the parent. Then the dialog gets its own.
+    assert.deepEqual(f.actions('shot').map(a=>a.window),tail.length===1 ? [10,20] : [20])
+    if(tail.at(-1)?.op!=='shot') assert.equal(f.actions('shot')[0].settle,true)
+    assert.equal(f.actions('click').length,1)
+    assert.equal(f.actions('focus').length,0)
+  }
+  const f=frameDialog([button]), r=await f.exec([frameClick,pause,pause],{pid:7})
+  success(r)
+  assert.equal(r.controls[0].name,'Save')
+  assert.equal(f.actions('shot').length,0)
+  const quiet=frameDialog(), q=await quiet.exec([frameClick,pause,pause],{pid:7,returnUi:false})
+  success(q)
+  assert.equal(q.window,20)
+  assert.equal(quiet.actions('shot').length,0)
+})
+test('owned dialog appearing during a settled shot replaces the parent picture',async()=>{
+  const f=frameDialog(), before=f.before
+  f.before=actions=>{
+    if(actions[0].op==='click') return
+    if(actions[0].op==='shot' && actions[0].window===10) {
+      f.fg=20
+      return {completed:0,error:'Window changed during settle.'}
+    }
+    return before(actions)
+  }
+  const r=await f.exec([frameClick,{op:'shot',settle:true}],{pid:7,returnUi:false},{format:'dense'})
+  success(r)
+  assert.match(r.dense,/^@w20 "Options".*ok=1.*frame=11/)
+  assert.equal(r.shot.window,20)
+  assert.equal(f.actions('click').length,1)
+})
+test('points meant for the parent never land in its dialog, and steps by name or key go on in it',async()=>{
+  for(const waits of [[],[pause]]) {
+    const f=frameDialog(), r=await f.exec([frameClick,...waits,frameClick,pause],{pid:7})
+    assert.equal(r.ok,false)
+    assert.equal(r.failedAt,1+waits.length)
+    assert.ok(f.actions('click').every(a=>a.window===10))
+    if(waits.length) {
+      assert.equal(r.window,20)
+      assert.equal(r.popup.window,20)
+      assert.deepEqual(r.remaining,['click','wait'])
+      assert.equal(r.resumeId,undefined)
+      assert.equal(r.shot.window,20)
+    }
+    const named=frameDialog([button]), n=await named.exec([frameClick,...waits,click],{pid:7})
+    success(n)
+    assert.deepEqual(named.actions('click').map(a=>a.window),[10,20])
+    // Enter still needs a dialog that names no commit.
+    const enter=frameDialog([{...button,name:'Delete'}]), e=await enter.exec([frameClick,...waits,{op:'key',keys:'enter'}],{pid:7})
+    assert.equal(e.ok,false)
+    assert.equal(enter.actions('key').length,0)
+  }
+})
+test('foreign, protected and browser popups stop before any dialog action',async()=>{
+  for(const [patch,app] of [[{pid:8}],[{title:'Windows Security'}],[{title:'User Account Control'}],
+    [{className:'Chrome_WidgetWin_1'}],[{},'chrome'],[{},'consent']]) {
+    const f=frameDialog([],patch,app), r=await f.exec([frameClick,pause,pause],{pid:7})
+    assert.equal(r.ok,false,JSON.stringify({patch,app}))
+    assert.equal(r.window,10)
+    assert.equal(f.calls.flat().some(a=>a.window===20),false)
+    assert.equal(f.actions('shot').length,0)
+  }
+})
+test('empty rows after input give one picture unless suppressed or already requested',async()=>{
+  for(const [returnUi,explicit] of [[true,false],[false,false],[false,true]]) {
+    const f=fixture([])
+    f.windows=[{window:10,pid:7,app:'Editor',title:'Editor',bounds:{x:0,y:0,w:1200,h:800}}]
+    const r=await f.exec([frameClick,pause,...explicit?[{op:'shot'}]:[]],{pid:7,returnUi})
+    success(r)
+    assert.equal(f.actions('shot').length,Number(returnUi || explicit))
+    if(returnUi) assert.equal(f.actions('shot')[0].settle,true)
+  }
+})
+test('stale screenshot refusal returns a new macro frame without replaying input',async()=>{
+  for(const [returnUi,explicit] of [[true,false],[false,false],[false,true]]) {
+    const f=fixture()
+    f.before=([a])=>a.op==='click'?{completed:0,error:'Stale screenshot. Inspect a fresh window shot.'}:null
+    const r=await f.exec([frameClick,...explicit?[{op:'shot'}]:[]],{pid:7,returnUi})
+    assert.equal(r.ok,false)
+    assert.match(r.error,/Stale screenshot/)
+    assert.equal(r.completed,0)
+    assert.equal(r.shot?.frame,returnUi || explicit?11:undefined)
+    assert.equal(f.actions('click').length,1)
+  }
+})
+test('stale run feedback is a single PID-guarded read after a definite refusal',async()=>{
+  const result={completed:0,error:'Stale screenshot.'}, frame={window:10,frame:9}, target={window:10,pid:7}, calls=[]
+  const send=async actions=>{
+    calls.push(actions)
+    return {completed:1,foreground:10,shot:{window:10,frame:12,data:'anBlZw=='}}
+  }
+  const r=await staleFeedback(result,[frameClick],frame,target,send)
+  assert.equal(r.error,result.error)
+  assert.equal(r.completed,0)
+  assert.equal(r.shot.frame,12)
+  for(const patch of [{attempted:true},{uncertain:true},{completed:1},{displayReset:true},{stopped:true}])
+    await staleFeedback({...result,...patch},[frameClick],frame,target,send)
+  await staleFeedback(result,[frameClick],frame,{window:20,pid:7},send)
+  // An older number is only a slip: the latest picture is still good.
+  await staleFeedback(result,[{...frameClick,frame:8}],frame,target,send)
+  assert.deepEqual(calls,[[{op:'shot',window:10,taskPid:7,crop:'client',max:1024}]])
 })
 test('compact UI caps short text, preserves interactive controls and keeps full internal verification',async()=>{
   const paragraph='P'.repeat(65), heading='H'.repeat(64)
@@ -1753,6 +1883,103 @@ test('paste requires focus and a writable editor and never replays uncertain inp
 test('type points to paste for multiline and oversized text',()=>{
   for(const text of ['a\nb','x'.repeat(65537)])
     assert.throws(()=>compileMacro({steps:[{op:'type',text}]}),e=>e.hint?.includes('paste'))
+})
+const strokeKey=keys=>({op:'key',keys})
+function keyboardFixture(rows=[],partial=true) {
+  const f=fixture(rows)
+  f.windows=[{window:10,pid:7,app:'Writer',title:'Draft'}]
+  f.native=true
+  f.partial=partial
+  f.hidden=!rows.length
+  const run=f.controller.run
+  f.controller.run=async(session,actions)=>{
+    const r=await run(session,actions)
+    for(const item of r.results??[]) if(item?.ui) item.ui.partial=partial
+    return r
+  }
+  return f
+}
+test('plain keys and a final Enter share a guarded request with one settle',async()=>{
+  const f=keyboardFixture()
+  const keys=['minus','2','period','3','enter']
+  const r=await f.exec(keys.map(strokeKey),{returnUi:false})
+  success(r)
+  assert.equal(r.stepsExecuted,keys.length)
+  assert.deepEqual(f.calls.filter(a=>a[0].op==='key').map(a=>a.map(k=>k.keys)),[keys])
+  assert.equal(f.actions('settle').length,1)
+  assert.equal(f.actions('ui').length,1)
+  const g=keyboardFixture()
+  success(await g.exec(['a','b','delete','c','d'].map(strokeKey)))
+  assert.deepEqual(g.calls.filter(a=>a[0].op==='key').map(a=>a.length),[2,1,2])
+  assert.equal(g.actions('key')[2].title,'Draft')
+})
+test('nothing shares a request with the space before it, which can open something',async()=>{
+  const f=keyboardFixture()
+  success(await f.exec(['a','shift+space','enter'].map(strokeKey)))
+  assert.deepEqual(f.calls.filter(a=>a[0].op==='key').map(a=>a.map(k=>k.keys)),[['a','shift+space'],['enter']])
+})
+test('frame clicks allow a key burst without walking UIA or a guarded type on an unlisted field',async()=>{
+  const keys=keyboardFixture()
+  success(await keys.exec([frameClick,strokeKey('1'),strokeKey('2'),strokeKey('enter'),pause],{pid:7,returnUi:false}))
+  assert.equal(keys.calls.filter(a=>a[0].op==='key').length,1)
+  assert.equal(keys.calls.slice(0,keys.calls.findIndex(a=>a[0].op==='key')).flat().some(a=>a.op==='ui'),false)
+  const f=keyboardFixture()
+  const r=await f.exec([frameClick,{op:'type',text:'42'}],{pid:7})
+  success(r)
+  assert.equal(f.actions('text').length,1)
+  assert.ok(r.unverified)
+})
+test('keyboard batches report only completed steps and never replay on focus loss or Escape',async()=>{
+  for(const stop of [{error:'Focus changed.'},{stopped:'escape'}]) {
+    const f=keyboardFixture()
+    f.before=([a])=>a.op==='key'?{completed:2,...stop}:undefined
+    const r=await f.exec(['1','2','3','enter'].map(strokeKey))
+    assert.equal(r.ok,false)
+    assert.equal(r.stepsExecuted,2)
+    assert.equal(r.failedAt,2)
+    assert.equal(r.completed,2)
+    assert.equal(f.calls.filter(a=>a[0].op==='key').length,1)
+    assert.ok(!r.resumeId)
+  }
+})
+test('select-all and type share a packet, then Enter waits for field proof',async()=>{
+  for(const exposed of [false,true]) {
+    const f=keyboardFixture(exposed?[{...edit,focused:true,name:'Quantity'}]:[],!exposed)
+    const r=await f.exec([strokeKey('alt+n'),strokeKey('ctrl+a'),{op:'type',text:'42'},strokeKey('enter')])
+    const packet=f.calls.find(a=>a.some(k=>k.op==='text'))
+    assert.deepEqual(packet?.map(a=>a.op),['key','text'],r.error)
+    assert.equal(packet[0].title,'Draft')
+    assert.equal(packet[0].keys,'ctrl+a')
+    assert.equal(r.stepsExecuted,exposed?4:3)
+    assert.equal(r.ok,exposed,r.error)
+    assert.equal(f.actions('key').some(k=>k.keys==='enter'),exposed)
+    if(!exposed) assert.ok(r.unverified)
+  }
+})
+test('partial native typing requires a prior caret in this session, window and process',async()=>{
+  const type={op:'type',text:'42'}
+  const f=keyboardFixture()
+  assert.equal((await f.exec([type])).ok,false)
+  success(await f.exec([strokeKey('f2')]))
+  const r=await f.exec([type])
+  success(r)
+  assert.ok(r.unverified)
+  assert.equal(f.actions('text').length,1)
+  for(const mismatch of [{session:'other'},{window:20},{pid:8}]) {
+    const g=keyboardFixture()
+    const caret={session:'session',window:10,pid:7,...mismatch}
+    assert.equal((await g.exec([type],{},{caret})).ok,false)
+    assert.equal(g.actions('text').length,0)
+  }
+})
+test('caret placement cannot override a password, button, read-only editor or browser',async()=>{
+  for(const row of [{...edit,isPassword:true},button,{...edit,readOnly:true},null]) {
+    const f=keyboardFixture(row?[{...row,focused:true}]:[])
+    if(!row) f.windows[0].app='chrome'
+    const r=await f.exec([strokeKey('ctrl+a'),{op:'type',text:'42'}])
+    assert.equal(r.ok,false)
+    assert.equal(f.actions('text').length,0)
+  }
 })
 test('type and paste use focused caret or explicit target, preserve selection and accept singular key',async()=>{
   const f=fixture([{...edit,focused:true}]); f.native=true
@@ -3473,4 +3700,99 @@ test('reading a window whose rows never hold still answers with a picture',async
   success(r)
   assert.ok(r.shot)
   assert.match(r.hint,/keep changing/)
+})
+
+import {actionSchema} from '../scripts/controller.mjs'
+import {opExamples,exampleFor} from '../scripts/op-examples.mjs'
+
+test('every run and macro op has a valid example in opExamples that passes its validator',()=>{
+  const runOps=actionSchema.properties.op.enum.filter(op=>op!=='sequence')
+  const macroOps=macroSchema.properties.steps.items.oneOf.map(v=>v.properties.op.enum[0])
+  for(const op of runOps) {
+    const ex=exampleFor('run',op)
+    assert.ok(ex,'missing run example for '+op)
+    assert.equal(ex.op,op)
+  }
+  for(const op of macroOps) {
+    const ex=exampleFor('macro',op)
+    assert.ok(ex,'missing macro example for '+op)
+    assert.equal(ex.op,op)
+  }
+  const dir=mkdtempSync(join(tmpdir(),'slop-op-ex-')), sampleFile=join(dir,'a.txt')
+  writeFileSync(sampleFile,'ok')
+  try {
+    for(const [op,entry] of Object.entries(opExamples)) {
+      const runEx=entry.both??entry.run
+      if(runEx) {
+        if(op==='see') validate([{op:'click',window:10,control:5},runEx])
+        else if(op==='picker') validate([{...runEx,files:[sampleFile]}])
+        else validate([runEx])
+      }
+      const macroEx=entry.both??entry.macro
+      if(macroEx) {
+        compileMacro(op==='tab' ? {backend:'cdp',steps:[macroEx]} : {steps:[macroEx]})
+      }
+    }
+    // Also prove the run modifier examples suggested for macro click/drag/scroll pass validate.
+    validate([{op:'click',window:10,frame:1,x:10,y:20,modifiers:'ctrl'}])
+    validate([{op:'drag',frame:1,x:10,y:20,toX:200,toY:20,modifiers:'ctrl'}])
+    validate([{op:'scroll',frame:1,x:10,y:20,dy:3,modifiers:'ctrl'}])
+  } finally { rmSync(dir,{recursive:true,force:true}) }
+})
+
+test('run validation refusals show near-miss names, one valid example, step counts and no secret values',()=>{
+  const check=(actions,start,mustMatch)=>{
+    let err
+    assert.throws(()=>validate(actions),e=>{ err=e; return true })
+    assert.ok(err.message.startsWith(start),'expected prefix '+JSON.stringify(start)+' in '+err.message)
+    assert.ok(err.message.length<=205,'message too long ('+err.message.length+'): '+err.message)
+    for(const re of mustMatch) assert.match(err.message,re)
+    return err
+  }
+  const dragEx=JSON.stringify(exampleFor('run','drag'))
+  check([{op:'drag',frame:1,x:10,y:20,dx:190}],'Unexpected field for drag: dx',[/toX/,new RegExp(dragEx.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'))])
+  check([{op:'drag',frame:1,points:[[10,20],[200,20]]}],'Unexpected field for drag: points',[/stroke/,new RegExp(dragEx.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'))])
+  check([{op:'drag',frame:1,x1:10,y1:20,x2:200,y2:20}],'Unexpected field for drag: x1',[/toX/,new RegExp(dragEx.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'))])
+  check([{op:'drag',frame:1,from:[10,20],to:[200,20]}],'Unexpected field for drag: from',[/toX/,new RegExp(dragEx.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'))])
+  check([{op:'drag',frame:1,x:10,y:20,toX:200,toY:20,bogus:1}],'Unexpected field for drag: bogus',[new RegExp(dragEx.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'))])
+  check([{op:'click',window:10,frame:1,x:10,y:20,double:true}],'Unexpected field for click: double',[/count:2/,/"op":"click"/])
+  check([{op:'click',window:10,frame:1,x:10,y:20,mods:'ctrl'}],'Unexpected field for click: mods',[/modifiers/,/"op":"click"/])
+  check([{op:'activate',window:10}],'Missing control for activate',[/"op":"activate","window":10,"control":5/])
+  check([{op:'shot',window:10,som:true,grid:true}],'Use som separately from grid and marks.',[/"op":"shot"/])
+  check([{op:'key',keys:'ctrl+s'}],'Missing window for key',[/"op":"key","window":10/])
+  check(Array(70).fill({op:'wait',ms:10}),'Pass 1 to 64 actions to run.',[/Got 70/,/split/])
+  const priv=check([{op:'text',window:10,text:'MyPassword!42',badField:'DoNotEchoMe'}],'Unexpected field for text: badField',[/"op":"text"/])
+  assert.ok(!priv.message.includes('MyPassword!42') && !priv.message.includes('DoNotEchoMe'))
+})
+
+test('macro validation refusals show near-miss names, one valid example, split counts and no secret values',()=>{
+  const check=(spec,code,start,mustMatch)=>{
+    let err
+    assert.throws(()=>compileMacro(spec),e=>{ err=e; return true })
+    if(code) assert.equal(err.code,code)
+    assert.ok(err.message.startsWith(start),'expected prefix '+JSON.stringify(start)+' in '+err.message)
+    assert.ok(err.message.length<=205,'message too long ('+err.message.length+'): '+err.message)
+    for(const re of mustMatch) assert.match(err.message,re)
+    return err
+  }
+  check({steps:[{op:'activate',target:'Save'}]},'UNKNOWN_FIELD','Unexpected macro.steps[0].target',[/control/,/"op":"activate","control":5/])
+  check({steps:[{op:'activate'}]},'INVALID_STEP','Missing control for activate',[/"op":"activate","control":5/])
+  check({steps:[{op:'click',target:'Save',modifiers:'ctrl'}]},'UNKNOWN_FIELD','Unexpected macro.steps[0].modifiers',[/command:"run"/,/"modifiers":"ctrl"/])
+  check({steps:[{op:'click',target:'Save',mods:'ctrl'}]},'UNKNOWN_FIELD','Unexpected macro.steps[0].mods',[/command:"run"/,/"modifiers":"ctrl"/])
+  check({steps:[{op:'click',target:'Save',pid:1234}]},'UNKNOWN_FIELD','Unexpected macro.steps[0].pid',[/Put "pid" on macro/,/"op":"click","target":"Save"/])
+  check({steps:[{op:'shot',som:true,grid:true}]},'INVALID_STEP','Use som separately from grid and marks',[/"op":"shot"/])
+  check({steps:[{op:'shot',zoom:[0,0,100,100],diff:true}]},'INVALID_STEP','zoom shows a part of your last whole shot at full size. Omit diff',[/"op":"shot"/])
+  check({steps:Array(70).fill({op:'click',target:'Save'})},'INVALID_FIELD','Invalid macro.steps, expected 0..64 items',[/Got 70/,/split/])
+  check({steps:Array(64).fill({op:'click',target:'Save'}),shot:true},'INVALID_MACRO','Trailing shot exceeds 64 steps',[/Got 65/,/split/])
+  check({steps:[{op:'until',test:{type:'controlExists',value:'Done'},maxIterations:3,body:Array(64).fill({op:'wait',ms:100})}]},
+    'INVALID_MACRO','Expected up to 64 steps with the nested ones',[/Got 65/,/split/])
+  check({steps:[{op:'branch',test:{type:'controlExists',value:'OK'},then:[{op:'activate'}]}]},
+    'INVALID_STEP','Missing control for activate',[/"op":"activate","control":5/])
+  check({keepSession:true},'UNKNOWN_FIELD','Unexpected macro.keepSession',[/Put "keepSession" beside "macro"/])
+  const typo=check({steps:[{op:'click',targt:'Save'}]},'UNKNOWN_FIELD','Unexpected macro.steps[0].targt',[/Did you mean target\?/,/"op":"click","target":"Save"/])
+  assert.match(typo.hint,/Did you mean target\?/)
+  const priv=check({steps:[{op:'fill',target:'Password',value:'TopSecret!99',extraField:'NoEcho99'}]},
+    'UNKNOWN_FIELD','Unexpected macro.steps[0].extraField',[/"op":"fill"/])
+  assert.ok(!priv.message.includes('TopSecret!99') && !priv.message.includes('NoEcho99'))
+  assert.ok(!(priv.hint??'').includes('TopSecret!99') && !(priv.hint??'').includes('NoEcho99'))
 })

@@ -352,7 +352,7 @@ namespace Slop
             Type(value,check,acknowledge);
         }
 
-        private static void Type(string value, Action check, Action<int> acknowledge=null, Action dispatching=null)
+        private static void Type(string value, Action check, Action<int> acknowledge=null, Action dispatching=null, bool guardRecipient=false)
         {
             // Do not let a control character accidentally submit a form.
             for (int i = 0; i < value.Length; ++i)
@@ -386,7 +386,8 @@ namespace Slop
                     buffer[count++] = Release(e);
                 }
                 check();
-                if (focus==IntPtr.Zero || FocusHandle()!=focus)
+                // Macro caret input already checks the current child, root and PID in check().
+                if (!guardRecipient && (focus==IntPtr.Zero || FocusHandle()!=focus))
                     throw new InvalidOperationException("Keyboard focus changed during typing.");
                 EnsureFree();
                 if(dispatching!=null) {dispatching();dispatching=null;}
@@ -648,12 +649,16 @@ namespace Slop
         }
 
         internal static void Run(Dictionary<string, object> action, Action check, Func<int, int, bool> isStopPoint,
-            Action beforePress = null, Action dispatching = null, Action<System.Drawing.Point> clear = null)
+            Action beforePress = null, Action dispatching = null, Action<System.Drawing.Point> clear = null, bool guardRecipient = false)
         {
             check();
             string op = Opt.Str(action, "op");
             if(op=="key" || op=="text" || op=="moveRel") Slop.Desktop.CheckInputLevel(null);
-            if (op == "text") { Type(Opt.Str(action, "text"), check, null, dispatching); return; }
+            if (op == "text")
+            {
+                Type(Opt.Str(action, "text"), check, null, dispatching, guardRecipient);
+                return;
+            }
             if (op == "moveRel")
             {
                 Event relative = Pointer(1);

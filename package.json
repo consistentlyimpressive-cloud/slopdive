@@ -16,6 +16,6 @@
   ],
   "scripts": {
     "build": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1",
-    "test": "node --test tests/test-macro-engine.mjs tests/installer.test.mjs"
+    "test": "node --test tests/test-macro-engine.mjs tests/test-stop.mjs tests/installer.test.mjs"
   }
 }

@@ -1051,6 +1051,72 @@ namespace Slop
             return null;
         }
 
+        // A transient child editor may replace its HWND between characters.
+        // Pin the foreground root and process, and inspect each new recipient
+        // before using it. A canvas can have no UIA focus provider at all.
+        internal static IntPtr KeyboardRecipient(IntPtr host,int pid,IntPtr previous,bool typing)
+        {
+            for(int attempt=0;attempt<3;attempt++)
+            {
+                Session.Check();
+                IntPtr focus=KeyboardChild(host,pid,typing);
+                if(focus==IntPtr.Zero) { Session.Pause(5); continue; }
+                // A virtual editor can change without changing its host HWND.
+                // Only the same native Edit has its own per-character style proof.
+                if(!typing || (previous==focus && FocusedEdit(host,pid,focus))) return focus;
+                try { CheckCaretProvider(host,pid); }
+                catch(ElementNotAvailableException) { continue; }
+                // UIA may have pumped messages while querying the provider.
+                if(KeyboardChild(host,pid,true)==focus) return focus;
+            }
+            throw new Exception("Could not verify the focused editor.");
+        }
+
+        static IntPtr KeyboardChild(IntPtr host,int pid,bool typing)
+        {
+            var info=new ThreadInfo{size=ThreadInfoSize};
+            int owner;
+            if(Foreground()!=host || GetWindowThreadProcessId(host,out owner)==0 || owner!=pid ||
+               !GetGUIThreadInfo(0,ref info) || info.active!=host)
+                throw new Exception("Focus changed. Inspect windows before typing.");
+            if(info.focus==IntPtr.Zero) return IntPtr.Zero;
+            if(GetAncestor(info.focus,2)!=host || GetWindowThreadProcessId(info.focus,out owner)==0 || owner!=pid)
+                throw new Exception("Focus changed. Inspect windows before typing.");
+            var focus=info.focus;
+            if(!typing) return focus;
+            if(info.menuOwner!=IntPtr.Zero || !IsWindowEnabled(focus))
+                throw new Exception("Expected a focused writable editor.");
+            string cls=WClass(focus);
+            bool edit=cls.Equals("Edit",StringComparison.OrdinalIgnoreCase) ||
+                cls.StartsWith("RichEdit",StringComparison.OrdinalIgnoreCase) ||
+                cls.StartsWith("WindowsForms10.EDIT.",StringComparison.OrdinalIgnoreCase);
+            const uint Password=0x20,ReadOnly=0x800;
+            if((edit && (WindowStyle(focus,-16)&(Password|ReadOnly))!=0) || cls.Equals("Button",StringComparison.OrdinalIgnoreCase) ||
+                cls.StartsWith("WindowsForms10.BUTTON.",StringComparison.OrdinalIgnoreCase))
+                throw new Exception("Expected a focused writable editor.");
+            return focus;
+        }
+
+        static void CheckCaretProvider(IntPtr host,int pid)
+        {
+            var element=AutomationElement.FocusedElement;
+            if(element!=null)
+            {
+                var current=element.Current;
+                var type=current.ControlType;
+                var handle=new IntPtr(current.NativeWindowHandle);
+                if(current.ProcessId!=pid || (handle!=IntPtr.Zero && GetAncestor(handle,2)!=host) ||
+                   current.IsPassword || !current.IsEnabled || type==ControlType.Button || type==ControlType.SplitButton ||
+                   type==ControlType.CheckBox || type==ControlType.RadioButton || type==ControlType.Hyperlink ||
+                   type==ControlType.MenuItem || type==ControlType.Slider || type==ControlType.ScrollBar)
+                    throw new Exception("Expected a focused writable editor.");
+                object value;
+                if((type==ControlType.Edit || type==ControlType.ComboBox) &&
+                   element.TryGetCurrentPattern(ValuePattern.Pattern,out value) && ((ValuePattern)value).Current.IsReadOnly)
+                    throw new Exception("Expected a focused writable editor.");
+            }
+        }
+
         // Only a native Edit can prove its input destination directly. Virtual
         // controls (including browser editors) retain the full UIA comparison.
         static bool FocusedEdit(IntPtr host,int pid,IntPtr edit)

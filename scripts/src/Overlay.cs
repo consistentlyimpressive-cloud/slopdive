@@ -87,6 +87,7 @@ namespace Slop
             }
         }
         Action<string> stop;
+        bool escaped; // Only the hook thread uses it.
         internal volatile bool Checking;
         const int DisplayQuietMs = 1000, DisplaySettleMaxMs = 10000;
         long displayFirst, displayLast, displaySerial;
@@ -191,8 +192,10 @@ namespace Slop
             else if (code == 0 && (message == (IntPtr)0x100 || message == (IntPtr)0x104)
                 && Marshal.ReadInt32(data) == 27)
             {
+                // Swallow it only if this session can still report it. Otherwise the listener hears it.
+                if (stop != null) escaped = true;
                 Cancel("escape");
-                return (IntPtr)1;
+                if (escaped) return (IntPtr)1;
             }
             return CallNextHookEx(IntPtr.Zero, code, message, data);
         }

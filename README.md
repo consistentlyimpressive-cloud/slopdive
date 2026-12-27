@@ -162,7 +162,7 @@ Run the installer and paste the JSON it prints into your app's MCP settings. If 
 
 ## Safety & controls
 
-**Esc** or **Stop** ends control immediately. Stay nearby and check before sending, paying, or deleting. Screenshots can still contain private information.
+**Esc** or **Stop** ends control immediately, and the assistant is told to wait until you say to go on. SlopDive also watches for Esc between steps and for up to two minutes after the last one, so an Esc meant for another app in that time can pause it too. Stay nearby and check before sending, paying, or deleting. Screenshots can still contain private information.
 
 For OBS or a demo, set `SLOP_SHOW_OVERLAY_IN_RECORDINGS=1` before starting your AI app to include the aurora in recordings.
 

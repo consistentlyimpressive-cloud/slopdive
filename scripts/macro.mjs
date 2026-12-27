@@ -7,11 +7,13 @@ import {profiles} from './fast-settle.mjs'
 import {chord,changesDocument,destructiveKey} from './plan.mjs'
 import {compileWorkflow} from './workflow.mjs'
 import {privateField,protectedValue as sensitiveField,redactCodes} from './web-surface.mjs'
-import {actionAliases,actionSchema,Controller,maxActions,shotStyle,validate as validateActions} from './controller.mjs'
+import {actionAliases,actionSchema,Controller,maxActions,shotStyle,validate as rawValidateActions} from './controller.mjs'
+import {appendAdvice,formatExample,tooManyStepsMessage,unknownFieldAdvice,withOpExample} from './op-examples.mjs'
+const validateActions=(actions,starting=false)=>rawValidateActions(actions,starting,false)
 import {validateInkStep,compileInk} from './ink.mjs'
 import {appAllowedForCloud,checkVisualPrivacy,chooseCandidate,cloudDecideEnabled,evaluateVisualCheck} from './visual-decide.mjs'
 import {createDecider} from './decide.mjs'
-import {appName,canonical,captionRow,cut,fresh,incomplete,nativeApp,nativeView,norm,processName,protectedValue,secret,surfaceMode,tidy,titleOf,webClass,webDocument,writableDocument} from './surface-mode.mjs'
+import {appName,canonical,captionRow,cut,frameRow,fresh,incomplete,nativeApp,nativeView,norm,processName,protectedValue,secret,surfaceMode,tidy,titleOf,webClass,webDocument,writableDocument} from './surface-mode.mjs'
 
 import {healBinding,isCommitText,commitsGuarded,jitHit,maxSteps,safeJitName,structuralBinding,usesVisual} from './workflow-jit.mjs'
 
@@ -218,23 +220,36 @@ function fieldMatches(expected,actual,format) {
   if(/[\r\n]/.test(expected)) return lf(expected)===lf(actual)
   return displays(expected,format).has(actual)
 }
-function invalid(path,message,code='INVALID_MACRO',hint) {
-  throw Object.assign(Error(message+' ('+path+')'),{code,path,phase:'compile',hint})
+function enrichMacroError(err,op) {
+  if(!op || !err || ['UNKNOWN_OP','UNSUPPORTED_BACKEND','JIT_UNGUARDED_COMMIT'].includes(err.code)) return err
+  err.message=withOpExample(err.message,'macro',op)
+  if(err.hint===undefined) {
+    const ex=formatExample('macro',op)
+    if(ex) err.hint='Use '+ex
+  }
+  return err
+}
+function invalid(path,message,code='INVALID_MACRO',hint,op,suffix) {
+  const base=message+' ('+path+')'
+  const full=suffix ? appendAdvice(base,suffix) : op ? withOpExample(base,'macro',op) : base
+  const ex=hint===undefined && op ? formatExample('macro',op) : undefined
+  throw Object.assign(Error(full),{code,path,phase:'compile',hint:hint??(ex ? 'Use '+ex : undefined)})
 }
 const windowsHint='Use command:"run" with actions:[{op:"windows"}].'
-function validate(v,schema,path) {
+function validate(v,schema,path,op) {
   if(schema.anyOf) {
     for(const candidate of schema.anyOf) {
-      try { validate(v,candidate,path); return } catch {}
+      try { validate(v,candidate,path,op); return } catch {}
     }
-    invalid(path,'Invalid '+path,'INVALID_FIELD')
+    invalid(path,'Invalid '+path,'INVALID_FIELD',undefined,op??(path==='macro.shot'?'shot':undefined))
   }
   if(!schema.type && !schema.oneOf && !schema.enum) return
   if(schema.oneOf) {
     schema=schema.oneOf.find(x=>x.properties.op.enum.includes(v?.op))
     if(!schema) invalid(path+'.op','Invalid '+path+'.op','UNKNOWN_OP',
       'Use one of '+Object.keys(operations).join(', '))
-  }
+    op=v.op
+  } else if(op===undefined && schema.properties?.op?.enum?.length===1) op=schema.properties.op.enum[0]
   const valid=()=>{
     switch(schema?.type){
       case 'integer': return Number.isSafeInteger(v) && v>=(schema.minimum??-Infinity) && v<=(schema.maximum??Infinity)
@@ -244,24 +259,25 @@ function validate(v,schema,path) {
         !(v.length>schema.maxLength) && (!schema.enum || schema.enum.includes(v))
       case 'array':
         if(!Array.isArray(v) || v.length<schema.minItems || v.length>schema.maxItems) return false
-        for(const [i,item] of v.entries()) validate(item,schema.items,path+'['+i+']')
+        for(const [i,item] of v.entries()) validate(item,schema.items,path+'['+i+']',op)
         return true
       case 'object':
         if(!v || typeof v!=='object' || Array.isArray(v)) return false
         if(!schema.properties && !schema.additionalProperties) return true
-        for(const k of schema.required??[]) if(!Object.hasOwn(v,k)) invalid(path+'.'+k,'Missing '+k,'MISSING_FIELD')
+        for(const k of schema.required??[]) if(!Object.hasOwn(v,k)) invalid(path+'.'+k,'Missing '+k,'MISSING_FIELD',undefined,op)
         for(const [k,item] of Object.entries(v)) {
-          if(schema.additionalProperties && !schema.properties) { validate(item,schema.additionalProperties,path+'.'+k); continue }
+          if(schema.additionalProperties && !schema.properties) { validate(item,schema.additionalProperties,path+'.'+k,op); continue }
           if(!Object.hasOwn(schema.properties,k)) {
-            const best=Object.keys(schema.properties).sort((a,b)=>distance(a,k)-distance(b,k))[0]
-            invalid(path+'.'+k,'Unexpected '+path+'.'+k,'UNKNOWN_FIELD',
-              schema===macroSchema && k==='op' && item==='windows'?windowsHint:'Did you mean '+best+'?')
+            const advice=schema===macroSchema && k==='op' && item==='windows'
+              ? {hint:windowsHint}
+              : unknownFieldAdvice('macro',op,k,Object.keys(schema.properties),{macroRoot:schema===macroSchema,macroFields:Object.keys(macroSchema.properties)})
+            invalid(path+'.'+k,'Unexpected '+path+'.'+k,'UNKNOWN_FIELD',advice.hint,advice.suffix?undefined:op,advice.suffix)
           }
-          validate(item,schema.properties[k],path+'.'+k)
+          validate(item,schema.properties[k],path+'.'+k,op)
         }
         for(const {anyOf} of schema.allOf??[]) {
           const keys=anyOf.map(row=>row.required[0])
-          if(!keys.some(k=>Object.hasOwn(v,k))) invalid(path+'.'+keys[0],'Missing '+v.op+' '+keys.join(' or '),'MISSING_FIELD')
+          if(!keys.some(k=>Object.hasOwn(v,k))) invalid(path+'.'+keys[0],'Missing '+v.op+' '+keys.join(' or '),'MISSING_FIELD',undefined,op)
         }
         return true
     }
@@ -269,7 +285,9 @@ function validate(v,schema,path) {
   if(!valid()) {
     const hint=schema.enum?.join(' or ')??(schema.type==='integer'?schema.minimum+'..'+schema.maximum:
       schema.maxLength?'up to '+schema.maxLength+' characters':schema.maxItems?schema.minItems+'..'+schema.maxItems+' items':schema.type)
-    invalid(path,'Invalid '+path+', expected '+hint,'INVALID_FIELD',hint)
+    const msg='Invalid '+path+', expected '+hint
+    const over=Array.isArray(v) && schema.maxItems && v.length>schema.maxItems
+    invalid(path,over?tooManyStepsMessage(msg+'.',v.length,schema.maxItems):msg,'INVALID_FIELD',hint,over?undefined:op)
   }
 }
 function distance(a,b) {
@@ -366,8 +384,9 @@ const opaquePress=s=>s.enter || ['activate','reflex','local','filePick','navigat
 const labelsOf=s=>[s.target,s.name,s.intent,s.visual,s.option,s.trigger,s.op==='select' && s.value,...Object.keys(s.fields??{})].flat()
 // Keys that only move the focus or the view.
 // One letter, digit, space or arrow after another. None of them can press or close anything by itself.
-const plainKey=/^(?:shift\+)?(?:[a-z0-9]|space|(?:arrow)?(?:up|down|left|right)|home|end)$/i
-const plain=s=>s?.op==='key' && !s.target && !s.control && !s.when && !s.repeat && !s.hold && plainKey.test(s.keys??'')
+const plainKey=/^(?:shift\+)?(?:[a-z0-9.-]|minus|period|space|(?:arrow)?(?:up|down|left|right)|home|end)$/i
+const bareKey=s=>s?.op==='key' && !s.target && !s.control && !s.when && !s.repeat && !s.hold && !s.optional
+const plain=s=>bareKey(s) && plainKey.test(s.keys??'')
 const movesOnly=/^(?:shift\+)?(?:tab|(?:arrow)?(?:up|down|left|right)|page(?:up|down)|pg(?:up|dn)|home|end)$/i
 // What a loop may run again: steps that a second pass can only repeat or undo.
 const loopOps=new Set(['click','hover','fill','toggle','select','fillForm','scroll','scrollIntoView','wait','waitFor','waitStable','assert','shot',
@@ -717,8 +736,10 @@ function compileReactive(s,path,check,inside={}) {
   const ctx={depth,loop:inside.loop || s.op==='until',visual:inside.visual || visual}
   const list=key=>s[key]===undefined ? {} : {[key]:s[key].map((raw,i)=>{
     const step=fromShort(raw), at=path+'.'+key+'['+i+']'
-    validate(step,macroSchema.properties.steps.items,at)
-    return compileStep(step,i,at,ctx)
+    try {
+      validate(step,macroSchema.properties.steps.items,at)
+      return compileStep(step,i,at,ctx)
+    } catch(e) { throw enrichMacroError(e,step?.op) }
   })}
   return {...s,...list('body'),...list('then'),...list('else')}
 }
@@ -737,8 +758,10 @@ export function compileMacro(spec,options={}) {
     const errors=[],steps=[],web=spec?.backend==='cdp'
     if(Array.isArray(spec?.steps) && spec.steps.length<=maxSteps) {
       spec.steps.forEach((raw,i)=>{
+        let op
         try {
           const s=fromShort(raw)
+          op=s?.op
           if(web && s?.op==='open') {
             validate(s,webOpen,'macro.steps['+i+']')
             if(s.url) checkUrl(s.url,'macro.steps['+i+']')
@@ -747,20 +770,23 @@ export function compileMacro(spec,options={}) {
           }
           validate(s,macroSchema.properties.steps.items,'macro.steps['+i+']')
           steps.push(compileStep(s,i))
-        } catch(e) { errors.push(e) }
+        } catch(e) { errors.push(enrichMacroError(e,op)) }
       })
       if(errors.length) throw Object.assign(errors[0],{errors:errors.map(({message,path,code,hint})=>({message,path,code,hint}))})
       validate({...spec,steps:[]},macroSchema,'macro')
     } else validate(spec,macroSchema,'macro')
-    if(spec.shot && steps.length===maxSteps) invalid('macro.shot','Trailing shot exceeds '+maxSteps+' steps')
-    if(spec.shot) steps.push(compileStep({op:'shot',...spec.shot},steps.length))
+    if(spec.shot && steps.length===maxSteps) invalid('macro.shot',tooManyStepsMessage('Trailing shot exceeds '+maxSteps+' steps.',steps.length+1,maxSteps))
+    if(spec.shot) {
+      try { steps.push(compileStep({op:'shot',...spec.shot},steps.length)) }
+      catch(e) { throw enrichMacroError(e,'shot') }
+    }
     // An app needs a moment to draw what an input did. Without it the picture shows the old screen.
     if(!web && !spec.vjit) steps.forEach((s,i)=>{
       if(s.op==='shot' && s.settle===undefined && !s.png && !s.copyToClipboard && s.x===undefined && !s.when && reacts.has(steps[i-1]?.op) && !steps[i-1].when && !steps[i-1].repeat)
         steps[i]={...s,settle:true,settleMs:100,maxSettleMs:700,minChangeMs:250}
     })
     const every=walk(steps)
-    if(every.length>maxSteps) invalid('macro.steps','Expected up to '+maxSteps+' steps with the nested ones')
+    if(every.length>maxSteps) invalid('macro.steps',tooManyStepsMessage('Expected up to '+maxSteps+' steps with the nested ones.',every.length,maxSteps))
     if(every.some(s=>s.op==='filePick' && isCommitText(s.trigger))) invalid('macro.steps','Commit forbidden in file picker trigger')
     if(web) {
       const field=['window','pid','titlePattern','uiRegion'].find(k=>spec[k]!==undefined) ?? (['window','panel'].includes(spec.scope) ? 'scope' : undefined)
@@ -1178,6 +1204,7 @@ function dialogTarget(rows,s,belongs) {
 
 // One active session per controller. A binding only breaks ties in a fresh window list.
 const sessionOwners=new WeakMap()
+const sessionCarets=new WeakMap()
 // Visual checks never wait for a cold local model. One decider for each environment.
 const cloudDeciders=new WeakMap()
 function cloudDecider(env=process.env) {
@@ -1267,6 +1294,9 @@ export async function executeMacro(controller, session, spec, options = {}) {
   let lastMode
   // proved holds the IDs of the locks whose own field a passing check has just read.
   let typed,proved=new Set(),lastInput,lastFrame=options.lastFrame
+  const caret=options.caret??sessionCarets.get(controller)??{}
+  if(!options.caret) sessionCarets.set(controller,caret)
+  const placedCaret=()=>owner?.pid && caret.session===session && caret.window===owner.window && caret.pid===owner.pid
   // A diff sends only a crop, but the whole image before it can stay good for a click, a drag or a
   // stroke. Only one that the caller already had when this macro began can be meant by its number.
   let lastFull=options.lastFullFrame, had=[options.lastFullFrame,options.lastFrame].filter(Boolean)
@@ -1378,18 +1408,28 @@ export async function executeMacro(controller, session, spec, options = {}) {
     const previous=dispatched
     if(mutating) dispatched=true
     if(packet) packet.sent=true
-    const r=await (options.runBatch?options.runBatch(actions,Math.max(1,Math.floor(deadline-now()))):controller.run(session,actions))
+    if(input || actions.some(a=>a.op==='focus' || a.op==='launch')) delete caret.session
+    const keyboard=input && owner.pid && actions.every(a=>a.window===owner.window && ['key','text'].includes(a.op))
+    const r=await (options.runBatch?options.runBatch(actions,Math.max(1,Math.floor(deadline-now())),
+      keyboard ? {window:owner.window,pid:owner.pid,caret:!!packet?.caret} : undefined):controller.run(session,actions))
     // Save this exact receipt before a stop, reset or expired deadline can
     // throw, or any recovery observation can replace the native evidence.
     if(packet) packet.receipt=r
     received?.(r)
     requireThat(r,'Missing native receipt')
+    if(r.stopped || r.displayReset || r.foreground && r.foreground!==caret.window) delete caret.session
     if(mutating && noDispatch(r)) dispatched=previous
     else if(input) {
       inputs++
       for(const a of actions) if(inputOps.has(a.op)) used[a.control ? 'uia' : a.frame ? 'vision' : 'keys']++
       owner.acted=true
       owner.opening={baseline}
+      const last=actions.at(-1)
+      if(owner.pid && last.window===owner.window && r.foreground===owner.window && r.completed===actions.length &&
+         !r.stopped && !r.displayReset && !r.error && !r.skipped && !r.uncertain &&
+         (last.op==='click' && !last.popup && (last.button??'left')==='left' ||
+          last.op==='key' && !last.hold && !changesDocument(last.keys) && !/^(?:esc|escape|enter|return)$/i.test(last.keys)))
+        Object.assign(caret,{session,window:owner.window,pid:owner.pid})
     }
     const image=r.shot?.frame ? r.shot : [r.findVisual,...Array.isArray(r.results)?r.results:[]].findLast(x=>x?.frame && x.width)
     const other=!!image && image.frame!==lastFrame?.frame
@@ -2154,6 +2194,13 @@ export async function executeMacro(controller, session, spec, options = {}) {
       }
       // The helper always sends a list, and stops at 60 windows. A full one can lack the owner.
       const list=r.results?.[0]
+      const host=Array.isArray(list) && list.find(w=>w.window===window && (!owner.pid || w.pid===owner.pid))
+      if(host) {
+        owner.pid??=host.pid
+        owner.app??=host.app
+        owner.className??=host.className
+        justListed={ids:windowIds(list),at:now()}
+      }
       owner.popupConfirmed=Array.isArray(list) && list.some(w=>w.popup?.window===window || w.window===window && ['#32770','#32768'].includes(w.className))
       owner.owned=owner.popupConfirmed || Array.isArray(list) && !windowIds(list)
     }
@@ -3490,18 +3537,19 @@ export async function executeMacro(controller, session, spec, options = {}) {
   // none of the content, so their answer is a picture, unless the caller asked for rows. A dialog of
   // the same app is small and has good rows.
   async function answerWithPicture() {
-    if(!owner?.pid && !owner?.window || out.shot || out.windowClosed || out.stopped || resetPending || spec.returnUi===false || spec.delta!==undefined || filterRe || includeText || spec.verify?.length ||
+    if(owner?.parent?.dialog || !owner?.pid && !owner?.window || out.shot || out.windowClosed || out.stopped || resetPending || spec.returnUi===false || spec.delta!==undefined || filterRe || includeText || spec.verify?.length ||
       vjit || blind() || locks.length || compiled.steps.some(s=>['assert','extract','ocr','findVisual','pageText','waitFor','windows','watch','shot'].includes(s.op))) return
     // A list of windows named it before. An unknown window is no reason to list them all again.
     if(!canvasClass.test(owner.className??windowClasses.get(owner.window)??'')) return
     try {
       const {results:[list],foreground}=await run({op:'windows',...(owner.pid && {pid:owner.pid})})
       const w=Array.isArray(list) && list.find(w=>w.window===owner.window)
+      if(w?.popup && owner.opening) { await checkDialog(); return }
       if(!w || w.popup || w.bare || foreground!==w.window || !canvasClass.test(w.className??'') || !(w.bounds?.w*w.bounds?.h>=700000)) return
       await runBlock([{op:'shot',settle:true,settleMs:100,maxSettleMs:700,minChangeMs:compiled.steps.length ? 250 : 0}])
       out.stepsExecuted--
       return true
-    } catch(e) { popupError(e) } // Then the rows answer, as for any other window.
+    } catch(e) { popupError(e); if(out.popup) throw e } // Then the rows answer, as for any other window.
     // The last input opened a dialog, and that is what the caller needs to see.
     if(inputs) await enterPopup({op:'wait',ms:0})
   }
@@ -3512,27 +3560,39 @@ export async function executeMacro(controller, session, spec, options = {}) {
     return {...checked(r,1).results[0],foreground:r.foreground}
   }
   const popupError=e=>{ guard(); if(resetPending || e.code==='DISPLAY_RESET') throw e }
+  const protectedPrompt=w=>/^(?:consent|credentialuibroker|logonui|securityhealthsystray|smartscreen)$/.test(processName(w)) ||
+    /credential|consent|security|permission|authentication|user account control|windows hello|\buac\b|wants to (?:use|access|show)|allow (?:this|access)/i.test([w.title,w.className].join(' '))
+  const observation=s=>!s.when && !s.repeat && (['wait','waitStable'].includes(s.op) ||
+    s.op==='shot' && s.x===undefined && !s.zoom && !s.png && !s.copyToClipboard)
   // Input opened a popup of this same native process. Continue in it, but never for a
   // browser, an unidentified app or another process. Windows must say that this window owns
   // the popup, or it must be new since that input. An open document of the same process is
-  // neither. One input allows one such move, in owner.opening.
-  async function enterPopup(next) {
-    if(!followable(next) || !owner?.opening || !owner.pid || !nativeApp(owner) || resetPending || out.stopped) return false
+  // neither. One input allows one such move, in owner.opening. Steps by name, keys and text go
+  // on in it. Points meant for the parent end the macro.
+  async function enterPopup(next,observed) {
+    if(!followable(next) || !owner?.opening || !owner.pid || resetPending || out.stopped) return false
     const known=owner.opening.baseline
     const parent={owner,bindings:new Map(bindings),ui,dirty,popup:out.popup}
     // A key can open it after the window looks settled. Only text without a target waits for that.
     const end=now()+(insertion(next) && !next.target && !next.control && lastInput?.op==='key' ? 500 : 0)
     try {
       for(;;) {
-        const st=await look(owner.window)
-        if(!st || st.pid!==owner.pid) return false
+        const st=observed??await look(owner.window)
+        if(!st || st.window!==owner.window || st.pid!==owner.pid) return false
         let popup=st.popup
+        if(popup) {
+          out.popup=popup
+          if(!processName(owner)) await refreshTitle(owner)
+        }
+        if(!nativeApp(owner) || protectedPrompt(owner)) return false
         if(!popup && st.foreground && st.foreground!==owner.window) {
           const {results:[list]}=await run({op:'windows',pid:owner.pid})
           popup=list.find(w=>w.window===st.foreground && known && !known.has(w.window))
         }
-        if(popup && popup.window!==owner.window && popup.pid===owner.pid && !webClass.test(popup.className??'') && (!framed(next) || shownIn(next,popup.window)) &&
+        if(popup?.window && popup.window!==owner.window && popup.pid===owner.pid && !webClass.test(popup.className??'') &&
+          !protectedPrompt(popup) && (!processName(popup) || nativeApp(popup)) && (!framed(next) || shownIn(next,popup.window)) &&
           (st.foreground==null || st.foreground===popup.window)) {
+          parent.dialog=observation(next) && st.popup
           for(let up=owner.parent;up;up=up.owner.parent) if(up.owner.window===popup.window) return false
           inherit(owner,popup) // The list of windows can name a popup that no state did.
           owner={window:popup.window,pid:popup.pid,title:caption(popup.title),className:popup.className,app:owner.app,contentApp:owner.contentApp,scope:'window',parent}
@@ -3544,12 +3604,17 @@ export async function executeMacro(controller, session, spec, options = {}) {
       bindings.clear()
       ui=undefined
       dirty=false
-      try { await settle('dialog') }
+      try { await (parent.dialog ? scan(owner,false) : settle('dialog')) }
       catch(e) {
         // It is the dialog, even when its rows never hold still. A picture and keys still work there.
         if(e.message!=='Unstable UI' || resetPending) throw e
         ui=undefined
         dirty=true
+      }
+      if(parent.dialog) {
+        if(protectedPrompt(owner) || ui?.controls.some(secret)) throw Error('Protected dialog')
+        for(const k of ['shot','marks','png','clipboardCopied']) delete out[k]
+        out.hint='Opened dialog window '+owner.window+'. Inspect it before sending input.'
       }
       delete parent.owner.opening
       unlist()
@@ -3566,6 +3631,51 @@ export async function executeMacro(controller, session, spec, options = {}) {
       popupError(e)
       return false
     }
+  }
+  function requireObservation(s) {
+    if(!owner?.parent?.dialog || observation(s)) return
+    if(!framed(s)) { delete owner.parent.dialog; delete out.hint }
+    else throw Error('Owned popup opened (window '+owner.window+'). Remaining steps did not run.')
+  }
+  // A frame click skips UIA, so no scan may have noticed the new foreground yet.
+  async function checkDialog() {
+    if(!owner?.opening || !owner.pid || blind() || out.windowClosed || resetPending) return
+    const st=await look(owner.window)
+    if(st?.popup && !await enterPopup({op:'wait',ms:0},st)) {
+      out.popup=st.popup
+      throw Error('Owned popup opened (window '+st.popup.window+'). Inspect it separately.')
+    }
+  }
+  // An extra observation never counts as a step, replays input, or replaces its receipt.
+  async function feedbackShot(stale=false) {
+    if(!owner?.window || out.shot || out.windowClosed || out.displayReset || out.stopped || signal?.aborted ||
+       deadline-now()<250 || vjit || ui?.controls.some(secret) || spec.returnUi===false && !(stale && compiled.steps.some(s=>s.op==='shot'))) return
+    if(!stale) {
+      if(!owner.parent?.dialog && (!owner.pid || !owner.acted || !lastInput || lastInput.visualFallback || locks.length || filterRe || includeText || spec.delta!==undefined ||
+        spec.verify?.length || !['click','key','type','paste','scroll','drag','stroke','ink','moveRel'].includes(lastInput.op) ||
+        compiled.steps.some(s=>['assert','extract','ocr','findVisual','pageText','windows','watch','shot'].includes(s.op)))) return
+      if(ui && !dirty && ui.controls.some(c=>!frameRow(c) && !secret(c) && !c.offscreen &&
+        (compactTypes.has(c.type) || c.type==='Text' && c.name?.trim()))) return
+    }
+    const sent=dispatched
+    try {
+      // Like answerWithPicture: only a large window is worth it, and never at the cost of numbers in use.
+      if(!stale && !owner.parent?.dialog) {
+        if(lastFrame?.marks?.length) return
+        const {results:[list]}=await run({op:'windows',pid:owner.pid})
+        const w=Array.isArray(list) && list.find(w=>w.window===owner.window)
+        if(!w || w.popup || w.bare || !(w.bounds?.w*w.bounds?.h>=700000)) return
+      }
+      const {window,pid}=owner, st=await look(window)
+      if(!st?.pid || st.window!==window || pid && st.pid!==pid || st.foreground!==window || st.active===false ||
+         st.minimized || st.enabled===false || st.popup || protectedPrompt(owner)) return
+      const {shot,foreground}=await run({op:'shot',window,crop:'client',max:canvasClass.test(owner.className??windowClasses.get(window)??'')?1920:1024,
+        settle:true,...stillFor({settleMs:100,maxSettleMs:700,minChangeMs:100},'settleMs','maxSettleMs')})
+      if(shot?.data && shot.frame && shot.window===window && foreground===window && (!shot.pid || shot.pid===st.pid)) {
+        out.shot=shot
+        if(stale) out.hint='Fresh frame '+shot.frame+'. Inspect it before choosing new coordinates.'
+      }
+    } finally { dispatched=sent }
   }
   // A menu that the app draws in a window of its own, without taking the focus from its main window.
   const menuClass=/popup|menu|dropdown/i
@@ -3609,7 +3719,8 @@ export async function executeMacro(controller, session, spec, options = {}) {
         // The dialog can take a moment. Until then the main window is still in front.
         return (!named || front?.window!==main) && front
       },named ? 700 : 1500,'',true) || (await run({op:'windows',pid:owner.pid})).results[0].find(w=>w.window===main && !w.popup)
-      if(!next) return false
+      if(!next || next.pid!==owner.pid || protectedPrompt(next) || webClass.test(next.className??'') ||
+         processName(next) && !nativeApp(next)) return false
       owner={...next,title:caption(next.title),scope:'window'}
       bindings.clear()
       ui=undefined
@@ -3650,6 +3761,25 @@ export async function executeMacro(controller, session, spec, options = {}) {
       }
     } catch(err) { popupError(err); return false }
   }
+  // One helper request, one guarded action per source step. A partial
+  // receipt advances only the completed prefix and must never be replayed.
+  async function keyboardPacket(actions,lock) {
+    const packet={caret:!!lock}
+    dirty=true
+    try {
+      checked(await send(actions,false,packet),actions.length)
+    } catch(e) {
+      const r=packet.receipt
+      const n=Number.isInteger(r?.completed) && r.completed>=0 && r.completed<=actions.length ? r.completed : 0
+      if(lock && r && (n<actions.length-1 || n===actions.length-1 && !dispatchRisk(r) && !r.stopped && !r.displayReset))
+        locks=locks.filter(l=>l!==lock)
+      out.stepsExecuted+=n
+      index+=Math.min(n,actions.length-1)
+      throw Object.assign(e,{keyboardPacket:true,...(r && {response:r})})
+    }
+    out.stepsExecuted+=actions.length-1
+    index+=actions.length-1
+  }
   // Enter can close a popup before the helper has finished its own checks.
   async function press(action) {
     const closes=/^(?:alt\+f4|ctrl\+(?:q|w|f4))$/.test(norm(action.keys)) || /^(enter|return|esc|escape)$/i.test(action.keys) && await mayClosePopup(action.keys)
@@ -3661,19 +3791,19 @@ export async function executeMacro(controller, session, spec, options = {}) {
       if(!owner.parent || !e.response || noDispatch(e.response) || !enterKey.test(action.keys) || !windowUnavailable.test(e.message)) throw e
     }
   }
-  // Only a complete scan of a native window can establish that the focused editor
-  // is one that UI Automation never lists, such as a rename box in a tree. A focused
-  // button or input says that the keyboard is somewhere else.
+  // Incomplete native views require a deliberate caret placement and a live
+  // native focus check. They cannot establish the absence of a private field.
   // A desktop app with a web page in one of its panels, such as the store in Roblox Studio.
   const embedded=()=>!!owner?.pid && !!ui && nativeApp(owner) && mode()==='web' && ui.controls.filter(c=>c.type!=='Document').length>=20
   // Resolve says that its menu bar has the focus while its node graph takes the keys.
-  function unlistedEditor(canvas) {
+  function unlistedEditor(canvas,placed=false) {
     if(embedded()) return !weak() && !incomplete(ui) && !/\b(?:sign[ -]?in|log[ -]?in|payment|checkout)\b/i.test(ui.title) &&
       ui.controls.every(c=>!protectedValue(c) && !privateField(titleOf(c)) &&
         (!c.focused || ['Window','Pane','Custom','Group','Tree','TreeItem','List','ListItem','Table','DataItem','TabItem','Document','ComboBox'].includes(c.type)))
-    return ['uia','vision'].includes(mode()) && !weak() && !incomplete(ui) && !privateRow(ui) &&
+    const deliberate=placed && !canvas && !narrow(owner) && !ui.mirrorHit
+    return ['uia','vision'].includes(mode()) && (deliberate || !weak() && !incomplete(ui)) && !privateRow(ui) &&
       !sensitiveField({name:ui.title}) && !/\b(?:sign[ -]?in|log[ -]?in|payment|checkout)\b/i.test(ui.title) &&
-      ui.controls.every(c=>!privateRow(c) && !sensitiveField(c) &&
+      ui.controls.every(c=>!privateRow(c) && !sensitiveField(c) && !(c.focused && (c.readOnly || c.disabled || c.enabled===false)) &&
         (!c.focused || ['Window','Pane','Custom','Group','Tree','TreeItem','List','ListItem','Table','DataItem',...canvas ? ['MenuBar','ToolBar'] : []].includes(c.type)))
   }
   // After a failure the rows near the failed step matter, not all of a dense window. Take the
@@ -3810,6 +3940,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     }
   }
   async function step(s,steps,grouped=false,after) {
+    requireObservation(s)
     const {window}=owner
     if(s.op==='until') return runUntil(s,control)
     if(s.op==='branch') return runBranch(s,control,after)
@@ -3836,6 +3967,10 @@ export async function executeMacro(controller, session, spec, options = {}) {
       catch(e) {
         guard()
         if(resetPending || e.code==='DISPLAY_RESET') throw e
+        if(observation(s) && owner.opening && /popup|changed during settle|covered during settle|needs an unobstructed foreground/i.test(e.message)) {
+          await checkDialog()
+          if(owner.window!==window) return step(s,steps,grouped,after)
+        }
         // A menu, tooltip or notice over the window spoils a comparison, but not a picture. Send the picture.
         if(!png && !copyToClipboard && !blind() && /changed during settle/i.test(e.message)) {
           // A dialog came up. If it was only passing by, the window is back in a moment.
@@ -3847,6 +3982,10 @@ export async function executeMacro(controller, session, spec, options = {}) {
           r=await take()
           if(zoom) out.hint='Zoom was not possible yet, so this is the whole window. Its frame can be zoomed.'
         } else if(!owed) throw e
+      }
+      if(observation(s) && owner.opening && r?.foreground && r.foreground!==window) {
+        await checkDialog()
+        if(owner.window!==window) return step(s,steps,grouped,after)
       }
       // The picture stands in for the check after the last input only if this very window was in
       // front, uncovered and at rest. Otherwise that check is still due, and it finds a popup.
@@ -4022,11 +4161,13 @@ export async function executeMacro(controller, session, spec, options = {}) {
     if(s.op==='filePick' && !s.trigger && owner.pid) return filePick(s)
     const localProof=depended() && s.op==='assert' && !usesVisual(s)
     if(localProof) await scan()
-    else if(ui && plain(s) && grouped===false && plain(steps?.[index-1]) && lastInput===steps[index-1] && !locks.length && !blind() && !trail.length) {
-      // Spelled out key by key: the window was just checked, and the helper checks its focus for every key.
-      dirty=true
-      await run({op:'key',window,keys:s.keys})
-      return
+    else if(!ui && plain(s) && placedCaret() && lastInput?.op==='click' && !blind() && !depended() &&
+            !owner.parent && !typed && !locks.length && !resetPending) {
+      // A frame click dropped the UIA rows. A plain key needs only its
+      // foreground owner, which the helper rechecks before each chord.
+      const st=await look(window)
+      requireThat(st?.window===window && st.pid===owner.pid && st.foreground===window && st.active &&
+        !st.popup && !st.minimized && st.enabled!==false,'Window identity or focus changed')
     }
     else if(!ui || dirty || weak() && !suggests(s)) {
       try { await scan(owner,true,false,deadline,!dirty && suggests(s)) }
@@ -4077,14 +4218,48 @@ export async function executeMacro(controller, session, spec, options = {}) {
       }
       return
     }
+    const next=steps?.[index+1]
+    const batchable=next && bareKey(s) && !grouped && !trail.length && !blind() && !depended() &&
+      !owner.parent && !!owner.pid && !resetPending && !typed && !locks.length
+    if(batchable && plain(s)) {
+      const actions=[]
+      for(const k of steps.slice(index,index+32)) {
+        const enter=bareKey(k) && /^(enter|return)$/i.test(k.keys)
+        // Space can press a button or open a menu, so look before anything follows it.
+        if(actions.length && /space$/i.test(actions.at(-1).keys)) break
+        if(!plain(k) && !enter || destructiveKey(k.keys)) break
+        if(enterKey.test(k.keys)) await clearEnter()
+        actions.push({op:'key',window,keys:k.keys,...((!actions.length || enter) && ui?.title && {title:ui.title})})
+        if(enter) break
+      }
+      if(actions.length>1) {
+        const last=actions.at(-1)
+        const closes=/^(enter|return)$/i.test(last.keys) && await mayClosePopup(last.keys)
+        await keyboardPacket(actions)
+        closeRequested=closes
+        return
+      }
+    }
+    // Select-all does not move the caret to another field. Keep its exact
+    // title check, and leave Enter outside the packet for read-back.
+    let prefix
+    if(batchable && /^(ctrl|control)\+a$/i.test(s.keys) && ui.title && ui.native && !ui.mirrorHit &&
+       next.op==='type' && !next.when && !next.repeat && !next.optional && !next.control && !next.target &&
+       (ui.controls.filter(c=>c.focused && enabled(c) && editable(c,owner)).length===1 ||
+        unlistedEditor(false,true) && redactCard('text',next.text)===next.text && !privateValues.has(next.text))) {
+      prefix={op:'key',window,keys:s.keys,title:ui.title}
+      s=next
+    }
     if(insertion(s)) {
       const targeted=s.target || s.control
+      const typeText=(action,lock)=>!targeted && ui.native
+        ? keyboardPacket(prefix ? [prefix,action] : [action],lock) : run(action)
       const focused=ui.controls.filter(c=>c.focused && enabled(c) && editable(c,owner))
       const c=targeted ? await choose({...s,exact:true},{allowScroll:false}) : focused.length===1 && focused[0]
       // A key can open a small window a moment later, and the text is meant for that one.
-      if(!targeted && !focused.length && !blind() && s.op==='type' && lastInput?.op==='key' && !/^(?:f2|ctrl\+a|tab|enter|return)$/i.test(lastInput.keys??'') && !resetPending && await enterPopup(s)) return step(s,steps,grouped,after)
+      if(!prefix && !targeted && !focused.length && !blind() && s.op==='type' && lastInput?.op==='key' && !/^(?:f2|ctrl\+a|tab|enter|return)$/i.test(lastInput.keys??'') && !resetPending && await enterPopup(s)) return step(s,steps,grouped,after)
       const pasted=s.op==='paste' && canvasClass.test(owner.className??windowClasses.get(window)??'') ? s.text??s.value : undefined
-      if(!c && !targeted && (s.op==='type' || pasted) && !blind() && !depended() && (!commitBlocked() || locks.every(l=>l.embedded)) && unlistedEditor(pasted!==undefined) &&
+      if(!c && !targeted && (s.op==='type' || pasted) && !blind() && !depended() && (!commitBlocked() || locks.every(l=>l.embedded)) && unlistedEditor(pasted!==undefined,s.op==='type' && (!!prefix || placedCaret())) &&
          redactCard('text',pasted??s.text)===(pasted??s.text) && !privateValues.has(pasted??s.text)) {
         disqualify('The focused input has no UIA editor')
         const lock=hold('noEditor')
@@ -4098,7 +4273,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
         try {
           if(pasted) await run({op:'pasteText',window,text:pasted})
           else if(lock.embedded) await run({op:'mark',window})
-          if(!pasted) await run({op:'text',window,text:s.text})
+          if(!pasted) await typeText({op:'text',window,text:s.text},lock)
           if(lock.embedded && !pasted) {
             const seen=(await run({op:'watch',output:'regions',ms:800,settle:120})).results?.[0], from=seen?.bounds, box=seen?.box
             if(from && box) lock.spots=(seen.regions??[]).filter(r=>r.w>=8 && r.h>=8 && r.h<=80 && r.w<=800).slice(0,6).map(r=>({x:r.x-box.x+from.x,y:r.y-box.y+from.y,w:r.w,h:r.h}))
@@ -4122,7 +4297,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       const lock=hold('unproven',c)
       wrote.push({c,lock})
       dirty=true
-      if(s.op==='type') await run({op:'text',...target,text:s.text})
+      if(s.op==='type') await typeText({op:'text',...target,text:s.text},lock)
       else if(s.value!==undefined) await run({op:'pasteText',...target,text:s.value})
       else await run({op:'key',...target,keys:s.keys})
       // Only literal text can be compared with the field afterwards.
@@ -4137,7 +4312,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       }
       if(blind()) await clearFocus(s.keys)
       dirty=true
-      await press({op:'key',window,keys:s.keys,...(s.hold && {hold:s.hold}),...(ui.title?{title:ui.title}:{})})
+      await press({op:'key',window,keys:s.keys,...(s.hold && {hold:s.hold}),...(ui?.title?{title:ui.title}:{})})
       if(changesDocument(s.keys)) owner.title=undefined
       return
     }
@@ -4201,6 +4376,10 @@ export async function executeMacro(controller, session, spec, options = {}) {
     for(index=0;index<steps.length;index++) {
       const s=steps[index], next=steps[index+1]??after, first=index, seen=lastFrame, whole=lastFull
       const began=inputs
+      dispatched=false
+      if(!closeRequested && (!ui || dirty) && lastLeaf?.op==='click' && framed(lastLeaf) &&
+         !framed(s) && !['shot','wait','waitStable','filePick'].includes(s.op)) await checkDialog()
+      requireObservation(s)
       // Enter can press the button of a last dialog, such as the one that asks about saving.
       const closing=closeRequested || index>0 && lastInput?.op==='key' && enterKey.test(lastInput.keys)
       if(!trail.length) inputsAt=began
@@ -4217,7 +4396,6 @@ export async function executeMacro(controller, session, spec, options = {}) {
         continue
       }
       lastLeaf=s
-      dispatched=false
       if(s.op!=='assert' || s.when || s.repeat) sight.clear()
       wrote=[]
       unlist()
@@ -4251,7 +4429,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
           let done
           try { done=await step(current,s.repeat?undefined:steps,false,next) }
           catch(e) {
-            if(blind() || e.drawPacket || s.mark || picks(s) || s.op==='ink' || e.visualCheck || e.inside || e.halted || reactive(s) && inputs>began) throw e
+            if(/^Stale screenshot/i.test(e.message) || owner?.parent?.dialog || blind() || e.keyboardPacket || e.drawPacket || s.mark || picks(s) || s.op==='ink' || e.visualCheck || e.inside || e.halted || reactive(s) && inputs>began) throw e
             // The step before could close this window, and it did.
             if(closing && ['wait','waitStable','shot'].includes(s.op) && !dispatched && !resetPending && windowUnavailable.test(e.message) && !await nextWindow(s,e)) {
               invalidate()
@@ -4262,8 +4440,10 @@ export async function executeMacro(controller, session, spec, options = {}) {
             }
             // Nothing was sent. The step may belong to a popup, or to its parent again.
             // A picture or a pause sends nothing, so it may follow the app into a dialog that it did not open.
-            if(['shot','wait','waitStable'].includes(s.op) && owner && out.popup) owner.opening??={}
-            const moved=!dispatched && !s.repeat && (await leavePopup(e) || await enterPopup(s) || await enterMenu(s,e) || await nextWindow(s,e))
+            if(observation(s) && owner && out.popup) owner.opening??={}
+            const moved=!dispatched && !s.repeat && (await leavePopup(e) || await enterPopup(s) ||
+              !out.popup && (await enterMenu(s,e) || await nextWindow(s,e)))
+            if(!moved && out.popup) throw e
             if(!moved && s.op==='wait' && !dispatched && !resetPending && focusTransition.test(e.message)) {
               // A dialog that comes and goes while an app loads is what the pause is for.
               await delay(Math.min(s.ms,Math.max(1,deadline-now())),undefined,{signal})
@@ -4314,8 +4494,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       // A shot that settles waits for the same change in pixels, much sooner than a UIA walk.
       const settles=following?.op==='shot' && following.settle && following.x===undefined && !following.when && !following.repeat && !typed
       settleOwed=dirty && settles
-      const spelling=plain(s) && plain(following) && !locks.length && !blind() && !trail.length
-      if(dirty && !settles && !spelling && !switchesOwner(following) && !['waitFor','wait','waitStable'].includes(following?.op) && !(following?.op==='filePick' && !following.trigger)) {
+      if(dirty && !settles && !switchesOwner(following) && !['waitFor','wait','waitStable'].includes(following?.op) && !(following?.op==='filePick' && !following.trigger)) {
         try { await settle(s.op==='fill' && !s.enter?'type':'click') }
         catch(e) {
           guard()
@@ -4510,7 +4689,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       }
       requireThat(found,'No matching window. Try '+JSON.stringify({op:'open',app:/^[a-z0-9_][a-z0-9_. +()-]{0,119}$/i.test(app??'')?app:'Installed app name'}))
       owner={...found,title:caption(found.title),pattern:spec.titlePattern && !byApp && pattern}
-      if((steps.length || spec.pid || spec.titlePattern) && !steps[0]?.background && found!==menu) {
+      if((steps.length || spec.pid || spec.titlePattern) && !steps[0]?.background && found!==menu && !(placedCaret() && found.window===r.foreground)) {
         const focus=await run({op:'focus',window:owner.window})
         requireThat(focus.foreground===owner.window,'Window focus failed')
       }
@@ -4527,7 +4706,9 @@ export async function executeMacro(controller, session, spec, options = {}) {
           guard()
           // Only a look was asked for. Then the dialog in front of that window is what there is to see.
           const p=out.popup
-          if(!p || p.pid!==undefined && owner.pid!==undefined && p.pid!==owner.pid || replays || !steps.every(s=>s.op==='shot' && !s.zoom && s.x===undefined) || spec.verify?.length) throw e
+          if(!p || !owner.pid || p.pid!==owner.pid || replays || !steps.every(s=>s.op==='shot' && observation(s)) || spec.verify?.length) throw e
+          if(!processName(owner)) await refreshTitle(owner)
+          if(!nativeApp(owner) || protectedPrompt(owner) || protectedPrompt(p) || webClass.test(p.className??'')) throw e
           owner={window:p.window,pid:p.pid??owner.pid,title:caption(p.title),className:p.className,scope:'window'}
           out.window=owner.window
           delete out.popup
@@ -4542,6 +4723,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
     guardedBlocks+=Number(!!recalled)
     await runBlock(steps)
     index=undefined
+    if(!ui && !out.shot && lastLeaf?.op==='click' && framed(lastLeaf) && !closeRequested) await checkDialog()
     const pictured=await answerWithPicture()
     index=undefined
     sight.clear()
@@ -4568,6 +4750,7 @@ export async function executeMacro(controller, session, spec, options = {}) {
       out.stepsExecuted--
     }
     else if(ui && !steps.length && out.hint===restless) delete out.hint
+    try { await feedbackShot() } catch(e) { popupError(e) }
     requireThat(ui || pictured || out.shot || steps.length || !owner,'Unstable UI')
     guard()
     if(!locks.length && spec.verify?.length) for(const args of aliases) await cacheCall('recordAlias',...args)
@@ -4598,7 +4781,11 @@ export async function executeMacro(controller, session, spec, options = {}) {
       const open=wrote.filter(w=>!w.ok)
       for(const w of open.length ? open : [wrote.at(-1)??{}]) if(!w.lock) hold('unproven',w.c,w.shared)
     }
-    if(index!=null && bindingIndex==null && out.stepsExecuted && !dispatched && !signal?.aborted && !resetPending && !out.stopped && !out.displayReset &&
+    if(owner?.parent?.dialog && index!=null) {
+      out.remaining=compiled.steps.slice(index).map(s=>s.op)
+      out.hint='Dialog window '+owner.window+' opened. Steps from index '+index+' did not run ('+out.remaining.join(', ')+').'
+      out.popup=owner.parent.dialog
+    } else if(index!=null && bindingIndex==null && out.stepsExecuted && !dispatched && !signal?.aborted && !resetPending && !out.stopped && !out.displayReset &&
       !visualDepended && !e.visualCheck && !e.inside && !(reactive(compiled.steps[index]) && inputs>inputsAt) && !e.response?.uncertain && !compiled.steps[index].repeat && index<(spec.steps?.length??0) &&
       !(compiled.steps[index].op==='local' && lastInput)) {
       out.resumeId=crypto.randomUUID()
@@ -4646,6 +4833,16 @@ export async function executeMacro(controller, session, spec, options = {}) {
     }
     if(!out.stopped && !resetPending && (dirty || !ui || ui.brief) && owner && index!=null && !pixel(fault?.step??compiled.steps[index])) {
       try { await scan(owner,false) } catch { /* Preserve the original failure. */ }
+    }
+    let stale=/^Stale screenshot/i.test(e.message) && e.response && noDispatch(e.response)
+    // A slip in the number. The caller still has the latest picture, and a new one would end it.
+    const asked=(fault?.step??compiled?.steps[index])?.frame, held=options.lastFrame?.frame
+    if(stale && held!==undefined && asked!==undefined && asked!==held && lastFrame?.frame===held) {
+      stale=false
+      out.hint='Your latest picture is frame '+held+'.'
+    }
+    if(stale || owner?.parent?.dialog) {
+      try { await feedbackShot(stale) } catch { /* Preserve the original failure. */ }
     }
   } finally {
     // What a visual check decided in one window can also have led into this one.
