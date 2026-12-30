@@ -19,7 +19,7 @@ const stopWatch = new StopWatch(reason=>{
   if(!control.activeSession) inFlightAbort?.abort()
   control.halt(reason)
 })
-const VERSION='6.3.0'
+const VERSION='6.4.0'
 const macroExample='{"command":"macro","keepSession":true,"macro":{"window":10,"scope":"window","steps":[]}}'
 // diff takes true, false or "auto" everywhere.
 const {type:_boolean,...diffNote}=actionSchema.properties.diff

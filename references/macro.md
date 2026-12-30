@@ -1,4 +1,4 @@
-﻿# Macro reference (SlopDive v6.3.0)
+﻿# Macro reference (SlopDive v6.4.0)
 
 Call `desktop` with `command:"macro"`. Put `session`, `keepSession`, `finish`, `resume`, `replace`, `format` and `jit` at the envelope. A new macro session stays open across calls by default until `finish:true`, `command:"stop"`, or an explicit `keepSession:false` (with an automatic 90s idle release failsafe). If the compiler refuses a step before anything ran, a retained session called with `keepSession:true` stays open even with `finish:true`. Correct the step and send the macro again. A retained session owns desktop control.
 

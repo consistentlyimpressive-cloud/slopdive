@@ -1,4 +1,4 @@
-# SlopDive v6.3.0
+# SlopDive v6.4.0
 
 SlopDive gives Claude Code, Codex, Antigravity, T3 Code, Cursor, and other MCP assistants fast, reliable control of your Windows desktop — combining a zero-focus-hijack Chrome DevTools Protocol (CDP) lane (multi-tab, delta snapshots, loopback Chrome attach) for heavy web apps, panel-pruned native UIA Turbo for desktop apps, and a universal auto-diff + 1:1 physical Loupe + zero-bridge `ink` v3 lane for creative suites and canvases. Ask your AI to fill out a form, drive a React SPA, paint or wire nodes in native apps, or check what changed, and watch it work.
 
@@ -64,8 +64,13 @@ Measured live back-to-back on the exact same maximized `3440×1440` studio windo
 | **Full-frame WinRT OCR (unchanged repeat)** | `99.2 ms` | `26.0 ms` | **`21.8 ms`** | **4.5× faster** |
 | **Panel OCR (`420×900` inspector)** | `13.4 ms` | `6.4 ms` | **`6.2 ms`** | **2.2× faster** |
 
-### New on `main` since `v6.3.0`
+### What's New in `v6.4.0`
 
+- **Escape holds.** Pressing Esc pauses SlopDive until you tell the assistant to go on, including between steps, during long calls, and while a session is closing.
+- **Batched key presses.** Plain keys are sent together instead of one at a time.
+- **Typing at the caret.** SlopDive can type in fields that Windows does not expose, once the caret is placed there.
+- **Helpful errors.** A command in the wrong format is answered with a correct example.
+- **Fewer pictures.** Waits and screenshots follow an app's own popup, and extra pictures are skipped.
 - **More Windows apps work by name.** SlopDive now reads and clicks inside Store apps, Settings, and newer Windows apps such as Paint and File Explorer. `open` finds Store apps by their display name.
 - **Typing goes where it should.** Rich web editors (such as Discord's message box) and text boxes on a canvas now accept real typing.
 - **Follows the app.** Macros continue into menus and dialogs, including in apps whose control list keeps changing. A window that closes after a close shortcut is reported as closed, not as an error.

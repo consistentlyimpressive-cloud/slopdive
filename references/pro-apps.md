@@ -1,4 +1,4 @@
-# Pro apps: build with data, check with Slop (v6.3.0)
+# Pro apps: build with data, check with Slop (v6.4.0)
 
 Read this only for the app at hand. Large editors have their own text formats and scripts. One paste or one script builds what would take hundreds of clicks, and Slop then checks and refines the result. This needs no extra tool or MCP server.
 

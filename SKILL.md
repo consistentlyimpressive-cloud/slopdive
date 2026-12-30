@@ -1,9 +1,9 @@
 ---
 name: slop
-description: Use SlopDive 6.3.0 for requested Windows desktop control and headless web tasks with the unified macro, UI Automation and frame-bound pixel actions.
+description: Use SlopDive 6.4.0 for requested Windows desktop control and headless web tasks with the unified macro, UI Automation and frame-bound pixel actions.
 ---
 
-# SlopDive v6.3.0
+# SlopDive v6.4.0
 Call the `desktop` tool with `command:"macro"` and `scope:"window"`. To open or switch to an app, use the step `{"op":"open","app":"Notepad"}` with its installed name. An open window answers with its rows, so no `shot` first. A large creative app (DaVinci Resolve, Roblox Studio, Blender) answers with a picture instead: act there by `frame,x,y` and keys, and pass `filter` when you need rows. A process ID goes in `pid`, the number of an `@w10` header in `window`.
 ```json
 {"command":"macro","macro":{"pid":1234,"scope":"page","includeText":true,"steps":[]}}
